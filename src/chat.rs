@@ -53,6 +53,8 @@ pub struct OaRichCard {
     pub items: Vec<OaCardItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<OaCardButton>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zinstant_html_url: Option<String>,
 }
 
 impl OaRichCard {
@@ -67,7 +69,64 @@ impl OaRichCard {
             .description
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        !has_banner && !has_title && !has_desc && self.items.is_empty() && self.buttons.is_empty()
+        !has_banner
+            && !has_title
+            && !has_desc
+            && self.items.is_empty()
+            && self.buttons.is_empty()
+            && self
+                .zinstant_html_url
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    /// Relative completeness score used to prefer hydrated/richer cards over bare summaries.
+    pub fn richness(&self) -> u8 {
+        let mut score = 0u8;
+        if self
+            .banner_thumb
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            score += 4;
+        }
+        if self.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            score += 2;
+        }
+        if !self.buttons.is_empty() {
+            score += 2;
+        }
+        if !self.items.is_empty() {
+            score += 2;
+        }
+        if self.url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            score += 1;
+        }
+        if self
+            .description
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            score += 1;
+        }
+        if self
+            .zinstant_html_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            score += 1;
+        }
+        score
+    }
+
+    /// True when the card carries an allowed ZInstant PC HTML URL and lacks banner/buttons/items.
+    pub fn needs_zinstant_hydrate(&self) -> bool {
+        self.zinstant_html_url
+            .as_deref()
+            .is_some_and(is_allowed_zinstant_url)
+            && self.banner_thumb.is_none()
+            && self.items.is_empty()
+            && self.buttons.is_empty()
     }
 }
 
@@ -99,6 +158,8 @@ pub struct ChatMessage {
     pub reply_to_sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,17 +192,31 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_thumb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_original_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_src: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::location::LocationData>,
     /// Rich card payload for OA (`chat.list.action`), ZInstant/MiniApp (`chat.webcontent`), ECard, or banner notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oa_card: Option<OaRichCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_source: Option<Value>,
+    /// Opaque local attachment reference for restored media, usable only by local media handlers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_media_ref: Option<String>,
+    /// Local SQLite identity of a restored row, independent of its UI identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_local_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolved_mention_uids: std::collections::BTreeMap<String, String>,
     /// Photo album membership (`group_layout_id`); consecutive photos sharing it render as one grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_group: Option<MediaGroupLayout>,
+    /// Pixel size the sender declared for a photo (`params.width`/`height`). Lets the chat
+    /// reserve the final size before the thumbnail loads, so the list does not jump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_size: Option<[u32; 2]>,
     /// Bản dịch hiển thị dưới tin gốc (session-only, không persist).
     #[serde(skip)]
     pub translation: Option<String>,
@@ -151,8 +226,70 @@ pub struct ChatMessage {
     pub edited: bool,
 }
 
+/// Return `true` when `text` is a recall, delete, or vanish tombstone placeholder
+/// that must never expose structured or parsed location metadata.
+pub fn is_location_tombstone_text(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "[Tin nhắn đã thu hồi]"
+            | "[Tin nhắn đã bị xóa]"
+            | "[Tin nhắn đã tự xóa]"
+            | VANISH_EXPIRED_TEXT
+    )
+}
+
 impl ChatMessage {
+    /// Resolve geographic location metadata from either the structured `location`
+    /// field or a conservative fallback parse of `text` / `link_url`.
+    ///
+    /// Recalled, deleted, and vanished tombstone messages always return `None`.
+    pub fn resolved_location(&self) -> Option<crate::location::LocationData> {
+        if is_location_tombstone_text(&self.text)
+            || (self.is_outgoing && self.text.trim().starts_with("[Đã thu hồi]"))
+        {
+            return None;
+        }
+        if let Some(ref loc) = self.location {
+            if crate::location::is_valid_coords(loc.lat, loc.lon) {
+                return Some(loc.clone());
+            }
+        }
+        crate::location::extract_location_from_text(&self.text).or_else(|| {
+            self.link_url
+                .as_deref()
+                .and_then(crate::location::extract_location_from_text)
+        })
+    }
+
+    pub(crate) fn storage_message_id(&self) -> &str {
+        self.backup_local_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(crate) fn is_restored(&self) -> bool {
+        self.backup_local_id.is_some() || self.id.starts_with("backup:")
+    }
+
+    /// Return the message ID used for server actions.
+    ///
+    /// # Errors
+    /// Returns an error when a restored message has no original server ID.
+    pub fn action_message_id(&self) -> Result<String> {
+        if self.is_restored() {
+            return server_message_id(self)
+                .ok_or_else(|| anyhow::anyhow!("Thiếu mã gốc của tin nhắn sao lưu"));
+        }
+        Ok(self.id.clone())
+    }
+
+    pub(crate) fn allows_media_restore(&self) -> bool {
+        let text = self.text.trim();
+        !is_vanished_message(self)
+            && !(self.is_outgoing
+                && (text == "[Tin nhắn đã thu hồi]" || text.starts_with("[Đã thu hồi]")))
+    }
+
     pub fn merge_message_metadata(&mut self, incoming: &Self) -> bool {
+        let allows_media = self.allows_media_restore();
         let previous_mentions = self.resolved_mention_uids.clone();
         self.resolved_mention_uids
             .extend(incoming.resolved_mention_uids.clone());
@@ -162,13 +299,15 @@ impl ChatMessage {
             self.unread_policy.clone(),
             self.delivery,
             self.history_source.clone(),
+            self.location.clone(),
         );
-        if incoming.kind != crate::message_model::MessageKind::Unknown {
+        if allows_media && incoming.kind != crate::message_model::MessageKind::Unknown {
             self.kind = incoming.kind;
         }
         // A system notice's text is built by the parser (e.g. poll votes); a stale label
         // such as "[Hình ảnh]" saved by an older build must not survive the merge.
-        let notice_text_changed = incoming.kind == crate::message_model::MessageKind::System
+        let notice_text_changed = allows_media
+            && incoming.kind == crate::message_model::MessageKind::System
             && !incoming.text.is_empty()
             && self.text != incoming.text;
         if notice_text_changed {
@@ -187,18 +326,54 @@ impl ChatMessage {
         if incoming.history_source.is_some() {
             self.history_source = incoming.history_source.clone();
         }
-        let gained_media_group = self.media_group.is_none() && incoming.media_group.is_some();
+        if !is_location_tombstone_text(&self.text) {
+            match (&mut self.location, &incoming.location) {
+                (None, Some(inc)) => {
+                    self.location = Some(inc.clone());
+                }
+                (Some(cur), Some(inc)) => {
+                    if cur.label.is_none() && inc.label.is_some() {
+                        cur.label = inc.label.clone();
+                    }
+                    if cur.address.is_none() && inc.address.is_some() {
+                        cur.address = inc.address.clone();
+                    }
+                    if cur.thumb_url.is_none() && inc.thumb_url.is_some() {
+                        cur.thumb_url = inc.thumb_url.clone();
+                    }
+                    if cur.map_url.is_none() && inc.map_url.is_some() {
+                        cur.map_url = inc.map_url.clone();
+                    }
+                    if inc.is_live {
+                        cur.is_live = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let gained_media_group =
+            allows_media && self.media_group.is_none() && incoming.media_group.is_some();
         if gained_media_group {
             self.media_group = incoming.media_group.clone();
         }
-        let gained_oa_card = self.oa_card.is_none() && incoming.oa_card.is_some();
+        let cur_oa_richness = self.oa_card.as_ref().map_or(0, OaRichCard::richness);
+        let gained_oa_card = allows_media
+            && incoming
+            .oa_card
+            .as_ref()
+            .is_some_and(|c| c.richness() > cur_oa_richness);
         if gained_oa_card {
             self.oa_card = incoming.oa_card.clone();
+        }
+        let gained_media_size = allows_media && self.media_size.is_none() && incoming.media_size.is_some();
+        if gained_media_size {
+            self.media_size = incoming.media_size;
         }
         self.delivery = self.delivery.merge(incoming.delivery);
         gained_media_group
             || notice_text_changed
             || gained_oa_card
+            || gained_media_size
             || previous_mentions != self.resolved_mention_uids
             || before
                 != (
@@ -207,6 +382,7 @@ impl ChatMessage {
                     self.unread_policy.clone(),
                     self.delivery,
                     self.history_source.clone(),
+                    self.location.clone(),
                 )
     }
 
@@ -214,10 +390,39 @@ impl ChatMessage {
     /// `"banner"` card for cached OA notifications that carry `link_thumb` + `link_title`/`link_desc`
     /// without a `link_url`. Returns `None` for empty cards or legacy call bubbles.
     pub fn effective_oa_card(&self) -> Option<OaRichCard> {
-        if let Some(card) = &self.oa_card {
-            if !card.is_empty() {
-                return Some(card.clone());
+        let mut best: Option<OaRichCard> = self.oa_card.clone().filter(|c| !c.is_empty());
+        let needs_wire_upgrade = best.as_ref().is_none_or(|c| {
+            c.banner_thumb.is_none()
+                && c.zinstant_html_url.is_none()
+                && c.items.is_empty()
+                && c.buttons.is_empty()
+        });
+        if needs_wire_upgrade
+            && (best.is_some()
+                || matches!(
+                    self.kind,
+                    crate::message_model::MessageKind::WebContent
+                        | crate::message_model::MessageKind::Action
+                ))
+        {
+            if let Some(content_val) = self.wire_ref.fields.get("content") {
+                let mt = self
+                    .wire_ref
+                    .original_type
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("chat.webcontent");
+                if let Some(extracted) = extract_oa_rich_card(mt, Some(content_val)) {
+                    let cur = best.as_ref().map_or(0, OaRichCard::richness);
+                    if extracted.richness() > cur {
+                        best = Some(extracted);
+                    }
+                }
             }
+        }
+        if let Some(card) = best {
+            return Some(card);
         }
         if matches!(
             self.kind,
@@ -273,6 +478,7 @@ impl ChatMessage {
                 .map(str::to_string),
             items: Vec::new(),
             buttons: Vec::new(),
+            zinstant_html_url: None,
         })
     }
 
@@ -519,7 +725,7 @@ impl ChatMessage {
     }
 
     /// Fill independently missing card fields when an existing URL already exists.
-    // The parser layer wires this helper in the dependent protocol change.
+    /// The parser layer wires this helper in the dependent protocol change.
     #[allow(dead_code)]
     fn merge_media_metadata(&mut self, incoming: &Self) -> bool {
         if self.text == "[Tin nhắn đã thu hồi]" {
@@ -620,57 +826,10 @@ pub fn can_edit_message(msg: &ChatMessage, now_ms: i64) -> bool {
         return false;
     }
     let age_ms = now_ms.saturating_sub(msg.ts);
-    age_ms >= 0 && age_ms <= EDIT_WINDOW_SECS * 1000
-}
-
-#[cfg(test)]
-mod edit_window_tests {
-    use super::*;
-
-    #[test]
-    fn edit_window_allows_own_text_within_15m() {
-        let msg = ChatMessage {
-            is_outgoing: true,
-            text: "hello".into(),
-            ts: 1_000_000,
-            ..Default::default()
-        };
-        assert!(can_edit_message(&msg, 1_000_000 + 14 * 60 * 1000));
-    }
-
-    #[test]
-    fn edit_window_rejects_after_15m() {
-        let msg = ChatMessage {
-            is_outgoing: true,
-            text: "hello".into(),
-            ts: 1_000_000,
-            ..Default::default()
-        };
-        assert!(!can_edit_message(&msg, 1_000_000 + 16 * 60 * 1000));
-    }
-
-    #[test]
-    fn edit_window_rejects_others_and_rich() {
-        let incoming = ChatMessage {
-            is_outgoing: false,
-            text: "hi".into(),
-            ts: 1_000_000,
-            ..Default::default()
-        };
-        assert!(!can_edit_message(&incoming, 1_000_001));
-        let sticker = ChatMessage {
-            is_outgoing: true,
-            text: "[Nhãn dán]".into(),
-            ts: 1_000_000,
-            sticker_id: Some(1),
-            ..Default::default()
-        };
-        assert!(!can_edit_message(&sticker, 1_000_001));
-    }
+    (0..=EDIT_WINDOW_SECS * 1000).contains(&age_ms)
 }
 
 /// Tin nhắn tự xoá (disappearing messages) — client-side local-only.
-//
 // Tham chiếu hành vi Zalo PC (`MSG_VANISH`, TTL picker, `expireOn` cột TTLItem):
 // - Chế độ theo hội thoại: bật/tắt + 1 thời gian chung cho mọi tin trong thread.
 // - Durations theo config server `chat_privacy_ttl_durations` của Zalo PC:
@@ -678,10 +837,9 @@ mod edit_window_tests {
 // - Zalo thật: server giữ `ttl`/`expireOn` nên phía bên kia vẫn thấy tin hết hạn
 //   (khi server xoá). hz KHÔNG tìm thấy endpoint/cmd nào để gửi TTL lên
 //   server trong bundle PC nên chỉ tự ẩn phía mình, phía bên kia vẫn thấy tin.
-//
 // Thời điểm bắt đầu (`started_at_sec`, epoch giây) là lúc bật chế độ; mọi tin có
 // `ts` (ms, chuẩn hoá về ms) >= `started_at_sec * 1000` đều chịu chế độ tự xoá và
-// hết hạn sau `duration_sec`. Tin cũ hơn lúc bật không bị ảnh hưởng.
+/// hết hạn sau `duration_sec`. Tin cũ hơn lúc bật không bị ảnh hưởng.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct VanishSetting {
@@ -771,18 +929,26 @@ pub fn is_vanished_message(msg: &ChatMessage) -> bool {
 /// Giữ `id`/`ts`/`sender` để merge/dedup/history không vỡ.
 pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     if is_vanished_message(msg) {
+        msg.location = None;
         return false;
     }
     msg.text = VANISH_EXPIRED_TEXT.to_string();
+    msg.kind = crate::message_model::MessageKind::Text;
     msg.translation = None;
     msg.link_url = None;
     msg.link_title = None;
     msg.link_desc = None;
     msg.link_thumb = None;
+    msg.photo_original_url = None;
+    msg.backup_media_ref = None;
     msg.link_src = None;
     msg.sticker_id = None;
     msg.sticker_cate_id = None;
     msg.sticker_type = None;
+    msg.oa_card = None;
+    msg.media_group = None;
+    msg.media_size = None;
+    msg.location = None;
     true
 }
 
@@ -847,6 +1013,8 @@ pub struct SidebarPresentation {
     pub muted: bool,
     pub hidden: bool,
     pub contact_name: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_oa: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1070,17 +1238,18 @@ pub fn sidebar_sender_id(message: &ChatMessage) -> Option<String> {
     (!id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
-/// Return `true` if a thread name is empty or a generic placeholder (`"Người dùng ..."`, `"Nhóm ..."`).
+/// Return `true` if a thread name is empty or a generic placeholder (`"Người dùng ..."`, `"Nhóm ..."`, `"Hội thoại ..."`).
 pub fn is_generic_thread_name(name: &str) -> bool {
     let t = name.trim();
     t.is_empty()
         || t.starts_with("Người dùng ")
         || t.starts_with("Nhóm ")
+        || t.starts_with("Hội thoại ")
         || t.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Return `true` if `name` is empty or a generated placeholder for `thread_id`
-/// (`"Người dùng {id}"`, `"Nhóm {id}"`, or bare `{id}`), while preserving genuine
+/// (`"Người dùng {id}"`, `"Nhóm {id}"`, `"Hội thoại {id}"`, or bare `{id}`), while preserving genuine
 /// contact/group aliases like `"123"` or `"Nhóm học"` (#126).
 pub fn is_placeholder_thread_name(name: &str, thread_id: &str) -> bool {
     let t = name.trim();
@@ -1095,15 +1264,29 @@ pub fn is_placeholder_thread_name(name: &str, thread_id: &str) -> bool {
     if !tid.is_empty() && (t == tid || (!clean_tid.is_empty() && t == clean_tid)) {
         return true;
     }
-    if let Some(rest) = t.strip_prefix("Người dùng ").map(str::trim) {
-        return rest.is_empty()
-            || (!tid.is_empty() && (rest == tid || rest == clean_tid))
-            || rest.chars().all(|c| c.is_ascii_digit());
+    for prefix in ["Người dùng ", "Nhóm "] {
+        if let Some(rest) = t.strip_prefix(prefix).map(str::trim) {
+            return rest.is_empty()
+                || (!tid.is_empty() && (rest == tid || rest == clean_tid))
+                || rest.chars().all(|c| c.is_ascii_digit());
+        }
     }
-    if let Some(rest) = t.strip_prefix("Nhóm ").map(str::trim) {
+    if let Some(rest) = t.strip_prefix("Hội thoại ").map(str::trim) {
+        let looks_like_id_code = (6..=20).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
         return rest.is_empty()
-            || (!tid.is_empty() && (rest == tid || rest == clean_tid))
-            || rest.chars().all(|c| c.is_ascii_digit());
+            || rest.chars().all(|c| c.is_ascii_digit())
+            || looks_like_id_code
+            || (!tid.is_empty()
+                && (tid.eq_ignore_ascii_case(rest)
+                    || tid
+                        .to_ascii_lowercase()
+                        .starts_with(&rest.to_ascii_lowercase())
+                    || clean_tid
+                        .to_ascii_lowercase()
+                        .starts_with(&rest.to_ascii_lowercase())));
     }
     false
 }
@@ -1273,10 +1456,12 @@ fn wire_sender(value: Option<&Value>) -> Option<String> {
 
 fn server_message_id(message: &ChatMessage) -> Option<String> {
     let wire_server = wire_identity(message.wire_ref.server_id.as_ref());
-    let wire_client = wire_identity(message.wire_ref.client_id.as_ref());
+    let client_id = client_message_id(message);
     if message.id.starts_with("out_")
+        || message.id.starts_with("local_")
+        || message.is_restored()
         || message.id.is_empty()
-        || wire_client.as_deref() == Some(message.id.as_str())
+        || client_id.as_deref() == Some(message.id.as_str())
     {
         wire_server
     } else {
@@ -1338,6 +1523,15 @@ impl MessageIdentityIndex {
     }
 
     fn find(&self, messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
+        self.find_in_thread(messages, incoming, true)
+    }
+
+    fn find_in_thread(
+        &self,
+        messages: &[ChatMessage],
+        incoming: &ChatMessage,
+        same_thread: bool,
+    ) -> Option<usize> {
         for key in Self::keys(incoming) {
             let Some(rows) = self.rows.get(&key).filter(|rows| !rows.is_empty()) else {
                 continue;
@@ -1351,11 +1545,23 @@ impl MessageIdentityIndex {
             if existing.is_outgoing != incoming.is_outgoing {
                 return None;
             }
+            let involves_backup = existing.is_restored() || incoming.is_restored();
+            if involves_backup
+                && matches!(
+                    (
+                        wire_identity(existing.wire_ref.server_id.as_ref()),
+                        wire_identity(incoming.wire_ref.server_id.as_ref())
+                    ),
+                    (Some(a), Some(b)) if a != b
+                )
+            {
+                return None;
+            }
             if let (Some(a), Some(b)) = (
                 wire_sender(existing.wire_ref.sender.as_ref()),
                 wire_sender(incoming.wire_ref.sender.as_ref()),
             ) {
-                if a != b {
+                if a != b && !(existing.is_outgoing && (a == "0" || b == "0")) {
                     return None;
                 }
             }
@@ -1376,13 +1582,33 @@ impl MessageIdentityIndex {
                 }
                 return Some(index);
             }
+            let existing_server = server_message_id(existing);
+            let incoming_server = server_message_id(incoming);
+            if involves_backup {
+                if matches!((&existing_server, &incoming_server), (Some(a), Some(b)) if a != b) {
+                    return None;
+                }
+                let sender_a = wire_sender(existing.wire_ref.sender.as_ref())
+                    .unwrap_or_else(|| existing.sender.clone());
+                let sender_b = wire_sender(incoming.wire_ref.sender.as_ref())
+                    .unwrap_or_else(|| incoming.sender.clone());
+                let matching_senders = !sender_a.is_empty()
+                    && !sender_b.is_empty()
+                    && (sender_a == sender_b
+                        || (existing.is_outgoing && (sender_a == "0" || sender_b == "0")));
+                if same_thread
+                    && matching_senders
+                    && (existing_server.is_none() || incoming_server.is_none())
+                {
+                    return Some(index);
+                }
+                return None;
+            }
             if is_recall {
                 return Some(index);
             }
             // Client-only packets can replay before a server ID is known. A client
             // reference never collapses two distinct pending or server messages.
-            let existing_server = server_message_id(existing);
-            let incoming_server = server_message_id(incoming);
             let existing_local = existing.id.starts_with("out_") && existing_server.is_none();
             let incoming_local = incoming.id.starts_with("out_") && incoming_server.is_none();
             let client_only_replay = existing_server.is_none()
@@ -1432,6 +1658,8 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
         existing.kind = crate::message_model::MessageKind::Text;
         existing.link_url = None;
         existing.link_thumb = None;
+        existing.photo_original_url = None;
+        existing.backup_media_ref = None;
         existing.link_title = None;
         existing.link_desc = None;
         existing.link_src = None;
@@ -1440,6 +1668,7 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
         existing.sticker_type = None;
         existing.oa_card = None;
         existing.media_group = None;
+        existing.location = None;
         return;
     }
     if inc_trim == "[Tin nhắn đã thu hồi]" {
@@ -1533,6 +1762,7 @@ pub fn merge_thread_into(
     incoming: Thread,
     incoming_id_is_authoritative: bool,
 ) {
+    let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
     }
@@ -1555,6 +1785,9 @@ pub fn merge_thread_into(
     target.presentation.pinned = target.presentation.pinned || incoming.presentation.pinned;
     target.presentation.muted = target.presentation.muted || incoming.presentation.muted;
     target.presentation.hidden = target.presentation.hidden || incoming.presentation.hidden;
+    if target.presentation.is_oa != Some(true) && incoming.presentation.is_oa.is_some() {
+        target.presentation.is_oa = incoming.presentation.is_oa;
+    }
     target.unread.merge_metadata(&incoming.unread);
     if let Some(ref point) = incoming.unread.last_seen_id {
         target.unread.advance_seen(point);
@@ -1571,81 +1804,64 @@ pub fn merge_thread_into(
         if msg.text == "sendBubbleMessage" {
             continue;
         }
-        let found = identities.find(&target.messages, &msg);
+        let found = identities.find_in_thread(&target.messages, &msg, same_thread);
         if let Some(idx) = found {
             let existing_msg = &mut target.messages[idx];
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
-            if existing_msg.id.starts_with("out_")
+            merge_reply_metadata(existing_msg, &msg);
+            if msg.is_restored() && !existing_msg.is_restored() {
+                existing_msg.backup_local_id = Some(msg.storage_message_id().to_owned());
+            }
+            if !msg.is_restored()
+                && existing_msg.id.starts_with("out_")
                 && !msg.id.is_empty()
                 && !msg.id.starts_with("out_")
             {
                 existing_msg.id = msg.id.clone();
-            }
-            if (existing_msg.client_message_id.is_empty() || existing_msg.client_message_id == "0")
-                && !msg.client_message_id.is_empty()
-                && msg.client_message_id != "0"
-            {
-                existing_msg.client_message_id = msg.client_message_id.clone();
-            }
-            if existing_msg.board_topic_id.is_empty() && !msg.board_topic_id.is_empty() {
-                existing_msg.board_topic_id = msg.board_topic_id.clone();
-            }
-            if existing_msg.wire_ref.server_id.is_none() && msg.wire_ref.server_id.is_some() {
-                existing_msg.wire_ref.server_id = msg.wire_ref.server_id.clone();
-            }
-            if existing_msg.wire_ref.client_id.is_none() && msg.wire_ref.client_id.is_some() {
-                existing_msg.wire_ref.client_id = msg.wire_ref.client_id.clone();
-            }
-            if existing_msg.wire_ref.sender.is_none() && msg.wire_ref.sender.is_some() {
-                existing_msg.wire_ref.sender = msg.wire_ref.sender.clone();
-            }
-            if !existing_msg.wire_ref.fields.contains_key("mentions") {
-                if let Some(wm) = msg.wire_ref.fields.get("mentions") {
-                    existing_msg.wire_ref.fields.insert("mentions".into(), wm.clone());
-                }
-            }
-            if existing_msg.resolved_mention_uids.is_empty()
-                && !msg.resolved_mention_uids.is_empty()
-            {
-                existing_msg.resolved_mention_uids = msg.resolved_mention_uids.clone();
             }
             let is_undo_msg = msg.text.trim() == "[Tin nhắn đã thu hồi]";
             if msg.ts > 0 && existing_msg.ts != msg.ts && (!is_undo_msg || existing_msg.ts == 0) {
                 existing_msg.ts = msg.ts;
                 existing_msg.time = msg.time;
             }
-            apply_recall_merge(existing_msg, &msg.text);
-            // Anti-recall: Retain sticker, link_url, link_thumb so user can still view recalled photos & media!
-            if existing_msg.sticker_id.is_none() && msg.sticker_id.is_some() {
-                existing_msg.sticker_id = msg.sticker_id;
-                existing_msg.sticker_cate_id = msg.sticker_cate_id;
-                existing_msg.sticker_type = msg.sticker_type;
+            if !is_vanished_message(existing_msg) {
+                apply_recall_merge(existing_msg, &msg.text);
             }
-            if existing_msg.reply_to_text.is_none() && msg.reply_to_text.is_some() {
-                existing_msg.reply_to_id = msg.reply_to_id;
-                existing_msg.reply_to_sender = msg.reply_to_sender;
-                existing_msg.reply_to_text = msg.reply_to_text;
-            }
-            if existing_msg.link_url.is_none() && msg.link_url.is_some() {
-                existing_msg.link_url = msg.link_url;
-                existing_msg.link_title = msg.link_title;
-                existing_msg.link_desc = msg.link_desc;
-                existing_msg.link_thumb = msg.link_thumb;
-                existing_msg.link_src = msg.link_src;
-                if !msg.text.is_empty()
-                    && !existing_msg.text.starts_with("[Đã thu hồi]")
-                    && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
+            if existing_msg.allows_media_restore() {
+                // Anti-recall: Retain sticker, link_url, link_thumb so user can still view recalled photos & media!
+                if existing_msg.sticker_id.is_none() && msg.sticker_id.is_some() {
+                    existing_msg.sticker_id = msg.sticker_id;
+                    existing_msg.sticker_cate_id = msg.sticker_cate_id;
+                    existing_msg.sticker_type = msg.sticker_type;
+                }
+                if existing_msg.backup_media_ref.is_none() {
+                    existing_msg.backup_media_ref = msg.backup_media_ref.clone();
+                }
+                if existing_msg.link_url.is_none() && msg.link_url.is_some() {
+                    existing_msg.link_url = msg.link_url;
+                    existing_msg.link_title = msg.link_title;
+                    existing_msg.link_desc = msg.link_desc;
+                    existing_msg.link_thumb = msg.link_thumb;
+                    existing_msg.link_src = msg.link_src;
+                    if !msg.text.is_empty()
+                        && !existing_msg.text.starts_with("[Đã thu hồi]")
+                        && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
+                    {
+                        existing_msg.text = msg.text;
+                    }
+                }
+                if existing_msg.kind == crate::message_model::MessageKind::Text
+                    && msg.kind != crate::message_model::MessageKind::Text
+                    && msg.kind != crate::message_model::MessageKind::Recall
                 {
-                    existing_msg.text = msg.text;
+                    existing_msg.kind = msg.kind;
                 }
             }
-            if existing_msg.kind == crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Recall
-            {
-                existing_msg.kind = msg.kind;
+            if existing_msg.location.is_none() && msg.location.is_some() {
+                existing_msg.location = msg.location;
+                existing_msg.kind = crate::message_model::MessageKind::Location;
             }
             if existing_msg.history_source.is_none() && msg.history_source.is_some() {
                 existing_msg.history_source = msg.history_source;
@@ -1680,6 +1896,7 @@ pub fn merge_thread_into(
         }
     }
 
+    repair_thread_quote_replies(&mut target.messages);
     if let Some(newest) = target.messages.last() {
         if !newest.text.is_empty() {
             target.preview = newest.text.replace('\n', " ");
@@ -1770,6 +1987,9 @@ pub fn deduplicate_threads(
                 }
             }
         }
+    }
+    for t in merged.iter_mut() {
+        repair_thread_quote_replies(&mut t.messages);
     }
     *threads = merged;
 }
@@ -1926,10 +2146,7 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
             let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
             let _ = std::fs::remove_file("threads_cache.json");
         } else {
-            let _ = crate::data_dir::write_private_atomic(
-                std::path::Path::new("threads_cache.json"),
-                text.as_bytes(),
-            );
+            let _ = std::fs::write("threads_cache.json", &text);
         }
     }
 }
@@ -2040,6 +2257,21 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
     Ok(threads)
 }
 
+/// Detect Official Account / System account status from Zalo wire profile (`type >= 1` or object `oaInfo`).
+pub fn profile_is_oa(v: &Value) -> Option<bool> {
+    if let Some(ty) = v.get("type").and_then(|val| match val {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }) {
+        return Some(ty >= 1);
+    }
+    if v.get("oaInfo").is_some_and(Value::is_object) {
+        return Some(true);
+    }
+    None
+}
+
 fn parse_thread(v: &Value) -> Option<Thread> {
     let id = pick_str(
         v,
@@ -2057,6 +2289,7 @@ fn parse_thread(v: &Value) -> Option<Thread> {
     let name = picked_name.unwrap_or_else(|| id.clone());
     let avatar = pick_str(v, &["avatar", "avt", "profile_avatar"]);
     let is_group = is_group_flag(v);
+    let is_oa = if !is_group { profile_is_oa(v) } else { None };
     let time = v
         .get("lastActionTime")
         .and_then(|val| match val {
@@ -2070,6 +2303,7 @@ fn parse_thread(v: &Value) -> Option<Thread> {
     Some(Thread {
         presentation: SidebarPresentation {
             contact_name,
+            is_oa,
             ..Default::default()
         },
         unread: Default::default(),
@@ -2104,7 +2338,7 @@ pub(crate) fn next_client_message_id() -> u64 {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
     let previous = LAST_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
             Some(now.max(last.saturating_add(1)))
         })
         .unwrap_or_else(|last| last);
@@ -2333,419 +2567,6 @@ pub async fn send_group_message(s: &Session, grid: &str, text: &str) -> Result<V
     send_group_message_with_client_id(s, grid, text, next_client_message_id()).await
 }
 
-/// Strip leading group thread prefixes (`group_`, `g_`, `G_`, `g`, `G`) consistently.
-pub fn clean_group_id(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let stripped = if let Some(rest) = trimmed.strip_prefix("group_") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("g_").or_else(|| trimmed.strip_prefix("G_")) {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix('g').or_else(|| trimmed.strip_prefix('G')) {
-        rest
-    } else {
-        trimmed
-    };
-    stripped.trim()
-}
-
-/// Wire-level `@mention` descriptor serialized inside Zalo's `mentionInfo` / `mentions` array.
-/// `pos` and `len` are measured in UTF-16 code units matching Zalo Web/Mobile indexing.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WireMention {
-    pub uid: String,
-    pub pos: usize,
-    pub len: usize,
-    pub r#type: u8,
-}
-
-/// Composer-tracked `@mention` span before final UTF-16 offset calculation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutgoingMention {
-    pub uid: String,
-    pub display_name: String,
-    pub is_all: bool,
-}
-
-fn utf8_range_to_utf16(text: &str, start_byte: usize, end_byte: usize) -> Option<(usize, usize)> {
-    if start_byte > end_byte || end_byte > text.len() {
-        return None;
-    }
-    if !text.is_char_boundary(start_byte) || !text.is_char_boundary(end_byte) {
-        return None;
-    }
-    let pos = text[..start_byte].encode_utf16().count();
-    let len = text[start_byte..end_byte].encode_utf16().count();
-    (len > 0).then_some((pos, len))
-}
-
-fn utf16_range_to_utf8(text: &str, pos_u16: usize, len_u16: usize) -> Option<(usize, usize)> {
-    if len_u16 == 0 {
-        return None;
-    }
-    let end_u16 = pos_u16.checked_add(len_u16)?;
-    let mut cur_u16 = 0usize;
-    let mut start_byte: Option<usize> = None;
-    let mut end_byte: Option<usize> = None;
-    for (byte_idx, ch) in text.char_indices() {
-        if cur_u16 == pos_u16 {
-            start_byte = Some(byte_idx);
-        }
-        cur_u16 += ch.len_utf16();
-        if cur_u16 == end_u16 {
-            end_byte = Some(byte_idx + ch.len_utf8());
-            break;
-        }
-        if cur_u16 > end_u16 {
-            return None;
-        }
-    }
-    if start_byte.is_none() && pos_u16 == 0 && text.is_empty() {
-        return None;
-    }
-    match (start_byte, end_byte) {
-        (Some(s), Some(e)) if s < e && text[s..e].starts_with('@') => Some((s, e)),
-        (Some(s), Some(e)) if s < e => Some((s, e)),
-        _ => None,
-    }
-}
-
-fn has_mention_boundary_before(text: &str, at_byte: usize) -> bool {
-    if at_byte == 0 {
-        return true;
-    }
-    text[..at_byte]
-        .chars()
-        .next_back()
-        .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '.')
-}
-
-fn has_mention_boundary_after(text: &str, end_byte: usize) -> bool {
-    if end_byte >= text.len() {
-        return true;
-    }
-    text[end_byte..]
-        .chars()
-        .next()
-        .is_some_and(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    ',' | '.' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
-                )
-        })
-}
-
-fn ranges_overlap(used: &[(usize, usize)], start: usize, end: usize) -> bool {
-    used.iter().any(|&(s, e)| start < e && end > s)
-}
-
-/// Build Zalo wire `WireMention` entries (UTF-16 `pos`/`len`) from composer-tracked
-/// `OutgoingMention` items (Option A), falling back to scanning `@All`/`@<member>` against
-/// `group_members` `(uid, display_name)` for any remaining `@...` tokens (Option B).
-pub fn build_wire_mentions(
-    text: &str,
-    pending: &[OutgoingMention],
-    group_members: &[(String, String)],
-) -> Vec<WireMention> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut matched: Vec<(usize, usize, String, u8)> = Vec::new();
-    let mut used_ranges: Vec<(usize, usize)> = Vec::new();
-
-    // 1. Primary: match composer-picked mentions in order of appearance.
-    for item in pending {
-        let is_all = item.is_all || item.uid == "-1";
-        let candidate_tags: Vec<String> = if is_all {
-            vec![
-                "@All".to_string(),
-                "@all".to_string(),
-                "@ALL".to_string(),
-                "@Tất cả".to_string(),
-                "@tất cả".to_string(),
-            ]
-        } else if !item.display_name.trim().is_empty() {
-            vec![format!("@{}", item.display_name.trim())]
-        } else {
-            continue;
-        };
-
-        let mut found_span: Option<(usize, usize)> = None;
-        for tag in &candidate_tags {
-            let mut search_from = 0usize;
-            while let Some(rel) = text[search_from..].find(tag.as_str()) {
-                let start = search_from + rel;
-                let end = start + tag.len();
-                if has_mention_boundary_before(text, start)
-                    && has_mention_boundary_after(text, end)
-                    && !ranges_overlap(&used_ranges, start, end)
-                {
-                    found_span = Some((start, end));
-                    break;
-                }
-                search_from = start + 1;
-            }
-            if found_span.is_some() {
-                break;
-            }
-        }
-        if let Some((start, end)) = found_span {
-            let uid = if is_all {
-                "-1".to_string()
-            } else {
-                item.uid.clone()
-            };
-            let mtype = if is_all { 1 } else { 0 };
-            used_ranges.push((start, end));
-            matched.push((start, end, uid, mtype));
-        }
-    }
-
-    // 2. Fallback: scan unclaimed `@All` / `@Tất cả` and longest-first group member names.
-    for (all_tag, _) in [
-        ("@All", 1u8),
-        ("@all", 1u8),
-        ("@ALL", 1u8),
-        ("@Tất cả", 1u8),
-        ("@tất cả", 1u8),
-    ] {
-        let mut search_from = 0usize;
-        while let Some(rel) = text[search_from..].find(all_tag) {
-            let start = search_from + rel;
-            let end = start + all_tag.len();
-            if has_mention_boundary_before(text, start)
-                && has_mention_boundary_after(text, end)
-                && !ranges_overlap(&used_ranges, start, end)
-            {
-                used_ranges.push((start, end));
-                matched.push((start, end, "-1".to_string(), 1));
-            }
-            search_from = start + 1;
-        }
-    }
-
-    let mut sorted_members: Vec<(&str, &str)> = group_members
-        .iter()
-        .filter(|(uid, name)| !uid.trim().is_empty() && !name.trim().is_empty())
-        .map(|(uid, name)| (uid.as_str(), name.trim()))
-        .collect();
-    sorted_members.sort_by_key(|m| std::cmp::Reverse(m.1.len()));
-
-    for (uid, name) in sorted_members {
-        let needle = format!("@{name}");
-        let mut search_from = 0usize;
-        while let Some(rel) = text[search_from..].find(needle.as_str()) {
-            let start = search_from + rel;
-            let end = start + needle.len();
-            if has_mention_boundary_before(text, start)
-                && has_mention_boundary_after(text, end)
-                && !ranges_overlap(&used_ranges, start, end)
-            {
-                let mtype = if uid == "-1" { 1 } else { 0 };
-                used_ranges.push((start, end));
-                matched.push((start, end, uid.to_string(), mtype));
-            }
-            search_from = start + 1;
-        }
-    }
-
-    matched.sort_by_key(|m| m.0);
-    matched
-        .into_iter()
-        .filter_map(|(start, end, uid, mtype)| {
-            let (pos, len) = utf8_range_to_utf16(text, start, end)?;
-            Some(WireMention {
-                uid,
-                pos,
-                len,
-                r#type: mtype,
-            })
-        })
-        .collect()
-}
-
-/// Serialize `WireMention` slices into Zalo's JSON string `mentionInfo`.
-pub fn serialize_mention_info(mentions: &[WireMention]) -> String {
-    serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string())
-}
-
-fn realign_mentions_to_clean_text(
-    orig_text: &str,
-    clean_text: &str,
-    mentions: &[WireMention],
-) -> Vec<WireMention> {
-    if mentions.is_empty() || orig_text == clean_text {
-        return mentions.to_vec();
-    }
-    let mut used: Vec<(usize, usize)> = Vec::new();
-    let mut out = Vec::with_capacity(mentions.len());
-    for m in mentions {
-        let Some((s, e)) = utf16_range_to_utf8(orig_text, m.pos, m.len) else {
-            continue;
-        };
-        let token = &orig_text[s..e];
-        let mut search_from = 0usize;
-        while let Some(rel) = clean_text[search_from..].find(token) {
-            let cs = search_from + rel;
-            let ce = cs + token.len();
-            if !ranges_overlap(&used, cs, ce) {
-                if let Some((pos, len)) = utf8_range_to_utf16(clean_text, cs, ce) {
-                    used.push((cs, ce));
-                    out.push(WireMention {
-                        uid: m.uid.clone(),
-                        pos,
-                        len,
-                        r#type: m.r#type,
-                    });
-                }
-                break;
-            }
-            search_from = cs + 1;
-        }
-    }
-    out.sort_by_key(|m| m.pos);
-    out
-}
-
-/// Build the group message payload + target endpoint (`/api/group/mention` when mentions are
-/// present, `/api/group/sendmsg` otherwise).
-pub(crate) fn build_group_mention_payload(
-    grid: &str,
-    text: &str,
-    mentions: &[WireMention],
-    client_id: u64,
-    imei: &str,
-) -> (Value, &'static str) {
-    let clean_grid = clean_group_id(grid);
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
-    let aligned_mentions = realign_mentions_to_clean_text(text, &clean_text, mentions);
-    let mut body = obj(&[
-        ("grid", json!(clean_grid)),
-        ("message", json!(clean_text)),
-        ("clientId", json!(client_id)),
-        ("imei", json!(imei)),
-        ("visibility", json!(0)),
-    ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
-    }
-    let endpoint = if aligned_mentions.is_empty() {
-        "/api/group/sendmsg"
-    } else {
-        if let Some(map) = body.as_object_mut() {
-            map.insert(
-                "mentionInfo".into(),
-                json!(serialize_mention_info(&aligned_mentions)),
-            );
-        }
-        "/api/group/mention"
-    };
-    (body, endpoint)
-}
-
-fn parse_wire_mentions_array(raw: &Value) -> Vec<Value> {
-    match raw {
-        Value::Array(arr) => arr.clone(),
-        Value::String(s) if s.trim().starts_with('[') => {
-            serde_json::from_str::<Vec<Value>>(s.trim()).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Extract UTF-8 byte spans `(start, end)` in `msg.text` from Zalo wire `mentions` /
-/// `mentionsList` metadata so the GUI highlights multi-word and lowercase Vietnamese tags accurately.
-pub fn extract_wire_mention_spans(msg: &ChatMessage) -> Vec<(usize, usize)> {
-    extract_wire_mention_spans_for_text(msg, &msg.text)
-}
-
-/// Extract UTF-8 byte spans `(start, end)` mapped onto `display_text` (handling emoticon
-/// substitution or stripped `[Đã thu hồi] ` prefix).
-pub fn extract_wire_mention_spans_for_text(
-    msg: &ChatMessage,
-    display_text: &str,
-) -> Vec<(usize, usize)> {
-    let raw_items = msg
-        .wire_ref
-        .fields
-        .get("mentions")
-        .or_else(|| msg.wire_ref.fields.get("mentionInfo"))
-        .or_else(|| {
-            msg.history_source
-                .as_ref()
-                .and_then(|s| s.pointer("/meta/mentionsList"))
-        })
-        .map(parse_wire_mentions_array)
-        .unwrap_or_default();
-    if raw_items.is_empty() || msg.text.is_empty() || display_text.is_empty() {
-        return Vec::new();
-    }
-
-    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
-    for item in raw_items {
-        let Some(pos) = item.get("pos").and_then(Value::as_u64).map(|n| n as usize) else {
-            continue;
-        };
-        let Some(len) = item.get("len").and_then(Value::as_u64).map(|n| n as usize) else {
-            continue;
-        };
-        if let Some(span) = utf16_range_to_utf8(&msg.text, pos, len) {
-            raw_spans.push(span);
-        }
-    }
-    raw_spans.sort_by_key(|s| s.0);
-    raw_spans.dedup();
-    if display_text == msg.text {
-        return raw_spans;
-    }
-    let mut mapped: Vec<(usize, usize)> = Vec::new();
-    for (s, e) in raw_spans {
-        let token = &msg.text[s..e];
-        let mut search_from = 0usize;
-        while let Some(rel) = display_text[search_from..].find(token) {
-            let ds = search_from + rel;
-            let de = ds + token.len();
-            if !ranges_overlap(&mapped, ds, de) {
-                mapped.push((ds, de));
-                break;
-            }
-            search_from = ds + 1;
-        }
-    }
-    mapped.sort_by_key(|s| s.0);
-    mapped
-}
-
-fn extract_resolved_mention_uids_from_wire(
-    text: &str,
-    it: &Value,
-) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let Some(raw) = it.get("mentions").or_else(|| it.get("mentionInfo")) else {
-        return out;
-    };
-    for item in parse_wire_mentions_array(raw) {
-        let uid = item
-            .get("uid")
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            })
-            .unwrap_or_default();
-        let pos = item.get("pos").and_then(Value::as_u64).map(|n| n as usize);
-        let len = item.get("len").and_then(Value::as_u64).map(|n| n as usize);
-        if !uid.is_empty() {
-            if let (Some(p), Some(l)) = (pos, len) {
-                if let Some((s, e)) = utf16_range_to_utf8(text, p, l) {
-                    out.insert(text[s..e].to_string(), uid);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Preserve the request client ID for reconciliation with a later server echo.
 pub(crate) async fn send_group_message_with_client_id(
     s: &Session,
@@ -2753,24 +2574,30 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
-    send_group_message_with_mentions(s, grid, text, &[], now).await
-}
-
-/// Send a group message, routing through `/api/group/mention` with `mentionInfo` whenever
-/// `mentions` is non-empty so official Zalo clients highlight tags and deliver mention pushes.
-pub(crate) async fn send_group_message_with_mentions(
-    s: &Session,
-    grid: &str,
-    text: &str,
-    mentions: &[WireMention],
-    now: u64,
-) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let (body, endpoint) = build_group_mention_payload(grid, text, mentions, now, &s.imei);
+    let clean_grid = grid
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G');
+    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
+    let mut body = obj(&[
+        ("grid", json!(clean_grid)),
+        ("message", json!(clean_text)),
+        ("clientId", json!(now)),
+        ("imei", json!(s.imei)),
+        ("visibility", json!(0)),
+    ]);
+    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
+        map.insert("textProperties".into(), json!(tp));
+    }
     let params = s.encoded_params(&body)?;
-    let url = format!("{}{endpoint}?{}", s.domains.group, s.common_params());
+    let url = format!(
+        "{}/api/group/sendmsg?{}",
+        s.domains.group,
+        s.common_params()
+    );
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -2797,95 +2624,53 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn md5_hex_bytes(bytes: &[u8]) -> String {
+/// Compute the lowercase hex MD5 checksum of a file on disk by streaming in 64 KiB chunks.
+pub fn md5_hex_file(path: &std::path::Path) -> std::io::Result<String> {
     use md5::{Digest, Md5};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
     let mut h = Md5::new();
-    h.update(bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
     let out = h.finalize();
-    out.iter().fold(String::with_capacity(32), |mut acc, b| {
+    Ok(out.iter().fold(String::with_capacity(32), |mut acc, b| {
         use std::fmt::Write;
         let _ = write!(acc, "{b:02x}");
         acc
-    })
+    }))
 }
 
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let out = h.finalize();
-    out.iter().fold(String::with_capacity(64), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{b:02x}");
-        acc
-    })
-}
+/// Read up to `max_len` bytes from `file` into `buf`, looping across short reads until
+/// either `max_len` bytes are collected or EOF is reached.
+pub fn read_file_chunk(
+    file: &mut std::fs::File,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<usize> {
+    use std::io::Read;
 
-/// Mark the `file_done` WS/control listener active once the worker WS loop starts.
-pub fn mark_file_done_listener_active() {
-    FILE_DONE_LISTENER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Resolve upload chunk size within Zalo's supported range `[256 KiB, 2 MiB]`.
-pub(crate) fn resolve_upload_chunk_size(server_hint: Option<usize>) -> usize {
-    const DEFAULT_CHUNK: usize = 1_048_576;
-    const MIN_CHUNK: usize = 262_144;
-    const MAX_CHUNK: usize = 2_097_152;
-    server_hint
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_CHUNK)
-        .clamp(MIN_CHUNK, MAX_CHUNK)
-}
-
-/// Build and validate the `asyncfile/msg` payload, rejecting missing `fileId` or empty `fileUrl`
-/// so recipients never receive an unreadable empty-URL file shell.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_asyncfile_msg_payload(
-    clean_target: &str,
-    is_group: bool,
-    file_id: &str,
-    file_url: &str,
-    file_name: &str,
-    ext: &str,
-    total_size: u64,
-    client_file_id: Value,
-    checksum_md5: &str,
-    checksum_sha256: &str,
-    is_video: bool,
-    imei: &str,
-) -> Result<Value> {
-    let clean_fid = file_id.trim();
-    if clean_fid.is_empty() || clean_fid == "-1" {
-        anyhow::bail!("Không nhận được fileId hợp lệ từ máy chủ Zalo");
+    buf.clear();
+    if buf.capacity() < max_len {
+        buf.reserve(max_len - buf.capacity());
     }
-    let clean_url = file_url.trim();
-    if clean_url.is_empty() {
-        anyhow::bail!(
-            "Máy chủ Zalo chưa trả về URL tập tin (hết thời gian chờ file_done) — vui lòng thử gửi lại"
-        );
+    buf.resize(max_len, 0);
+    let mut total = 0usize;
+    while total < max_len {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
     }
-    let mut msg_obj = serde_json::Map::new();
-    msg_obj.insert("fileId".into(), json!(clean_fid));
-    msg_obj.insert("checksum".into(), json!(checksum_md5));
-    msg_obj.insert("checksumSha".into(), json!(checksum_sha256));
-    msg_obj.insert("extension".into(), json!(ext));
-    msg_obj.insert("totalSize".into(), json!(total_size));
-    msg_obj.insert("fileName".into(), json!(file_name));
-    msg_obj.insert("clientId".into(), client_file_id);
-    msg_obj.insert("fType".into(), json!(if is_video { 2 } else { 1 }));
-    msg_obj.insert("fileCount".into(), json!(0));
-    msg_obj.insert("fdata".into(), json!("{}"));
-    if is_group {
-        msg_obj.insert("grid".into(), json!(clean_target));
-        msg_obj.insert("visibility".into(), json!(0));
-    } else {
-        msg_obj.insert("toid".into(), json!(clean_target));
-    }
-    msg_obj.insert("fileUrl".into(), json!(clean_url));
-    msg_obj.insert("imei".into(), json!(imei));
-    msg_obj.insert("zsource".into(), json!(-1));
-    msg_obj.insert("ttl".into(), json!(0));
-    Ok(Value::Object(msg_obj))
+    buf.truncate(total);
+    Ok(total)
 }
 
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
@@ -2939,15 +2724,7 @@ pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
 
     let mut out = Vec::new();
     for item in candidates {
-        let parsed_content: Value;
-        let c = match item.get("content") {
-            Some(Value::String(s)) => {
-                parsed_content = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-                &parsed_content
-            }
-            Some(other) => other,
-            None => item,
-        };
+        let c = item.get("content").unwrap_or(item);
         if c.get("act_type").and_then(Value::as_str) != Some("file_done") {
             continue;
         }
@@ -2962,14 +2739,11 @@ pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
         let Some(file_id) = c
             .get("fileId")
             .or_else(|| d.get("fileId"))
-            .or_else(|| item.get("fileId"))
             .and_then(file_id_key)
         else {
             continue;
         };
-        let Some(url) = pick_str(d, &["url", "fileUrl", "href", "normalUrl"])
-            .or_else(|| pick_str(c, &["url", "fileUrl", "href", "normalUrl"]))
-        else {
+        let Some(url) = pick_str(d, &["url", "fileUrl"]) else {
             continue;
         };
         out.push((file_id, url));
@@ -3059,6 +2833,44 @@ pub struct MediaGroupLayout {
     pub total: u32,
 }
 
+/// Parse `params` from a message `content`; both may arrive as an object or a JSON string.
+fn content_params(content: &Value) -> Option<Value> {
+    let parse_json = |v: &Value| -> Option<Value> {
+        match v {
+            Value::String(s) if s.trim_start().starts_with('{') => serde_json::from_str(s).ok(),
+            Value::Object(_) => Some(v.clone()),
+            _ => None,
+        }
+    };
+    let content = parse_json(content)?;
+    content.get("params").and_then(parse_json)
+}
+
+/// Read a photo's declared pixel size from `content.params` (`width`, `height`), as numbers
+/// or numeric strings. Returns `None` unless both are positive.
+pub fn photo_size_from_content(content: &Value) -> Option<[u32; 2]> {
+    params_size(content, "width", "height")
+}
+
+/// Read a video's declared pixel size from `content.params` (`video_width`, `video_height`,
+/// the fields Zalo's web client reads for `MSG_VIDEO`).
+pub fn video_size_from_content(content: &Value) -> Option<[u32; 2]> {
+    params_size(content, "video_width", "video_height")
+}
+
+fn params_size(content: &Value, width_key: &str, height_key: &str) -> Option<[u32; 2]> {
+    let params = content_params(content)?;
+    let dim = |key: &str| -> Option<u32> {
+        let v = params.get(key)?;
+        let n = v
+            .as_u64()
+            .or_else(|| v.as_f64().map(|f| f.round() as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+        u32::try_from(n).ok().filter(|&n| n > 0)
+    };
+    Some([dim(width_key)?, dim(height_key)?])
+}
+
 impl MediaGroupLayout {
     /// Build the layout for photo `index` of `total`, all sharing `id`.
     pub fn new(id: impl Into<String>, index: u32, total: u32) -> Self {
@@ -3073,15 +2885,7 @@ impl MediaGroupLayout {
     /// `params` carries `group_layout_id`, `is_group_layout` and `id_in_group`. Returns `None`
     /// for photos sent on their own.
     pub fn from_content(content: &Value) -> Option<Self> {
-        let parse_json = |v: &Value| -> Option<Value> {
-            match v {
-                Value::String(s) if s.trim_start().starts_with('{') => serde_json::from_str(s).ok(),
-                Value::Object(_) => Some(v.clone()),
-                _ => None,
-            }
-        };
-        let content = parse_json(content)?;
-        let params = content.get("params").and_then(parse_json)?;
+        let params = content_params(content)?;
         let as_u64 = |key_snake: &str, key_camel: &str| -> Option<u64> {
             let v = params.get(key_snake).or_else(|| params.get(key_camel))?;
             v.as_u64()
@@ -3209,8 +3013,55 @@ pub(crate) fn probe_mp4_metadata(bytes: &[u8]) -> Option<(u64, u32, u32)> {
     }
 }
 
-fn probe_video_metadata(path: &std::path::Path, bytes: &[u8]) -> (u64, u32, u32) {
-    if let Some((dur, w, h)) = probe_mp4_metadata(bytes) {
+/// Scan top-level MP4 boxes on disk without reading huge `mdat` payloads into RAM,
+/// loading only the `moov` box (bounded at 8 MiB) for metadata parsing.
+fn probe_mp4_metadata_from_file(path: &std::path::Path) -> Option<(u64, u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut pos = 0u64;
+    let mut header = [0u8; 8];
+    let mut ext_hdr = [0u8; 8];
+
+    while pos.saturating_add(8) <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let fourcc = [header[4], header[5], header[6], header[7]];
+        let (hdr_len, total_len) = if size32 == 1 {
+            if pos.saturating_add(16) > file_len {
+                break;
+            }
+            file.read_exact(&mut ext_hdr).ok()?;
+            (16u64, u64::from_be_bytes(ext_hdr))
+        } else if size32 == 0 {
+            (8u64, file_len.saturating_sub(pos))
+        } else {
+            (8u64, size32 as u64)
+        };
+        if total_len < hdr_len {
+            break;
+        }
+        let end = pos.saturating_add(total_len).min(file_len);
+        let box_len = end.saturating_sub(pos);
+        if &fourcc == b"moov" && box_len <= MAX_MOOV_BYTES {
+            file.seek(SeekFrom::Start(pos)).ok()?;
+            let mut moov_buf = vec![0u8; box_len as usize];
+            file.read_exact(&mut moov_buf).ok()?;
+            return probe_mp4_metadata(&moov_buf);
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    None
+}
+
+fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
+    if let Some((dur, w, h)) = probe_mp4_metadata_from_file(path) {
         return (
             dur,
             if w > 0 { w } else { 1280 },
@@ -3261,7 +3112,7 @@ fn generate_video_thumbnail_jpeg(
     height: u32,
 ) -> Option<Vec<u8>> {
     for ss in ["00:00:00.5", "0"] {
-        let mut cmd = std::process::Command::new(crate::media::ffmpeg_executable());
+        let mut cmd = std::process::Command::new("ffmpeg");
         cmd.args(["-y", "-ss", ss, "-i"])
             .arg(video_path)
             .args([
@@ -3353,19 +3204,33 @@ async fn upload_video_thumbnail(
     pick_str(data_node, &["normalUrl", "thumbUrl", "hdUrl", "oriUrl", "url"])
 }
 
-pub(crate) fn build_native_video_forward_params(
-    clean_target: &str,
-    is_group: bool,
-    client_id: u64,
-    imei: &str,
-    video_url: &str,
-    thumb_url: &str,
+/// Video metadata sent with a native attachment forward.
+struct NativeVideoForward<'a> {
+    video_url: &'a str,
+    thumb_url: &'a str,
     duration_ms: u64,
     width: u32,
     height: u32,
     file_size: u64,
-    caption: &str,
+    caption: &'a str,
+}
+
+fn build_native_video_forward_params(
+    clean_target: &str,
+    is_group: bool,
+    client_id: u64,
+    imei: &str,
+    video: NativeVideoForward<'_>,
 ) -> Value {
+    let NativeVideoForward {
+        video_url,
+        thumb_url,
+        duration_ms,
+        width,
+        height,
+        file_size,
+        caption,
+    } = video;
     let msg_info = json!({
         "videoUrl": video_url,
         "thumbUrl": thumb_url,
@@ -3433,8 +3298,9 @@ pub async fn send_attachment_in_layout(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let file_bytes = std::fs::read(file_path)?;
-    if file_bytes.is_empty() {
+    let mut upload_file = std::fs::File::open(file_path)?;
+    let total_size = upload_file.metadata()?.len();
+    if total_size == 0 {
         anyhow::bail!("Tập tin rỗng (0 byte)");
     }
     let file_name = file_path
@@ -3468,15 +3334,12 @@ pub async fn send_attachment_in_layout(
         to_id
     };
     let client_id = next_client_message_id();
-    let total_size = file_bytes.len() as u64;
-    let chunk_size: usize = resolve_upload_chunk_size(None);
-    let total_chunks = file_bytes.len().div_ceil(chunk_size).max(1);
+    let chunk_size: usize = 1_048_576;
+    let total_chunks = total_size.div_ceil(chunk_size as u64).max(1);
     let target_type = if is_group { 11 } else { 2 };
 
     if is_image {
-        let (width, height) = image::load_from_memory(&file_bytes)
-            .map(|img| (img.width(), img.height()))
-            .unwrap_or((800, 600));
+        let (width, height) = image::image_dimensions(file_path).unwrap_or((800, 600));
         let mime = match ext.as_str() {
             "png" => "image/png",
             "webp" => "image/webp",
@@ -3491,8 +3354,12 @@ pub async fn send_attachment_in_layout(
         };
 
         let mut last_up_dec = Value::Null;
-        for (idx, chunk) in file_bytes.chunks(chunk_size).enumerate() {
-            let chunk_id = idx + 1;
+        let mut chunk_buf = Vec::new();
+        for chunk_id in 1..=total_chunks {
+            let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
+            if read_len == 0 {
+                break;
+            }
             let mut m = serde_json::Map::new();
             m.insert("totalChunk".into(), json!(total_chunks));
             m.insert("fileName".into(), json!(file_name));
@@ -3513,7 +3380,7 @@ pub async fn send_attachment_in_layout(
                 s.common_params()
             );
             let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, chunk)
+                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
         }
@@ -3610,8 +3477,9 @@ pub async fn send_attachment_in_layout(
                 "{file_host}{single_ep}?{}&params={params}&type={target_type}",
                 s.common_params()
             );
+            let fallback_bytes = std::fs::read(file_path)?;
             let r = s
-                .post_multipart(&url, "fileContent", &file_name, mime, &file_bytes)
+                .post_multipart(&url, "fileContent", &file_name, mime, &fallback_bytes)
                 .await?;
             s.maybe_decrypt(r, s.session_key_bytes()).await
         };
@@ -3644,9 +3512,9 @@ pub async fn send_attachment_in_layout(
         // renders the sent photo immediately without an extra network round-trip.
         let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
         // Best effort: a failed cache write only costs one thumbnail re-download.
-        let _ = std::fs::write(
+        let _ = std::fs::copy(
+            file_path,
             crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png")),
-            &file_bytes,
         );
 
         let msg_id = send_resp
@@ -3692,6 +3560,7 @@ pub async fn send_attachment_in_layout(
             link_thumb: Some(final_thumb),
             link_src: Some("Hình ảnh Zalo".into()),
             media_group: layout.filter(|_| joined_album).cloned(),
+            media_size: Some([width, height]).filter(|&[w, h]| w > 0 && h > 0),
             ..Default::default()
         };
         return Ok((send_resp, cm));
@@ -3714,8 +3583,7 @@ pub async fn send_attachment_in_layout(
         "txt" | "md" | "log" => "text/plain",
         _ => "application/octet-stream",
     };
-    let checksum = md5_hex_bytes(&file_bytes);
-    let checksum_sha = sha256_hex_bytes(&file_bytes);
+    let checksum = md5_hex_file(file_path)?;
     let upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
@@ -3723,8 +3591,12 @@ pub async fn send_attachment_in_layout(
     };
 
     let mut last_up_dec = Value::Null;
-    for (idx, chunk) in file_bytes.chunks(chunk_size).enumerate() {
-        let chunk_id = idx + 1;
+    let mut chunk_buf = Vec::new();
+    for chunk_id in 1..=total_chunks {
+        let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
+        if read_len == 0 {
+            break;
+        }
         let mut m = serde_json::Map::new();
         m.insert("totalChunk".into(), json!(total_chunks));
         m.insert("fileName".into(), json!(file_name));
@@ -3744,7 +3616,7 @@ pub async fn send_attachment_in_layout(
             s.common_params()
         );
         let up_raw = s
-            .post_multipart(&url, "chunkContent", &file_name, mime, chunk)
+            .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
             .await
             .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
         last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
@@ -3760,16 +3632,13 @@ pub async fn send_attachment_in_layout(
     }
 
     let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
-    let file_id = pick_str(data_node, &["fileId"]).filter(|id| id != "-1");
+    let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");
     let client_file_id = data_node
         .get("clientFileId")
         .cloned()
         .unwrap_or_else(|| json!(client_id));
     let mut file_url = pick_str(data_node, &["fileUrl", "url", "normalUrl"]).unwrap_or_default();
-    if file_url.is_empty()
-        && (FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-            || crate::socket::is_ws_outbound_connected())
-    {
+    if file_url.is_empty() && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(fid) = file_id.as_deref() {
             match wait_for_file_done(fid, FILE_DONE_TIMEOUT).await {
                 Some(url) => file_url = url,
@@ -3782,7 +3651,7 @@ pub async fn send_attachment_in_layout(
     }
 
     if is_video && !file_url.is_empty() {
-        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path, &file_bytes);
+        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path);
         let thumb_url = match generate_video_thumbnail_jpeg(file_path, vid_w, vid_h) {
             Some(jpeg) => upload_video_thumbnail(
                 s,
@@ -3807,13 +3676,15 @@ pub async fn send_attachment_in_layout(
             is_group,
             client_id,
             &s.imei,
-            &file_url,
-            &thumb_url,
-            duration_ms,
-            vid_w,
-            vid_h,
-            total_size,
-            caption,
+            NativeVideoForward {
+                video_url: &file_url,
+                thumb_url: &thumb_url,
+                duration_ms,
+                width: vid_w,
+                height: vid_h,
+                file_size: total_size,
+                caption,
+            },
         );
         if let Ok(enc) = s.encoded_params(&fwd_params) {
             let fwd_url = format!("{file_host}{fwd_ep}?{}", s.common_params());
@@ -3846,13 +3717,11 @@ pub async fn send_attachment_in_layout(
                             kind: crate::message_model::MessageKind::Video,
                             link_url: Some(file_url),
                             link_thumb: (!thumb_url.is_empty()).then_some(thumb_url),
-                            link_title: Some(format!(
-                                "{file_name} ({})",
-                                format_file_size(total_size)
-                            )),
+                            link_title: Some(file_name.clone()),
                             link_desc: (!caption.trim().is_empty())
                                 .then(|| caption.trim().to_string()),
                             link_src: Some("Video Zalo".into()),
+                            media_size: Some([vid_w, vid_h]).filter(|&[w, h]| w > 0 && h > 0),
                             ..Default::default()
                         };
                         return Ok((fwd_resp, cm));
@@ -3878,21 +3747,28 @@ pub async fn send_attachment_in_layout(
         } else {
             "/api/message/asyncfile/msg"
         };
-        let body = build_asyncfile_msg_payload(
-            clean_target,
-            is_group,
-            &fid,
-            &file_url,
-            &file_name,
-            &ext,
-            total_size,
-            client_file_id,
-            &checksum,
-            &checksum_sha,
-            is_video,
-            &s.imei,
-        )?;
-        let params = s.encoded_params(&body)?;
+        let mut msg_obj = serde_json::Map::new();
+        msg_obj.insert("fileId".into(), json!(fid));
+        msg_obj.insert("checksum".into(), json!(checksum));
+        msg_obj.insert("checksumSha".into(), json!(""));
+        msg_obj.insert("extention".into(), json!(ext));
+        msg_obj.insert("extension".into(), json!(ext));
+        msg_obj.insert("totalSize".into(), json!(total_size));
+        msg_obj.insert("fileName".into(), json!(file_name));
+        msg_obj.insert("clientId".into(), client_file_id);
+        msg_obj.insert("fType".into(), json!(if is_video { 2 } else { 1 }));
+        msg_obj.insert("fileCount".into(), json!(0));
+        msg_obj.insert("fdata".into(), json!("{}"));
+        if is_group {
+            msg_obj.insert("grid".into(), json!(clean_target));
+        } else {
+            msg_obj.insert("toid".into(), json!(clean_target));
+        }
+        msg_obj.insert("fileUrl".into(), json!(file_url));
+        msg_obj.insert("zsource".into(), json!(-1));
+        msg_obj.insert("ttl".into(), json!(0));
+
+        let params = s.encoded_params(&Value::Object(msg_obj))?;
         let url = format!("{file_host}{msg_ep}?{}", s.common_params());
         let r = s.post_form(&url, format!("params={params}")).await?;
         s.maybe_decrypt(r, s.session_key_bytes()).await
@@ -3956,7 +3832,7 @@ pub async fn send_attachment_in_layout(
         } else {
             Some(final_url)
         },
-        link_title: Some(format!("{file_name} ({})", format_file_size(total_size))),
+        link_title: Some(file_name),
         link_desc: if caption.trim().is_empty() {
             None
         } else {
@@ -4064,10 +3940,7 @@ pub async fn send_voice_message(
         .and_then(|d| pick_str(d, &["fileUrl", "url", "normalUrl", "href"]))
         .unwrap_or_default()
         .is_empty();
-    if need_url
-        && (FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-            || crate::socket::is_ws_outbound_connected())
-    {
+    if need_url && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         let fid = send_resp
             .get("data")
             .and_then(|d| pick_str(d, &["fileId"]).filter(|id| id != "-1"))
@@ -4365,7 +4238,7 @@ pub fn extract_first_url(text: &str) -> Option<String> {
         .or_else(|| trimmed.find("http://"))?;
     let after = &trimmed[pos..];
     let end = after.find(char::is_whitespace).unwrap_or(after.len());
-    let url = after[..end].trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | ';'));
+    let url = after[..end].trim_end_matches([')', ']', ',', ';']);
     if url.len() >= 10 {
         Some(url.to_string())
     } else {
@@ -4447,7 +4320,7 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
 
         if tag
             .get(1..5)
-            .map_or(false, |s| s.eq_ignore_ascii_case("meta"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("meta"))
         {
             let key = extract_meta_attr(tag, "property")
                 .or_else(|| extract_meta_attr(tag, "name"))
@@ -4476,7 +4349,7 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
         } else if og_title.is_empty()
             && tag
                 .get(1..6)
-                .map_or(false, |s| s.eq_ignore_ascii_case("title"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("title"))
         {
             if let Some(close) = cursor.find("</") {
                 let raw_t = unescape_html_entities(&cursor[..close]);
@@ -4618,19 +4491,6 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
-    send_link_message_with_mentions(s, to_id, text, meta, is_group, &[], now).await
-}
-
-/// Send a rich link message with optional group `@mention` metadata (`mentionInfo`).
-pub async fn send_link_message_with_mentions(
-    s: &Session,
-    to_id: &str,
-    text: &str,
-    meta: &LinkMetadata,
-    is_group: bool,
-    mentions: &[WireMention],
-    now: u64,
-) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -4656,12 +4516,10 @@ pub async fn send_link_message_with_mentions(
 
     let res: Result<Value> = async {
         if is_group {
-            let clean_grid = clean_group_id(to_id);
-            let mention_info = if mentions.is_empty() {
-                "[]".to_string()
-            } else {
-                serialize_mention_info(&realign_mentions_to_clean_text(text, msg_str, mentions))
-            };
+            let clean_grid = to_id
+                .trim_start_matches("group_")
+                .trim_start_matches('g')
+                .trim_start_matches('G');
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),
@@ -4673,7 +4531,7 @@ pub async fn send_link_message_with_mentions(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!(mention_info)),
+                ("mentionInfo", json!("[]")),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -4746,9 +4604,7 @@ pub async fn send_link_message_with_mentions(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                let fb_mentions =
-                    realign_mentions_to_clean_text(text, &fallback_text, mentions);
-                send_group_message_with_mentions(s, to_id, &fallback_text, &fb_mentions, now).await
+                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -4986,7 +4842,7 @@ pub async fn fetch_sticker_store_packs(s: &Session) -> Result<Vec<StickerPackInf
     }
 
     // Sort newest packs first (`id` descending) so modern Zalo packs appear at the top of the store
-    packs.sort_by(|a, b| b.id.cmp(&a.id));
+    packs.sort_by_key(|pack| std::cmp::Reverse(pack.id));
     if let Ok(txt) = serde_json::to_string(&packs) {
         let _ = std::fs::write(&cache_path, txt);
     }
@@ -5368,7 +5224,7 @@ async fn query_sticker_endpoints_once(
     // Merge and boost stickers that matched across multiple endpoints/queries
     let mut score_map: std::collections::HashMap<u64, (u64, u32, u8)> =
         std::collections::HashMap::new();
-    for batch in sugg_batches.into_iter().chain(search_batches.into_iter()) {
+    for batch in sugg_batches.into_iter().chain(search_batches) {
         for (cid, sid, stype, weight) in batch {
             score_map
                 .entry(sid)
@@ -5445,7 +5301,7 @@ pub async fn search_stickers_by_keyword(s: &Session, keyword: &str) -> Result<Ve
     }
 
     // Prioritize modern illustrated Zalo character packs (`cate_id` descending, matching Zalo PC's
-    // `pointCate` ranking) and exclude legacy round-emoji/photo-meme packs when character packs exist.
+    /// `pointCate` ranking) and exclude legacy round-emoji/photo-meme packs when character packs exist.
     const LEGACY_NON_CHAR_PACKS: &[u64] = &[
         0, 50, 10788, 11190, 11984, 11998, 12002, 12003, 12024, 12658,
     ];
@@ -5505,6 +5361,7 @@ pub async fn search_stickers_by_keyword(s: &Session, keyword: &str) -> Result<Ve
 /// Send a quote/reply message (`sendQuoteMessage` / `sendGroupQuoteMessage` in `compact-app-pc.b7bec208c4c8f73e09f8.js:14317494`):
 /// - 1-1 (`cmd 11771`): `POST {domains.chat}/api/message/quote?{common}`
 /// - Group (`cmd 11197`): `POST {domains.group}/api/group/quote?{common}`
+///
 /// Automatically falls back to `send_message` / `send_group_message` if the quoted message lacks a server ID.
 pub async fn send_quote_message(
     s: &Session,
@@ -5556,6 +5413,742 @@ pub(crate) fn quote_target(
     }
 }
 
+fn is_video_url_like(url: &str) -> bool {
+    let l = url.trim().to_ascii_lowercase();
+    (l.starts_with("http://") || l.starts_with("https://"))
+        && (l.ends_with(".mp4")
+            || l.ends_with(".mov")
+            || l.ends_with(".webm")
+            || l.ends_with(".mkv")
+            || l.ends_with(".avi")
+            || l.contains("/video/")
+            || l.contains("videomedia")
+            || l.contains("video-")
+            || l.contains("video.")
+            || l.contains(".dlmd.me"))
+}
+
+fn is_image_filename_only(s: &str) -> bool {
+    let l = s.trim().to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".jfif", ".tiff", ".heic", ".avif",
+    ]
+    .iter()
+    .any(|ext| l.ends_with(ext))
+}
+
+fn is_raw_json_literal(s: &str) -> bool {
+    let t = s.trim();
+    ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+        && serde_json::from_str::<Value>(t).is_ok()
+}
+
+fn clean_quote_text_candidate(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "sendBubbleMessage" || is_raw_json_literal(t) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn clean_media_quote_caption(
+    raw: Option<&str>,
+    reject_image_filenames: bool,
+    extra_skip: &[&str],
+) -> Option<String> {
+    let t = clean_quote_text_candidate(raw?)?;
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return None;
+    }
+    if t.len() > 20 && !t.contains(' ') && !t.contains('.') {
+        return None;
+    }
+    if extra_skip.iter().any(|s| t.eq_ignore_ascii_case(s)) {
+        return None;
+    }
+    if reject_image_filenames && is_image_filename_only(&t) {
+        return None;
+    }
+    Some(t)
+}
+
+fn format_media_quote_label(
+    prefix: &str,
+    alt_prefix: Option<&str>,
+    caption: Option<String>,
+) -> String {
+    let Some(cap) = caption else {
+        return prefix.to_string();
+    };
+    let c = cap.trim();
+    if c.is_empty() || c == prefix || alt_prefix.is_some_and(|a| c == a) {
+        return prefix.to_string();
+    }
+    if c.starts_with(prefix) && c[prefix.len()..].starts_with(char::is_whitespace) {
+        let rest = c[prefix.len()..].trim();
+        return if rest.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix} {rest}")
+        };
+    }
+    if let Some(alt) = alt_prefix {
+        if c.starts_with(alt) && c[alt.len()..].starts_with(char::is_whitespace) {
+            let rest = c[alt.len()..].trim();
+            return if rest.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix} {rest}")
+            };
+        }
+    }
+    format!("{prefix} {c}")
+}
+
+/// Returns `true` when `reply_to_text` is absent, blank, or carries unparsed wire JSON / CDN URLs.
+pub(crate) fn is_missing_or_raw_quote_text(text: Option<&str>) -> bool {
+    match text.map(str::trim) {
+        None | Some("") => true,
+        Some(t) => {
+            is_raw_json_literal(t)
+                || t == "sendBubbleMessage"
+                || is_zalo_photo_cdn_url(t)
+                || is_video_url_like(t)
+        }
+    }
+}
+
+/// Canonical display summary for a `ChatMessage` when it is quoted in a reply.
+pub(crate) fn quote_preview_text(quoted: &ChatMessage) -> String {
+    let raw_text = quoted
+        .text
+        .strip_prefix("[Đã thu hồi] ")
+        .unwrap_or(&quoted.text)
+        .trim();
+
+    if quoted.sticker_id.is_some()
+        || quoted.kind == crate::message_model::MessageKind::Sticker
+        || raw_text == "[Nhãn dán]"
+    {
+        return "[Nhãn dán]".to_string();
+    }
+    if quoted.kind == crate::message_model::MessageKind::Voice
+        || quoted.link_src.as_deref() == Some("Thoại Zalo")
+        || raw_text == "[Tin nhắn thoại]"
+    {
+        return "[Tin nhắn thoại]".to_string();
+    }
+    if quoted.kind == crate::message_model::MessageKind::Video
+        || quoted.link_src.as_deref() == Some("Video Zalo")
+        || raw_text == "[Video]"
+        || raw_text.starts_with("[Video] ")
+        || quoted.link_url.as_deref().is_some_and(is_video_url_like)
+    {
+        let cap = clean_media_quote_caption(Some(raw_text), false, &["Video", "[Tập tin]"])
+            .filter(|s| !s.starts_with("[Tập tin]"))
+            .or_else(|| clean_media_quote_caption(quoted.link_desc.as_deref(), false, &["Video"]));
+        return format_media_quote_label("[Video]", None, cap);
+    }
+    let is_photo_like = quoted.kind == crate::message_model::MessageKind::Photo
+        || quoted.kind == crate::message_model::MessageKind::Gif
+        || quoted.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || raw_text == "[Hình ảnh]"
+        || raw_text.starts_with("[Hình ảnh] ")
+        || raw_text == "[Photo]"
+        || raw_text.starts_with("[Photo] ")
+        || (!matches!(
+            quoted.kind,
+            crate::message_model::MessageKind::Link
+                | crate::message_model::MessageKind::File
+                | crate::message_model::MessageKind::Action
+                | crate::message_model::MessageKind::WebContent
+        ) && (quoted
+            .link_url
+            .as_deref()
+            .is_some_and(is_zalo_photo_cdn_url)
+            || quoted
+                .link_thumb
+                .as_deref()
+                .is_some_and(is_zalo_photo_cdn_url)));
+    if is_photo_like {
+        let cap = clean_media_quote_caption(Some(raw_text), false, &["Hình ảnh", "Photo"])
+            .or_else(|| {
+                clean_media_quote_caption(
+                    quoted.link_desc.as_deref(),
+                    true,
+                    &["Hình ảnh", "Photo"],
+                )
+            });
+        return format_media_quote_label("[Hình ảnh]", Some("[Photo]"), cap);
+    }
+    if quoted.kind == crate::message_model::MessageKind::File
+        || quoted.link_src.as_deref() == Some("Tập tin Zalo")
+        || raw_text == "[Tập tin]"
+        || raw_text.starts_with("[Tập tin] ")
+    {
+        if raw_text.starts_with("[Tập tin] ") && !raw_text.to_ascii_lowercase().contains("renewmedia")
+        {
+            return raw_text.to_string();
+        }
+        let has_file_meta = quoted.link_title.is_some() || quoted.link_url.is_some();
+        if has_file_meta {
+            let resolved = resolve_attachment_file_name(
+                quoted.link_title.as_deref(),
+                raw_text,
+                quoted.link_url.as_deref().unwrap_or_default(),
+            );
+            if resolved != "tap_tin_zalo" {
+                return format!("[Tập tin] {resolved}");
+            }
+        }
+        return "[Tập tin]".to_string();
+    }
+    if is_raw_json_literal(raw_text) {
+        return normalize_quote_raw_msg(raw_text).unwrap_or_default();
+    }
+    quoted.text.clone()
+}
+
+fn normalize_quote_type(q: &Value) -> String {
+    let raw = q
+        .get("cliMsgType")
+        .or_else(|| q.get("msgType"))
+        .or_else(|| q.get("type"));
+    let numeric = raw.and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    if let Some(code) = numeric {
+        return match code {
+            1 => "chat.text",
+            2 | 11 | 32 => "chat.photo",
+            3 | 31 => "chat.voice",
+            4 | 13 | 36 | 401..=404 => "chat.sticker",
+            5 | 37 => "chat.doodle",
+            6 | 38 => "chat.contact",
+            7 | 23 | 49 => "chat.gif",
+            17 | 24 | 43 => "chat.location",
+            18 | 44 => "chat.video",
+            19 | 46 => "chat.file",
+            20 | 45 => "chat.undo",
+            -27 => "chat.deleted",
+            -28 => "chat.vanish",
+            21 | 52 | 53 => "chat.webcontent",
+            25 => "chat.ecard",
+            26 => "group.poll",
+            40 => "chat.link",
+            _ => "",
+        }
+        .to_string();
+    }
+    raw.and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn quote_attach_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn quote_has_voice_params(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.get("m4a").is_some() || obj.get("voice").is_some() || obj.get("waveform").is_some() {
+        return true;
+    }
+    obj.get("params")
+        .and_then(parse_embedded_json)
+        .and_then(|p| p.as_object().cloned())
+        .is_some_and(|p| {
+            p.get("m4a").is_some() || p.get("voice").is_some() || p.get("waveform").is_some()
+        })
+}
+
+fn quote_has_file_params(v: &Value, link_url: Option<&str>) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.get("fileName").is_some()
+        || obj.get("fileExt").is_some()
+        || obj.get("fileSize").is_some()
+        || link_url.is_some_and(|u| u.to_ascii_lowercase().contains("/renewmedia"))
+    {
+        return true;
+    }
+    obj.get("params")
+        .and_then(parse_embedded_json)
+        .and_then(|p| p.as_object().cloned())
+        .is_some_and(|p| {
+            p.get("fileName").is_some() || p.get("fileExt").is_some() || p.get("fileSize").is_some()
+        })
+}
+
+/// Normalize a raw quote text field (`q.msg`) when it may hold empty whitespace, JSON, or CDN URLs.
+pub(crate) fn normalize_quote_raw_msg(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "sendBubbleMessage" {
+        return None;
+    }
+    if is_raw_json_literal(t) {
+        let parsed = serde_json::from_str::<Value>(t).ok()?;
+        let synthetic = json!({ "attach": parsed });
+        return resolve_quote_text(&synthetic);
+    }
+    if is_zalo_photo_cdn_url(t) {
+        return Some("[Hình ảnh]".to_string());
+    }
+    if is_video_url_like(t) {
+        return Some("[Video]".to_string());
+    }
+    Some(t.to_string())
+}
+
+fn resolve_quote_text(q: &Value) -> Option<String> {
+    let q_type = normalize_quote_type(q);
+    let attach_val = q.get("attach").and_then(parse_embedded_json);
+    let raw_msg_val = q
+        .get("msg")
+        .or_else(|| q.get("message"))
+        .or_else(|| q.get("content"));
+    let raw_msg_json = raw_msg_val.and_then(|v| {
+        if v.is_object() || v.is_array() {
+            Some(v.clone())
+        } else {
+            parse_embedded_json(v)
+        }
+    });
+    let raw_msg_str = raw_msg_val
+        .and_then(Value::as_str)
+        .and_then(clean_quote_text_candidate);
+
+    let meta_val = attach_val.as_ref().or(raw_msg_json.as_ref());
+    let meta_obj = meta_val.and_then(Value::as_object);
+    let (link_url, _link_title, link_desc, link_thumb, link_src) = meta_val
+        .map(extract_link_info)
+        .unwrap_or((None, None, None, None, None));
+
+    let attach_action = meta_obj
+        .and_then(|o| quote_attach_str(o, &["action"]))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let attach_title_raw = meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
+    let attach_desc_raw = link_desc
+        .as_deref()
+        .or_else(|| meta_obj.and_then(|o| quote_attach_str(o, &["description", "caption", "desc"])));
+
+    if matches!(q_type.as_str(), "chat.undo" | "undo") {
+        return Some("[Tin nhắn đã thu hồi]".to_string());
+    }
+    if q_type == "chat.deleted" {
+        return Some("[Tin nhắn đã bị xóa]".to_string());
+    }
+    if q_type == "chat.vanish" {
+        return Some("[Tin nhắn đã tự xóa]".to_string());
+    }
+
+    let is_sticker_quote = matches!(q_type.as_str(), "chat.sticker" | "sticker")
+        || meta_val.and_then(extract_sticker_info).is_some()
+        || attach_action == "recommened.stickerset"
+        || raw_msg_str
+            .as_deref()
+            .is_some_and(|s| s.contains("ami_fat_cat_"))
+        || (q_type == "chat.doodle"
+            && link_url.is_none()
+            && link_thumb.is_none()
+            && raw_msg_str.is_none());
+    if is_sticker_quote {
+        return Some("[Nhãn dán]".to_string());
+    }
+
+    let is_voice_quote = matches!(q_type.as_str(), "chat.voice" | "voice")
+        || link_src.as_deref() == Some("Thoại Zalo")
+        || meta_val.is_some_and(quote_has_voice_params);
+    if is_voice_quote {
+        return Some("[Tin nhắn thoại]".to_string());
+    }
+
+    let is_video_quote = matches!(
+        q_type.as_str(),
+        "chat.video" | "video" | "chat.video.msg" | "chat.video.live.msg"
+    ) || link_src.as_deref() == Some("Video Zalo")
+        || meta_obj.is_some_and(|o| {
+            o.get("videoUrl").is_some()
+                || o.get("video_width").is_some()
+                || o.get("video_height").is_some()
+        })
+        || link_url.as_deref().is_some_and(is_video_url_like)
+        || raw_msg_str.as_deref().is_some_and(is_video_url_like);
+    if is_video_quote {
+        let cap = clean_media_quote_caption(raw_msg_str.as_deref(), false, &["Video"])
+            .or_else(|| clean_media_quote_caption(attach_desc_raw, false, &["Video"]))
+            .or_else(|| clean_media_quote_caption(attach_title_raw, true, &["Video"]));
+        return Some(format_media_quote_label("[Video]", None, cap));
+    }
+
+    let is_contact_or_call = matches!(q_type.as_str(), "chat.contact" | "contact");
+    if is_contact_or_call {
+        if attach_action == "recommened.link" {
+            let fallback = clean_quote_text_candidate(
+                raw_msg_str
+                    .as_deref()
+                    .or(attach_title_raw)
+                    .or(attach_desc_raw)
+                    .or(link_url.as_deref())
+                    .unwrap_or_default(),
+            );
+            return Some(fallback.unwrap_or_else(|| "[Liên kết]".to_string()));
+        }
+        if attach_action == "recommened.misscall" {
+            return Some("[Cuộc gọi nhỡ]".to_string());
+        }
+        if attach_action.starts_with("recommened.calling")
+            || attach_action.starts_with("recommened.receivecall")
+            || attach_action.starts_with("recommened.calltime")
+        {
+            return Some("[Cuộc gọi]".to_string());
+        }
+        let detail = clean_media_quote_caption(raw_msg_str.as_deref(), false, &["Danh thiếp"])
+            .or_else(|| clean_media_quote_caption(attach_title_raw, false, &["Danh thiếp"]))
+            .or_else(|| clean_media_quote_caption(attach_desc_raw, false, &["Danh thiếp"]));
+        return Some(format_media_quote_label("[Danh thiếp]", None, detail));
+    }
+
+    let is_location_quote = matches!(
+        q_type.as_str(),
+        "chat.location" | "chat.location.new" | "location"
+    );
+    if is_location_quote {
+        let detail = clean_media_quote_caption(raw_msg_str.as_deref(), false, &["Vị trí"])
+            .or_else(|| clean_media_quote_caption(attach_title_raw, false, &["Vị trí"]))
+            .or_else(|| clean_media_quote_caption(attach_desc_raw, false, &["Vị trí"]));
+        return Some(format_media_quote_label("[Vị trí]", None, detail));
+    }
+
+    let is_file_quote = matches!(q_type.as_str(), "chat.file" | "file" | "share.file")
+        || link_src.as_deref() == Some("Tập tin Zalo")
+        || (!matches!(
+            q_type.as_str(),
+            "chat.photo" | "photo" | "chat.doodle" | "doodle" | "chat.gif" | "gif"
+        ) && meta_val.is_some_and(|v| quote_has_file_params(v, link_url.as_deref())));
+    if is_file_quote {
+        if let Some(msg) = raw_msg_str.as_deref() {
+            if msg.starts_with("[Tập tin]") && !msg.to_ascii_lowercase().contains("renewmedia") {
+                return Some(msg.to_string());
+            }
+        }
+        let title_for_file = meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
+        let owned_param_name = meta_obj
+            .and_then(|o| o.get("params"))
+            .and_then(parse_embedded_json)
+            .and_then(|p| {
+                p.get("fileName")
+                    .or_else(|| p.get("mediaTitle"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let effective_title = title_for_file.or(owned_param_name.as_deref());
+        if effective_title.is_some() || link_url.is_some() {
+            let resolved = resolve_attachment_file_name(
+                effective_title,
+                raw_msg_str.as_deref().unwrap_or_default(),
+                link_url.as_deref().unwrap_or_default(),
+            );
+            if resolved != "tap_tin_zalo" {
+                return Some(format!("[Tập tin] {resolved}"));
+            }
+        }
+        if let Some(msg) = raw_msg_str.as_deref().filter(|m| {
+            !m.starts_with("http://")
+                && !m.starts_with("https://")
+                && !m.to_ascii_lowercase().contains("renewmedia")
+        }) {
+            return Some(format!("[Tập tin] {msg}"));
+        }
+        return Some("[Tập tin]".to_string());
+    }
+
+    let is_link_quote = matches!(
+        q_type.as_str(),
+        "chat.link" | "link" | "chat.recommended" | "share.link"
+    ) || attach_action == "recommened.link";
+    if is_link_quote {
+        return raw_msg_str
+            .or_else(|| attach_title_raw.map(str::to_string))
+            .or_else(|| attach_desc_raw.map(str::to_string))
+            .or(link_url)
+            .or_else(|| Some("[Liên kết]".to_string()));
+    }
+
+    let is_oa_or_poll = matches!(
+        q_type.as_str(),
+        "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "chat.ecard"
+            | "chat.list.action"
+            | "group.poll"
+    );
+    if is_oa_or_poll {
+        if let Some(msg) = raw_msg_str {
+            return Some(msg);
+        }
+        if let Some(card) = extract_oa_rich_card(&q_type, meta_val) {
+            if let Some(t) = card
+                .title
+                .or(card.description)
+                .or_else(|| card.items.into_iter().find(|it| !it.title.is_empty()).map(|it| it.title))
+            {
+                return Some(t);
+            }
+        }
+        if let Some(extracted) = meta_val.and_then(extract_content_text) {
+            if let Some(clean) = clean_quote_text_candidate(&extracted) {
+                return Some(clean);
+            }
+        }
+        return Some(if q_type == "group.poll" {
+            "[Bình chọn]".to_string()
+        } else {
+            "[Tin nhắn]".to_string()
+        });
+    }
+
+    let has_photo_media_url = link_src.as_deref() == Some("Hình ảnh Zalo")
+        || link_url.as_deref().is_some_and(is_zalo_photo_cdn_url)
+        || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url)
+        || raw_msg_str.as_deref().is_some_and(is_zalo_photo_cdn_url)
+        || (q_type.is_empty()
+            && raw_msg_str.is_none()
+            && attach_title_raw.is_none()
+            && (link_url.is_some() || link_thumb.is_some()));
+    let is_photo_quote = matches!(
+        q_type.as_str(),
+        "chat.photo" | "photo" | "chat.doodle" | "doodle" | "chat.gif" | "gif"
+    ) || has_photo_media_url;
+    if is_photo_quote {
+        let cap = clean_media_quote_caption(raw_msg_str.as_deref(), false, &["Hình ảnh", "Photo"])
+            .or_else(|| {
+                clean_media_quote_caption(attach_desc_raw, true, &["Hình ảnh", "Photo"])
+            })
+            .or_else(|| {
+                clean_media_quote_caption(attach_title_raw, true, &["Hình ảnh", "Photo"])
+            });
+        return Some(format_media_quote_label("[Hình ảnh]", Some("[Photo]"), cap));
+    }
+
+    if let Some(o) = meta_obj {
+        if o.get("action").and_then(Value::as_str) == Some("rtf") {
+            if let Some(title) = o.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(params_s) = o.get("params").and_then(Value::as_str) {
+                    let formatted = format_incoming_zalo_rtf(title, params_s);
+                    if !formatted.trim().is_empty() {
+                        return Some(formatted);
+                    }
+                }
+                return Some(title.to_string());
+            }
+        }
+    }
+
+    if let Some(msg) = raw_msg_str {
+        return Some(msg);
+    }
+
+    if let Some(mv) = meta_val {
+        if let Some(extracted) = extract_content_text(mv) {
+            return normalize_quote_raw_msg(&extracted);
+        }
+    }
+
+    None
+}
+
+/// Extract `(reply_to_id, reply_to_sender, reply_to_text)` from a Zalo `quote` payload.
+pub(crate) fn extract_quote_reply_fields(
+    q: &Value,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let parsed = if q.is_object() {
+        None
+    } else {
+        parse_embedded_json(q)
+    };
+    let q_obj = parsed.as_ref().unwrap_or(q);
+    if !q_obj.is_object() {
+        return (None, None, None);
+    }
+    let q_id = ["cliMsgId", "globalMsgId", "msgId"]
+        .iter()
+        .find_map(|key| wire_identity(q_obj.get(*key)))
+        .or_else(|| pick_str(q_obj, &["cliMsgId", "globalMsgId", "msgId"]));
+    let q_sender = pick_str(q_obj, &["fromD", "dName", "ownerId", "fromUid", "uidFrom"]);
+    let q_text = resolve_quote_text(q_obj);
+    (q_id, q_sender, q_text)
+}
+
+/// Extract an optional thumbnail image URL and `is_video` flag from a Zalo `quote` payload.
+pub(crate) fn extract_quote_thumb_url(q: &Value) -> Option<(String, bool)> {
+    let parsed = if q.is_object() {
+        None
+    } else {
+        parse_embedded_json(q)
+    };
+    let q_obj = parsed.as_ref().unwrap_or(q);
+    if !q_obj.is_object() {
+        return None;
+    }
+    let q_type = normalize_quote_type(q_obj);
+    if matches!(
+        q_type.as_str(),
+        "chat.undo" | "undo" | "chat.deleted" | "chat.vanish" | "chat.sticker" | "sticker"
+            | "chat.voice" | "voice" | "chat.file" | "file" | "share.file"
+    ) {
+        return None;
+    }
+    let attach_val = q_obj.get("attach").and_then(parse_embedded_json).or_else(|| {
+        q_obj
+            .get("msg")
+            .or_else(|| q_obj.get("content"))
+            .and_then(|v| {
+                if v.is_object() || v.is_array() {
+                    Some(v.clone())
+                } else {
+                    parse_embedded_json(v)
+                }
+            })
+    })?;
+    if extract_sticker_info(&attach_val).is_some() || quote_has_voice_params(&attach_val) {
+        return None;
+    }
+    let (link_url, _title, _desc, link_thumb, link_src) = extract_link_info(&attach_val);
+    let is_video = matches!(
+        q_type.as_str(),
+        "chat.video" | "video" | "chat.video.msg" | "chat.video.live.msg"
+    ) || link_src.as_deref() == Some("Video Zalo")
+        || attach_val.as_object().is_some_and(|o| {
+            o.get("videoUrl").is_some()
+                || o.get("video_width").is_some()
+                || o.get("video_height").is_some()
+        })
+        || link_url.as_deref().is_some_and(is_video_url_like);
+    let is_link_like = matches!(
+        q_type.as_str(),
+        "chat.link" | "link" | "chat.recommended" | "share.link" | "chat.contact" | "contact"
+    );
+    let candidate = if is_video || is_link_like {
+        link_thumb
+    } else {
+        link_thumb.or_else(|| {
+            link_url.filter(|u| {
+                !is_video_url_like(u)
+                    && (matches!(
+                        q_type.as_str(),
+                        "chat.photo" | "photo" | "chat.doodle" | "doodle" | "chat.gif" | "gif"
+                    ) || is_zalo_photo_cdn_url(u))
+            })
+        })
+    }?;
+    if !is_safe_external_image_url(&candidate)
+        || candidate.to_ascii_lowercase().contains("/renewmedia")
+        || is_video_url_like(&candidate)
+    {
+        return None;
+    }
+    Some((candidate, is_video))
+}
+
+fn merge_reply_metadata(existing: &mut ChatMessage, incoming: &ChatMessage) {
+    if existing.reply_to_id.is_none() && incoming.reply_to_id.is_some() {
+        existing.reply_to_id = incoming.reply_to_id.clone();
+    }
+    if existing.reply_to_sender.is_none() && incoming.reply_to_sender.is_some() {
+        existing.reply_to_sender = incoming.reply_to_sender.clone();
+    }
+    if existing.reply_to_thumb.is_none() && incoming.reply_to_thumb.is_some() {
+        existing.reply_to_thumb = incoming.reply_to_thumb.clone();
+    }
+    if is_missing_or_raw_quote_text(existing.reply_to_text.as_deref())
+        && !is_missing_or_raw_quote_text(incoming.reply_to_text.as_deref())
+    {
+        if existing.reply_to_id.is_none() || incoming.reply_to_id.is_some() {
+            existing.reply_to_id = incoming.reply_to_id.clone().or_else(|| existing.reply_to_id.clone());
+        }
+        if existing.reply_to_sender.is_none() || incoming.reply_to_sender.is_some() {
+            existing.reply_to_sender = incoming
+                .reply_to_sender
+                .clone()
+                .or_else(|| existing.reply_to_sender.clone());
+        }
+        existing.reply_to_text = incoming.reply_to_text.clone();
+    }
+    if !existing.wire_ref.fields.contains_key("quote") {
+        if let Some(q) = incoming.wire_ref.fields.get("quote") {
+            existing.wire_ref.fields.insert("quote".into(), q.clone());
+        }
+    }
+}
+
+/// Repair missing, blank, or unparsed quote previews on loaded thread messages from wire metadata
+/// and from matching target messages within the loaded conversation.
+pub(crate) fn repair_thread_quote_replies(messages: &mut [ChatMessage]) {
+    for msg in messages.iter_mut() {
+        if msg
+            .reply_to_text
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            msg.reply_to_text = None;
+        }
+        if is_missing_or_raw_quote_text(msg.reply_to_text.as_deref()) {
+            let wire_q = msg
+                .wire_ref
+                .fields
+                .get("quote")
+                .or_else(|| msg.history_source.as_ref().and_then(|v| v.pointer("/meta/quote")));
+            if let Some(q) = wire_q {
+                let (q_id, q_sender, q_text) = extract_quote_reply_fields(q);
+                if msg.reply_to_id.is_none() {
+                    msg.reply_to_id = q_id;
+                }
+                if msg.reply_to_sender.is_none() {
+                    msg.reply_to_sender = q_sender;
+                }
+                if let Some(txt) = q_text {
+                    msg.reply_to_text = Some(txt);
+                }
+            } else if let Some(raw) = msg.reply_to_text.as_deref() {
+                msg.reply_to_text = normalize_quote_raw_msg(raw);
+            }
+        }
+    }
+
+    let len = messages.len();
+    let mut backfills: Vec<(usize, String)> = Vec::new();
+    for idx in 0..len {
+        if !is_missing_or_raw_quote_text(messages[idx].reply_to_text.as_deref()) {
+            continue;
+        }
+        let Some(ref rid) = messages[idx].reply_to_id else {
+            continue;
+        };
+        if let Some(target_idx) = crate::message_navigation::unique_reference_index(messages, rid) {
+            if target_idx != idx {
+                let preview = quote_preview_text(&messages[target_idx]);
+                if !preview.trim().is_empty() {
+                    backfills.push((idx, preview));
+                }
+            }
+        }
+    }
+    for (idx, preview) in backfills {
+        messages[idx].reply_to_text = Some(preview);
+    }
+}
+
 /// Preserve the request client ID for reconciliation with a later server echo.
 pub(crate) async fn send_quote_message_with_client_id(
     s: &Session,
@@ -5563,19 +6156,6 @@ pub(crate) async fn send_quote_message_with_client_id(
     text: &str,
     quoted: &ChatMessage,
     is_group: bool,
-    now: u64,
-) -> Result<Value> {
-    send_quote_message_with_mentions(s, to_id, text, quoted, is_group, &[], now).await
-}
-
-/// Send a reply/quote message with optional group `@mention` metadata (`mentionInfo`).
-pub(crate) async fn send_quote_message_with_mentions(
-    s: &Session,
-    to_id: &str,
-    text: &str,
-    quoted: &ChatMessage,
-    is_group: bool,
-    mentions: &[WireMention],
     now: u64,
 ) -> Result<Value> {
     if s.login.is_none() {
@@ -5606,19 +6186,18 @@ pub(crate) async fn send_quote_message_with_mentions(
         now.saturating_sub(1000)
     };
 
+    let qmsg_text = quote_preview_text(quoted);
+
     let quote_res: Result<Value> = async {
         if quoted.id.starts_with("local_") || qmsg_id_num == 0 {
             anyhow::bail!("quoted message has no server id");
         }
         if is_group {
-            let clean_grid = clean_group_id(to_id);
-            let qmsg_text = if quoted.text.trim().is_empty() {
-                format_message_quote_preview(quoted)
-            } else {
-                quoted.text.clone()
-            };
+            let clean_grid = to_id
+                .trim_start_matches("group_")
+                .trim_start_matches('g')
+                .trim_start_matches('G');
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
-            let aligned_mentions = realign_mentions_to_clean_text(text, &clean_text, mentions);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("message", json!(clean_text)),
@@ -5635,14 +6214,6 @@ pub(crate) async fn send_quote_message_with_mentions(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
-            if !aligned_mentions.is_empty() {
-                if let Some(map) = body.as_object_mut() {
-                    map.insert(
-                        "mentionInfo".into(),
-                        json!(serialize_mention_info(&aligned_mentions)),
-                    );
-                }
-            }
             if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
                 map.insert("textProperties".into(), json!(tp));
             }
@@ -5669,11 +6240,6 @@ pub(crate) async fn send_quote_message_with_mentions(
                 "https://tt-chat3-wpa.api.zaloapp.com"
             } else {
                 &s.domains.chat
-            };
-            let qmsg_text = if quoted.text.trim().is_empty() {
-                format_message_quote_preview(quoted)
-            } else {
-                quoted.text.clone()
             };
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
             let mut body = obj(&[
@@ -5721,116 +6287,11 @@ pub(crate) async fn send_quote_message_with_mentions(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_mentions(s, to_id, text, mentions, now).await
+                send_group_message_with_client_id(s, to_id, text, now).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }
         }
-    }
-}
-
-/// Format a quoted-message preview label across realtime JSON, Sync V2 protobuf, and UI.
-///
-/// Ensures captionless media quotes render consistent tags (`[Hình ảnh]`, `[Video]`,
-/// `[Nhãn dán]`, `[Tập tin]`, `[Ghi âm]`) instead of blank quote boxes, while preserving
-/// user captions when present.
-pub fn format_quote_preview(
-    msg_text: Option<&str>,
-    cli_msg_type: Option<i64>,
-    msg_type: Option<&str>,
-    attach: Option<&Value>,
-) -> Option<String> {
-    let trimmed_text = msg_text.map(str::trim).filter(|s| !s.is_empty());
-    let attach_title = attach
-        .and_then(|a| pick_str(a, &["title", "description"]))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mt = msg_type.unwrap_or("").to_ascii_lowercase();
-    let media_tag = match cli_msg_type {
-        Some(32) => Some("[Hình ảnh]"),
-        Some(44) => Some("[Video]"),
-        Some(36) => Some("[Nhãn dán]"),
-        Some(46) => Some("[Tập tin]"),
-        Some(31) => Some("[Ghi âm]"),
-        _ if mt.contains("photo") || mt.contains("image") => Some("[Hình ảnh]"),
-        _ if mt.contains("video") => Some("[Video]"),
-        _ if mt.contains("sticker") => Some("[Nhãn dán]"),
-        _ if mt.contains("file") => Some("[Tập tin]"),
-        _ if mt.contains("voice") => Some("[Ghi âm]"),
-        _ => attach.and_then(|a| {
-            let action = a
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let href = a
-                .get("href")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let thumb = a
-                .get("thumb")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if a.get("catId").is_some() || action.contains("sticker") {
-                Some("[Nhãn dán]")
-            } else if action.contains("video") || href.ends_with(".mp4") || href.ends_with(".mov") {
-                Some("[Video]")
-            } else if action.contains("voice") || href.ends_with(".aac") || href.ends_with(".m4a") {
-                Some("[Ghi âm]")
-            } else if a.get("fileName").is_some() || action.contains("file") {
-                Some("[Tập tin]")
-            } else if !thumb.is_empty()
-                || href.contains("photo")
-                || href.ends_with(".jpg")
-                || href.ends_with(".jpeg")
-                || href.ends_with(".png")
-                || href.ends_with(".webp")
-            {
-                Some("[Hình ảnh]")
-            } else {
-                None
-            }
-        }),
-    };
-
-    let caption = trimmed_text.or(attach_title.as_deref());
-    match (media_tag, caption) {
-        (Some(tag), Some(cap)) => {
-            if cap.starts_with(tag) {
-                Some(cap.to_string())
-            } else {
-                Some(format!("{tag} {cap}"))
-            }
-        }
-        (Some(tag), None) => Some(tag.to_string()),
-        (None, Some(cap)) => Some(cap.to_string()),
-        (None, None) => None,
-    }
-}
-
-/// Format a concise reply-preview label for an existing `ChatMessage` (composer banner & outgoing quote).
-pub fn format_message_quote_preview(msg: &ChatMessage) -> String {
-    let trimmed = msg.text.trim();
-    if msg.sticker_id.is_some() {
-        return "[Nhãn dán]".to_string();
-    }
-    let tag = match msg.kind {
-        crate::message_model::MessageKind::Photo => Some("[Hình ảnh]"),
-        crate::message_model::MessageKind::Video => Some("[Video]"),
-        crate::message_model::MessageKind::Sticker => Some("[Nhãn dán]"),
-        crate::message_model::MessageKind::File => Some("[Tập tin]"),
-        crate::message_model::MessageKind::Voice => Some("[Ghi âm]"),
-        _ if msg.media_group.is_some() => Some("[Hình ảnh]"),
-        _ => None,
-    };
-    match tag {
-        Some(t) if trimmed.is_empty() => t.to_string(),
-        Some(t) if trimmed.starts_with(t) => trimmed.to_string(),
-        Some(t) => format!("{t} {trimmed}"),
-        None => trimmed.to_string(),
     }
 }
 
@@ -5918,142 +6379,6 @@ pub fn forward_content_for_message(msg: &ChatMessage) -> String {
     }
 }
 
-/// Returns `true` when `msg` is a Zalo file attachment that must be forwarded as a real file
-/// (or re-uploaded cleanly) rather than as plain text containing an expiring `/renewMedia` link.
-pub(crate) fn is_forwardable_file_message(msg: &ChatMessage) -> bool {
-    if msg.sticker_id.is_some_and(|id| id > 0) {
-        return false;
-    }
-    let has_url = msg
-        .link_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty());
-    if !has_url {
-        return false;
-    }
-    let is_renew_media = msg
-        .link_url
-        .as_deref()
-        .is_some_and(|u| u.to_ascii_lowercase().contains("/renewmedia"));
-    let is_photo = msg.kind == crate::message_model::MessageKind::Photo
-        || msg.link_src.as_deref() == Some("Hình ảnh Zalo")
-        || msg.link_url.as_deref().is_some_and(is_zalo_photo_cdn_url);
-    let is_video = is_forwardable_video_message(msg);
-    if is_photo || is_video {
-        return false;
-    }
-    msg.kind == crate::message_model::MessageKind::File
-        || msg.link_src.as_deref() == Some("Tập tin Zalo")
-        || is_renew_media
-}
-
-/// Returns `true` when `msg` is a Zalo video attachment.
-pub(crate) fn is_forwardable_video_message(msg: &ChatMessage) -> bool {
-    if msg.sticker_id.is_some_and(|id| id > 0) {
-        return false;
-    }
-    let Some(url) = msg.link_url.as_deref().filter(|u| !u.trim().is_empty()) else {
-        return false;
-    };
-    let lower = url.to_ascii_lowercase();
-    msg.kind == crate::message_model::MessageKind::Video
-        || msg.link_src.as_deref() == Some("Video Zalo")
-        || lower.ends_with(".mp4")
-        || lower.ends_with(".mov")
-        || lower.ends_with(".webm")
-        || lower.contains("/video/")
-        || lower.contains("videomedia")
-        || lower.contains(".dlmd.me")
-}
-
-/// Download a received file or video (with authenticated session HTTP client) and re-upload it
-/// via [`send_attachment_in_layout`] so recipients receive a fresh, readable attachment.
-async fn forward_file_or_video_via_reupload(
-    s: &Session,
-    target_id: &str,
-    target_is_group: bool,
-    msg: &ChatMessage,
-    now: u64,
-) -> Result<(Value, ChatMessage)> {
-    const MAX_FORWARD_FILE_BYTES: usize = 100 * 1024 * 1024;
-    let url = msg
-        .link_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Tin nhắn không có URL tập tin hợp lệ để chuyển tiếp"))?;
-    if !is_safe_external_image_url(url) {
-        anyhow::bail!("URL tập tin không hợp lệ hoặc không an toàn để chuyển tiếp");
-    }
-    let resp = s
-        .http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Không thể tải tập tin gốc để chuyển tiếp: {e}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "Không thể tải tập tin gốc (HTTP {}, liên kết có thể đã hết hạn)",
-            resp.status()
-        );
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_FORWARD_FILE_BYTES {
-            anyhow::bail!("Tập tin vượt quá giới hạn chuyển tiếp 100 MB");
-        }
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| anyhow::anyhow!("Lỗi đọc dữ liệu tập tin khi chuyển tiếp: {e}"))?;
-    if bytes.is_empty() {
-        anyhow::bail!("Tập tin tải về rỗng (0 byte), không thể chuyển tiếp");
-    }
-    if bytes.len() > MAX_FORWARD_FILE_BYTES {
-        anyhow::bail!("Tập tin vượt quá giới hạn chuyển tiếp 100 MB");
-    }
-
-    let resolved_name = resolve_attachment_file_name(msg.link_title.as_deref(), &msg.text, url);
-    let temp_dir = std::env::temp_dir().join(format!("hz_fwd_{now}_{}", std::process::id()));
-    std::fs::create_dir_all(&temp_dir)?;
-    let temp_path = temp_dir.join(&resolved_name);
-    let write_res = std::fs::write(&temp_path, &bytes);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        return Err(e.into());
-    }
-
-    let clean_text = msg
-        .text
-        .strip_prefix("[Đã thu hồi] ")
-        .unwrap_or(&msg.text)
-        .trim();
-    let caption = if clean_text.is_empty()
-        || clean_text.starts_with("[Tập tin]")
-        || clean_text.starts_with("[File]")
-        || clean_text.starts_with("[Video]")
-        || clean_text == "[Chia sẻ]"
-        || clean_text == resolved_name
-    {
-        ""
-    } else {
-        clean_text
-    };
-
-    let res = send_attachment_in_layout(
-        s,
-        target_id,
-        target_is_group,
-        &temp_path,
-        caption,
-        true,
-        None,
-    )
-    .await;
-    let _ = std::fs::remove_dir_all(&temp_dir);
-    res
-}
-
 /// Preserve the request client ID for reconciliation with a later server echo.
 pub async fn forward_message_with_client_id(
     s: &Session,
@@ -6062,25 +6387,11 @@ pub async fn forward_message_with_client_id(
     msg: &ChatMessage,
     now: u64,
 ) -> Result<Value> {
-    let (resp, _) =
-        forward_message_detailed_with_client_id(s, target_id, target_is_group, msg, now).await?;
-    Ok(resp)
-}
-
-/// Forward a message and optionally return the constructed outgoing `ChatMessage` when a media/file
-/// upload produced a real CDN attachment.
-pub async fn forward_message_detailed_with_client_id(
-    s: &Session,
-    target_id: &str,
-    target_is_group: bool,
-    msg: &ChatMessage,
-    now: u64,
-) -> Result<(Value, Option<ChatMessage>)> {
     if let Some(sid) = msg.sticker_id {
         if sid > 0 {
             let cid = msg.sticker_cate_id.unwrap_or(0);
             let stype = msg.sticker_type.unwrap_or(7);
-            let resp = send_sticker_with_client_id(
+            return send_sticker_with_client_id(
                 s,
                 target_id,
                 sid,
@@ -6089,8 +6400,7 @@ pub async fn forward_message_detailed_with_client_id(
                 target_is_group,
                 now,
             )
-            .await?;
-            return Ok((resp, None));
+            .await;
         }
     }
     // Clean text if message was previously marked as recalled
@@ -6100,12 +6410,10 @@ pub async fn forward_message_detailed_with_client_id(
         &msg.text
     };
 
-    // Prioritize rich-link card forwarding before photo/file downloads
+    // Prioritize rich-link card forwarding before photo CDN downloads
     let is_rich_link = (msg.kind == crate::message_model::MessageKind::Link
         || msg.kind == crate::message_model::MessageKind::WebContent)
         && msg.link_url.is_some()
-        && !is_forwardable_file_message(msg)
-        && !is_forwardable_video_message(msg)
         && (msg.link_title.is_some() || msg.link_thumb.is_some() || msg.link_desc.is_some());
 
     if is_rich_link {
@@ -6128,16 +6436,8 @@ pub async fn forward_message_detailed_with_client_id(
         if let Ok(resp) =
             send_link_message_with_client_id(s, target_id, text, &meta, target_is_group, now).await
         {
-            return Ok((resp, None));
+            return Ok(resp);
         }
-    }
-
-    // Forward file or video via authenticated download + re-upload so recipients can open/read it
-    // instead of receiving an expiring private `/renewMedia` link as plain text.
-    if is_forwardable_file_message(msg) || is_forwardable_video_message(msg) {
-        let (resp, cm) =
-            forward_file_or_video_via_reupload(s, target_id, target_is_group, msg, now).await?;
-        return Ok((resp, Some(cm)));
     }
 
     // Forward photo if message contains a photo CDN URL
@@ -6160,8 +6460,8 @@ pub async fn forward_message_detailed_with_client_id(
                             send_attachment(s, target_id, target_is_group, &temp_path, caption)
                                 .await;
                         let _ = std::fs::remove_file(&temp_path);
-                        if let Ok((resp_v, cm)) = res {
-                            return Ok((resp_v, Some(cm)));
+                        if let Ok((resp_v, _)) = res {
+                            return Ok(resp_v);
                         }
                     }
                 }
@@ -6170,12 +6470,11 @@ pub async fn forward_message_detailed_with_client_id(
     }
 
     let forward_text = forward_content_for_message(msg);
-    let resp = if target_is_group {
-        send_group_message_with_client_id(s, target_id, &forward_text, now).await?
+    if target_is_group {
+        send_group_message_with_client_id(s, target_id, &forward_text, now).await
     } else {
-        send_message_with_client_id(s, target_id, &forward_text, now).await?
-    };
-    Ok((resp, None))
+        send_message_with_client_id(s, target_id, &forward_text, now).await
+    }
 }
 
 /// Convert Zalo reaction icon code to visual emoji.
@@ -6257,36 +6556,6 @@ pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[cfg(test)]
-mod text_emoticon_tests {
-    use super::text_emoticons_to_emoji;
-
-    #[test]
-    fn known_codes_become_emoji_and_spacing_is_kept() {
-        assert_eq!(text_emoticons_to_emoji("/-strong"), "👍");
-        assert_eq!(text_emoticons_to_emoji("ok /-heart\n/-strong "), "ok ❤️\n👍 ");
-    }
-
-    #[test]
-    fn unknown_codes_and_embedded_text_are_untouched() {
-        assert_eq!(text_emoticons_to_emoji("/-xyz"), "/-xyz");
-        assert_eq!(text_emoticons_to_emoji("a/-strong"), "a/-strong");
-        assert_eq!(text_emoticons_to_emoji("path /-strong/x"), "path /-strong/x");
-        // Code stays verbatim (fenced blocks and inline spans), text around it converts.
-        assert_eq!(
-            text_emoticons_to_emoji("/-ok\n```\necho /-strong\n```\n/-heart"),
-            "👌\n```\necho /-strong\n```\n❤️"
-        );
-        assert_eq!(
-            text_emoticons_to_emoji("run `echo /-strong` /-strong"),
-            "run `echo /-strong` 👍"
-        );
-        assert!(matches!(
-            text_emoticons_to_emoji("plain text"),
-            std::borrow::Cow::Borrowed(_)
-        ));
-    }
-}
 
 /// Special reaction code sent to clear all of our own reactions on a message (`rType = -1`, `rIcon = ""`).
 pub const CLEAR_REACTION_CODE: &str = "/-remove";
@@ -6358,6 +6627,9 @@ pub async fn send_reaction(
         .unwrap_or(0);
 
     let (r_icon, r_type) = reaction_code_and_type(reaction);
+    if msg.is_restored() {
+        msg.action_message_id()?;
+    }
     let (g_msg_id_val, c_msg_id) = reaction_target_ids(msg, now);
 
     let inner_msg = json!({
@@ -6427,14 +6699,22 @@ pub async fn delete_message_for_me(
         .as_ref()
         .map(|l| l.uin.clone())
         .unwrap_or_else(|| "0".into());
+    let backup_sender = if msg.is_restored() {
+        wire_sender(msg.wire_ref.sender.as_ref())
+    } else {
+        None
+    };
     let owner_id = if msg.is_outgoing {
         my_uid.as_str()
     } else if !is_group {
         to_id
     } else {
-        &msg.sender
+        backup_sender.as_deref().unwrap_or(&msg.sender)
     };
-    let cli_id = if msg.ts > 0 {
+    let backup_client_id = msg.is_restored().then(|| client_message_id(msg)).flatten();
+    let cli_id = if let Some(id) = backup_client_id {
+        id
+    } else if msg.ts > 0 {
         msg.ts.to_string()
     } else {
         now.to_string()
@@ -6442,7 +6722,7 @@ pub async fn delete_message_for_me(
 
     let msgs_arr = json!([{
         "cliMsgId": cli_id,
-        "globalMsgId": msg.id,
+        "globalMsgId": msg.action_message_id()?,
         "ownerId": owner_id,
         "destId": to_id
     }]);
@@ -6489,33 +6769,6 @@ pub async fn delete_message_for_me(
     }
 }
 
-/// Resolve the authoritative Zalo server message ID required to recall a message.
-pub fn resolve_recall_server_id(msg: &ChatMessage) -> Option<String> {
-    server_message_id(msg).filter(|id| {
-        let trimmed = id.trim();
-        !trimmed.is_empty()
-            && trimmed != "0"
-            && !trimmed.starts_with("out_")
-            && !trimmed.starts_with("local_")
-    })
-}
-
-/// Zalo allows recalling one's own message within 24 hours of sending.
-pub fn can_recall_message(msg: &ChatMessage, now_ms: u64) -> bool {
-    if !msg.is_outgoing
-        || msg.text.trim() == "[Tin nhắn đã thu hồi]"
-        || msg.text.starts_with("[Đã thu hồi]")
-        || msg.text.trim() == VANISH_EXPIRED_TEXT
-    {
-        return false;
-    }
-    const RECALL_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-    if msg.ts <= 0 {
-        return true;
-    }
-    now_ms.saturating_sub(msg.ts as u64) <= RECALL_WINDOW_MS
-}
-
 pub(crate) fn build_recall_payload(
     to_id: &str,
     is_group: bool,
@@ -6523,22 +6776,44 @@ pub(crate) fn build_recall_payload(
     client_id: u64,
     imei: &str,
 ) -> Result<Value> {
-    let Some(msg_id) = resolve_recall_server_id(msg) else {
+    let action_id = msg.action_message_id()?;
+    let msg_id = action_id.trim();
+    if msg_id.is_empty() || msg_id.starts_with("out_") || msg_id.starts_with("local_") {
         anyhow::bail!("tin nhắn chưa có mã máy chủ");
+    }
+    let backup_client_id = if msg.is_restored() {
+        let archived = wire_identity(msg.wire_ref.client_id.as_ref());
+        let live = msg.client_message_id.trim();
+        if !live.is_empty() && live != "0" && archived.as_deref().is_some_and(|id| id != live) {
+            anyhow::bail!("Mã tin nhắn gốc không khớp mã hiện tại");
+        }
+        archived
+    } else {
+        None
     };
-    let cli_id = client_message_id(msg)
-        .or_else(|| wire_identity(msg.wire_ref.client_id.as_ref()))
-        .or_else(|| {
-            msg.history_source
-                .as_ref()
-                .and_then(|v| pick_str(v, &["cliMsgId", "clientId", "client_message_id"]))
-                .filter(|s| !s.trim().is_empty() && s.trim() != "0")
-        })
-        .or_else(|| (msg.ts > 0).then(|| msg.ts.to_string()))
-        .unwrap_or_else(|| client_id.to_string());
+    let cli_id = if let Some(id) = backup_client_id {
+        id
+    } else if !msg.client_message_id.trim().is_empty() && msg.client_message_id.trim() != "0"
+    {
+        msg.client_message_id.trim().to_string()
+    } else if let Some(h_cli) = msg
+        .history_source
+        .as_ref()
+        .and_then(|v| pick_str(v, &["cliMsgId", "clientId", "client_message_id"]))
+        .filter(|s| !s.trim().is_empty() && s.trim() != "0")
+    {
+        h_cli
+    } else if msg.ts > 0 {
+        msg.ts.to_string()
+    } else {
+        client_id.to_string()
+    };
 
     if is_group {
-        let clean_grid = clean_group_id(to_id);
+        let clean_grid = to_id
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G');
         Ok(obj(&[
             ("msgId", json!(msg_id)),
             ("grid", json!(clean_grid)),
@@ -6555,6 +6830,36 @@ pub(crate) fn build_recall_payload(
             ("cliMsgIdUndo", json!(cli_id)),
             ("imei", json!(imei)),
         ]))
+    }
+}
+
+#[cfg(test)]
+mod recall_payload_tests {
+    use super::*;
+
+    #[test]
+    fn restored_recall_rejects_conflicting_client_ids() {
+        let msg = ChatMessage {
+            id: "backup:1".into(),
+            client_message_id: "live-client".into(),
+            wire_ref: crate::message_model::WireMessageRef::from_raw(
+                &json!({"msgId": "server", "cliMsgId": "archived-client"}),
+            ),
+            ..Default::default()
+        };
+        assert!(build_recall_payload("thread", false, &msg, 1, "device").is_err());
+    }
+
+    #[test]
+    fn restored_recall_uses_live_client_id_when_archive_has_none() {
+        let msg = ChatMessage {
+            id: "backup:1".into(),
+            client_message_id: "live-client".into(),
+            wire_ref: crate::message_model::WireMessageRef::from_raw(&json!({"msgId": "server"})),
+            ..Default::default()
+        };
+        let payload = build_recall_payload("thread", false, &msg, 1, "device").unwrap();
+        assert_eq!(payload["cliMsgIdUndo"], "live-client");
     }
 }
 
@@ -6915,58 +7220,52 @@ pub async fn fetch_group_profiles(
     if s.login.is_none() || group_ids.is_empty() {
         return Ok((serde_json::Map::new(), std::collections::HashSet::new()));
     }
-    let clean_ids: Vec<String> = group_ids
-        .iter()
-        .map(|gid| {
-            gid.trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G')
-                .trim()
-                .to_string()
-        })
-        .filter(|c| !c.is_empty())
-        .collect();
-    let mut all_info = serde_json::Map::new();
-    let mut all_removed = std::collections::HashSet::new();
-
-    for chunk in clean_ids.chunks(40) {
-        let mut gv_zero = serde_json::Map::new();
-        for clean in chunk {
-            gv_zero.insert(clean.clone(), json!(0));
-        }
-        let gv_str = serde_json::to_string(&gv_zero)?;
-        let body = obj(&[("gridVerMap", json!(gv_str)), ("imei", json!(s.imei))]);
-        let params = s.encoded_params(&body)?;
-        let mg_url = format!(
-            "{}/api/group/getmg-v2?{}",
-            s.domains.group,
-            s.common_params()
-        );
-        let mg_resp = s.post_form(&mg_url, format!("params={params}")).await?;
-        let mut mg_dec = s.maybe_decrypt(mg_resp, s.session_key_bytes()).await;
-        if let Some(d_str) = mg_dec.get("data").and_then(Value::as_str) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
-                mg_dec["data"] = parsed;
-            }
-        }
-        let data_node = mg_dec
-            .pointer("/data/data")
-            .or_else(|| mg_dec.get("data"))
-            .unwrap_or(&mg_dec);
-        if let Some(info_map) = data_node.get("gridInfoMap").and_then(Value::as_object) {
-            for (k, v) in info_map {
-                all_info.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some(arr) = data_node.get("removedsGroup").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(id) = item.as_str() {
-                    all_removed.insert(id.to_string());
-                }
-            }
+    let mut gv_zero = serde_json::Map::new();
+    for gid in group_ids {
+        let clean = gid
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G')
+            .trim();
+        if !clean.is_empty() {
+            gv_zero.insert(clean.to_string(), json!(0));
         }
     }
-    Ok((all_info, all_removed))
+    let gv_str = serde_json::to_string(&gv_zero)?;
+    let body = obj(&[("gridVerMap", json!(gv_str)), ("imei", json!(s.imei))]);
+    let params = s.encoded_params(&body)?;
+    let mg_url = format!(
+        "{}/api/group/getmg-v2?{}",
+        s.domains.group,
+        s.common_params()
+    );
+    let mg_resp = s.post_form(&mg_url, format!("params={params}")).await?;
+    let mut mg_dec = s.maybe_decrypt(mg_resp, s.session_key_bytes()).await;
+    if let Some(d_str) = mg_dec.get("data").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
+            mg_dec["data"] = parsed;
+        }
+    }
+    let data_node = mg_dec
+        .pointer("/data/data")
+        .or_else(|| mg_dec.get("data"))
+        .unwrap_or(&mg_dec);
+    let info_map = data_node
+        .get("gridInfoMap")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let removed: std::collections::HashSet<String> = data_node
+        .get("removedsGroup")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((info_map, removed))
 }
 
 /// Extract up to 4 sorted member UIDs (`creatorId` first, then `adminIds`, then `memVerList`)
@@ -7051,14 +7350,14 @@ fn format_multi_group_avatar(
                 }
             }
         }
-        let clean_name = m_name.replace(';', " ").replace('|', " ");
-        let clean_ava = m_ava.replace(';', "").replace('|', "");
+        let clean_name = m_name.replace([';', '|'], " ");
+        let clean_ava = m_ava.replace([';', '|'], "");
         slots.push(format!("{clean_name}|{clean_ava}"));
     }
     if slots.is_empty() {
         return None;
     }
-    // If the group name is a comma-separated list of member names (e.g. "An, Bình, Chi"),
+    // If the group name is a comma-separated list of member names (e.g. "An, Bình, Hoàng"),
     // order the slots to match `fallback_names` so API-resolved and name-derived slots never swap positions.
     if fallback_names.len() >= 2 {
         slots.sort_by_key(|slot| {
@@ -7158,14 +7457,11 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
                                 }
                             }
                         }
-                        if let Some(n_mem) = info
-                            .get("totalMember")
-                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                            .filter(|&n| n > 0)
-                        {
-                            g.presentation.member_count = Some(n_mem);
-                            if g.preview.is_empty() {
-                                g.preview = format!("Nhóm · {n_mem} thành viên");
+                        if g.preview.is_empty() {
+                            if let Some(n_mem) = info.get("totalMember").and_then(Value::as_u64) {
+                                if n_mem > 0 {
+                                    g.preview = format!("Nhóm · {n_mem} thành viên");
+                                }
                             }
                         }
                     }
@@ -7236,420 +7532,15 @@ pub async fn get_mini_profiles(
             resp["data"] = parsed;
         }
     }
-    if let Some(code) = resp
-        .get("error_code")
-        .and_then(Value::as_i64)
-        .or_else(|| resp.pointer("/data/error_code").and_then(Value::as_i64))
-    {
-        if code != 0 {
-            let msg = resp
-                .get("error_message")
-                .and_then(Value::as_str)
-                .or_else(|| resp.pointer("/data/error_message").and_then(Value::as_str))
-                .unwrap_or("get_mini_profiles error");
-            anyhow::bail!("get_mini_profiles failed ({code}): {msg}");
-        }
-    }
     if let Some(profiles) = resp
         .pointer("/data/profiles")
         .or_else(|| resp.pointer("/data/data/profiles"))
         .or_else(|| resp.get("data"))
         .and_then(Value::as_object)
     {
-        let mut normalized = serde_json::Map::with_capacity(profiles.len());
-        for (k, v) in profiles {
-            let base = k.split('_').next().unwrap_or(k).trim();
-            let key = if base.is_empty() { k.as_str() } else { base };
-            normalized.insert(key.to_string(), v.clone());
-        }
-        return Ok(normalized);
+        return Ok(profiles.clone());
     }
     Ok(serde_json::Map::new())
-}
-
-/// Default batch size for `/api/social/group/members` profile resolution requests.
-pub const GROUP_MEMBER_PROFILE_CHUNK_SIZE: usize = 50;
-
-/// Full parsed roster & metadata extracted from a Zalo `getmg-v2` group info object.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GroupRosterMetadata {
-    pub member_uids: Vec<String>,
-    pub versioned_uids: std::collections::HashMap<String, String>,
-    pub creator_id: String,
-    pub admin_ids: Vec<String>,
-    pub inline_profiles: serde_json::Map<String, Value>,
-    pub total_member: Option<u64>,
-    pub members_restricted: bool,
-    pub has_more_member: bool,
-}
-
-fn json_id_string(v: &Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        let t = s.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    } else if let Some(n) = v.as_u64() {
-        return Some(n.to_string());
-    }
-    None
-}
-
-fn normalize_member_avatar_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.ends_with("/default")
-        || trimmed.contains("default_avatar")
-        || trimmed.contains("avatar_default")
-    {
-        return None;
-    }
-    if trimmed.starts_with("//") {
-        Some(format!("https:{trimmed}"))
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Parse all available member UIDs, roles, inline profiles, and restriction flags
-/// from a `getmg-v2` group info object without any hard cap.
-pub fn parse_group_roster_metadata(info: &Value) -> GroupRosterMetadata {
-    let mut meta = GroupRosterMetadata {
-        total_member: info
-            .get("totalMember")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())),
-        has_more_member: info
-            .get("hasMoreMember")
-            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
-            .is_some_and(|v| v != 0),
-        ..Default::default()
-    };
-
-    let parsed_setting = info.get("setting").and_then(|v| match v {
-        Value::Object(_) => Some(v.clone()),
-        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok(),
-        _ => None,
-    });
-    if let Some(ref st) = parsed_setting {
-        meta.members_restricted = st
-            .get("lockViewMember")
-            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
-            .is_some_and(|v| v != 0);
-    }
-
-    if let Some(creator) = info.get("creatorId").and_then(json_id_string) {
-        meta.creator_id = creator;
-    }
-
-    let mut admin_seen = std::collections::HashSet::new();
-    if let Some(admins) = info.get("adminIds").and_then(Value::as_array) {
-        for item in admins {
-            if let Some(aid) = json_id_string(item) {
-                if admin_seen.insert(aid.clone()) {
-                    meta.admin_ids.push(aid);
-                }
-            }
-        }
-    }
-
-    let mut raw_ids: Vec<String> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut push_uid = |uid: String| {
-        if !uid.is_empty() && seen_ids.insert(uid.clone()) {
-            raw_ids.push(uid);
-        }
-    };
-
-    if let Some(arr) = info.get("memVerList").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(raw) = item.as_str() {
-                let raw_trim = raw.trim();
-                let uid = raw_trim.split('_').next().unwrap_or("").trim();
-                if !uid.is_empty() {
-                    if raw_trim.contains('_') {
-                        meta.versioned_uids
-                            .entry(uid.to_string())
-                            .or_insert_with(|| raw_trim.to_string());
-                    }
-                    push_uid(uid.to_string());
-                }
-            }
-        }
-    }
-
-    if let Some(map) = info.get("memberVerMap").and_then(Value::as_object) {
-        for (uid_raw, ver_val) in map {
-            let uid = uid_raw.split('_').next().unwrap_or("").trim();
-            if !uid.is_empty() {
-                if let Some(ver) = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    meta.versioned_uids
-                        .entry(uid.to_string())
-                        .or_insert_with(|| format!("{uid}_{ver}"));
-                } else if let Some(ver) = ver_val.as_u64() {
-                    meta.versioned_uids
-                        .entry(uid.to_string())
-                        .or_insert_with(|| format!("{uid}_{ver}"));
-                }
-                push_uid(uid.to_string());
-            }
-        }
-    }
-
-    if let Some(arr) = info.get("memberIds").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(uid) = json_id_string(item) {
-                push_uid(uid);
-            }
-        }
-    }
-
-    for field in ["currentMems", "updateMems", "topMember"] {
-        if let Some(arr) = info.get(field).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(uid) = json_id_string(item) {
-                    push_uid(uid);
-                } else if let Some(uid) = item
-                    .get("id")
-                    .or_else(|| item.get("userId"))
-                    .or_else(|| item.get("uid"))
-                    .and_then(json_id_string)
-                {
-                    meta.inline_profiles
-                        .entry(uid.clone())
-                        .or_insert_with(|| item.clone());
-                    push_uid(uid);
-                }
-            }
-        }
-    }
-
-    if !meta.creator_id.is_empty() {
-        push_uid(meta.creator_id.clone());
-    }
-    for aid in &meta.admin_ids {
-        push_uid(aid.clone());
-    }
-
-    let mut ordered = Vec::with_capacity(raw_ids.len());
-    let mut ordered_seen = std::collections::HashSet::with_capacity(raw_ids.len());
-    if !meta.creator_id.is_empty() && ordered_seen.insert(meta.creator_id.clone()) {
-        ordered.push(meta.creator_id.clone());
-    }
-    for aid in &meta.admin_ids {
-        if ordered_seen.insert(aid.clone()) {
-            ordered.push(aid.clone());
-        }
-    }
-    for uid in raw_ids {
-        if ordered_seen.insert(uid.clone()) {
-            ordered.push(uid);
-        }
-    }
-    meta.member_uids = ordered;
-    meta
-}
-
-/// Build `SidebarMember` rows for all UIDs in `roster` using resolved `profiles` and inline
-/// profile metadata. When `include_unresolved` is `false`, UIDs without a resolved display name
-/// yet are omitted (for clean progressive updates); when `true`, unresolved UIDs fall back to
-/// `"Thành viên"`.
-pub fn build_sidebar_members_from_profiles(
-    roster: &GroupRosterMetadata,
-    profiles: &serde_json::Map<String, Value>,
-    include_unresolved: bool,
-) -> Vec<SidebarMember> {
-    let admin_set: std::collections::HashSet<&str> =
-        roster.admin_ids.iter().map(String::as_str).collect();
-    let mut members = Vec::with_capacity(roster.member_uids.len());
-
-    for uid in &roster.member_uids {
-        let profile = profiles
-            .get(uid)
-            .or_else(|| roster.inline_profiles.get(uid));
-        let resolved_name = profile
-            .and_then(|p| pick_str(p, &["displayName", "dName", "zaloName", "name", "display_name"]))
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty());
-
-        let m_name = match resolved_name {
-            Some(n) => n,
-            None if include_unresolved => "Thành viên".to_string(),
-            None => continue,
-        };
-
-        let m_ava = profile
-            .and_then(|p| pick_str(p, &["avatar", "avt", "profile_avatar", "avatar_25"]))
-            .and_then(|a| normalize_member_avatar_url(&a));
-
-        let role = if !roster.creator_id.is_empty() && uid == &roster.creator_id {
-            "creator".to_string()
-        } else if admin_set.contains(uid.as_str()) {
-            "admin".to_string()
-        } else {
-            "member".to_string()
-        };
-
-        members.push(SidebarMember {
-            id: uid.clone(),
-            name: m_name,
-            avatar: m_ava,
-            role,
-        });
-    }
-    members
-}
-
-/// Resolve member profiles in chunks off the UI thread, calling `on_chunk` after each batch so
-/// callers can stream partial progress to the UI cleanly. Errors in individual chunks are tolerated
-/// so remaining chunks still complete.
-pub async fn resolve_member_profiles_in_chunks<F, Fut, Cb>(
-    uids: &[String],
-    versioned_uids: &std::collections::HashMap<String, String>,
-    chunk_size: usize,
-    mut fetch_chunk: F,
-    mut on_chunk: Cb,
-) -> serde_json::Map<String, Value>
-where
-    F: FnMut(Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<serde_json::Map<String, Value>>>,
-    Cb: FnMut(usize, usize, &serde_json::Map<String, Value>),
-{
-    let mut accumulated = serde_json::Map::new();
-    let total = uids.len();
-    if total == 0 {
-        return accumulated;
-    }
-
-    let step = chunk_size.max(1);
-    let mut processed = 0usize;
-    for chunk in uids.chunks(step) {
-        let request_ids: Vec<String> = chunk
-            .iter()
-            .map(|uid| {
-                versioned_uids
-                    .get(uid)
-                    .cloned()
-                    .unwrap_or_else(|| uid.clone())
-            })
-            .collect();
-        if let Ok(mp) = fetch_chunk(request_ids).await {
-            for (k, v) in mp {
-                let base = k.split('_').next().unwrap_or(&k).trim();
-                let clean_key = if base.is_empty() {
-                    k
-                } else {
-                    base.to_string()
-                };
-                accumulated.insert(clean_key, v);
-            }
-        }
-        processed = (processed + chunk.len()).min(total);
-        on_chunk(processed, total, &accumulated);
-    }
-    accumulated
-}
-
-/// Optional paginated fallback via `/api/group/link/detail` + `/api/group/link/ginfo`
-/// (`mp = 1..=max_pages`) when `hasMoreMember != 0` and the group member list is not restricted.
-pub async fn fetch_group_link_members_pages(
-    s: &Session,
-    group_id: &str,
-    max_pages: u32,
-) -> Vec<(String, Value)> {
-    if s.login.is_none() || max_pages == 0 {
-        return Vec::new();
-    }
-    let clean = clean_group_id(group_id);
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    let Ok(detail_params) = s.encoded_params(&obj(&[("grid", json!(clean))])) else {
-        return Vec::new();
-    };
-    let detail_url = format!(
-        "{}/api/group/link/detail?{}&params={detail_params}",
-        s.domains.group,
-        s.common_params()
-    );
-    let Ok(detail_resp) = s.get(&detail_url).await else {
-        return Vec::new();
-    };
-    let mut detail_dec = s.maybe_decrypt(detail_resp, s.session_key_bytes()).await;
-    if let Some(d_str) = detail_dec.get("data").and_then(Value::as_str) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
-            detail_dec["data"] = parsed;
-        }
-    }
-    let link = detail_dec
-        .pointer("/data/data/link")
-        .or_else(|| detail_dec.pointer("/data/link"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string);
-    let Some(link) = link else {
-        return Vec::new();
-    };
-
-    let mut collected = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for page in 1..=max_pages {
-        let body = obj(&[
-            ("link", json!(link)),
-            ("avatar_size", json!(120)),
-            ("member_avatar_size", json!(120)),
-            ("mp", json!(page)),
-        ]);
-        let Ok(page_params) = s.encoded_params(&body) else {
-            break;
-        };
-        let page_url = format!(
-            "{}/api/group/link/ginfo?{}&params={page_params}",
-            s.domains.group,
-            s.common_params()
-        );
-        let Ok(page_resp) = s.get(&page_url).await else {
-            break;
-        };
-        let mut page_dec = s.maybe_decrypt(page_resp, s.session_key_bytes()).await;
-        if let Some(d_str) = page_dec.get("data").and_then(Value::as_str) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
-                page_dec["data"] = parsed;
-            }
-        }
-        let gdata = page_dec
-            .pointer("/data/data")
-            .or_else(|| page_dec.get("data"))
-            .unwrap_or(&page_dec);
-        let Some(arr) = gdata.get("currentMems").and_then(Value::as_array) else {
-            break;
-        };
-        if arr.is_empty() {
-            break;
-        }
-        let mut added_this_page = 0usize;
-        for item in arr {
-            if let Some(uid) = item
-                .get("id")
-                .or_else(|| item.get("userId"))
-                .or_else(|| item.get("uid"))
-                .and_then(json_id_string)
-            {
-                if seen.insert(uid.clone()) {
-                    collected.push((uid, item.clone()));
-                    added_this_page += 1;
-                }
-            }
-        }
-        let has_more = gdata
-            .get("hasMoreMember")
-            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
-            .is_some_and(|v| v != 0);
-        if added_this_page == 0 || !has_more {
-            break;
-        }
-    }
-    collected
 }
 
 /// Automatically resolve real display names and avatars for 1-1 and group threads that only have placeholder names.
@@ -7663,7 +7554,8 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
                     && (t.name.is_empty()
                         || is_placeholder_thread_name(&t.name, &t.id)
                         || is_generic_thread_name(&t.name)))
-                    || t.avatar.as_deref().unwrap_or("").is_empty())
+                    || t.avatar.as_deref().unwrap_or("").is_empty()
+                    || t.presentation.is_oa.is_none())
         })
         .map(|t| t.id.clone())
         .collect();
@@ -7673,6 +7565,9 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
             if let Ok(profiles) = get_mini_profiles(s, chunk).await {
                 for t in threads.iter_mut() {
                     if let Some(p) = profiles.get(&t.id) {
+                        if let Some(oa) = profile_is_oa(p) {
+                            t.presentation.is_oa = Some(oa);
+                        }
                         if !t.presentation.contact_name
                             && (t.name.is_empty()
                                 || is_placeholder_thread_name(&t.name, &t.id)
@@ -7735,14 +7630,11 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
                                 }
                             }
                         }
-                        if let Some(n_mem) = info
-                            .get("totalMember")
-                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-                            .filter(|&n| n > 0)
-                        {
-                            t.presentation.member_count = Some(n_mem);
-                            if t.preview.is_empty() {
-                                t.preview = format!("Nhóm · {n_mem} thành viên");
+                        if t.preview.is_empty() {
+                            if let Some(n_mem) = info.get("totalMember").and_then(Value::as_u64) {
+                                if n_mem > 0 {
+                                    t.preview = format!("Nhóm · {n_mem} thành viên");
+                                }
                             }
                         }
                     }
@@ -7822,11 +7714,7 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
                     })
                     .map(|(_, url)| url.as_str())
                     .unwrap_or("");
-                slots.push(format!(
-                    "{}|{}",
-                    p.replace(';', " ").replace('|', " "),
-                    matched_url
-                ));
+                slots.push(format!("{}|{}", p.replace([';', '|'], " "), matched_url));
             }
             let new_multi = format!("multi:{};{}", parts.len(), slots.join(";"));
             if should_replace_avatar(t.avatar.as_deref(), Some(&new_multi)) {
@@ -8038,27 +7926,6 @@ pub async fn get_cloud_messages(
             }
         }
     }
-    check_cloud_messages_response(dec)
-}
-
-/// Validate `error_code` on `/api/cm/getrecentv2` or `/api/cm/getoldv2` responses so
-/// server rejections (including `-69` `STOP_RETRY`) surface as `SessionError` instead of silent empty pages.
-pub fn check_cloud_messages_response(dec: Value) -> Result<Value> {
-    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = dec
-                .get("error_message")
-                .or_else(|| dec.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("cloud message history error");
-            crate::logger::log_sync_event(
-                "chat::get_cloud_messages",
-                &format!("error_code={code} msg={msg}"),
-                code != -69,
-            );
-            return Err(crate::session::SessionError::new(code, msg).into());
-        }
-    }
     Ok(dec)
 }
 
@@ -8146,47 +8013,9 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_new_messages_streaming(s, state, threads, None, |_| {}).await
-}
-
-/// Like [`poll_new_messages`], but prioritizes `priority_thread_id` first and streams
-/// intermediate thread batches via `on_batch` so the active group/UI updates without waiting
-/// for every group's `/api/cm/getrecentv2` request to complete.
-pub async fn poll_new_messages_streaming<F>(
-    s: &Session,
-    state: &mut PollState,
-    threads: &mut Vec<Thread>,
-    priority_thread_id: Option<&str>,
-    mut on_batch: F,
-) -> Result<()>
-where
-    F: FnMut(Vec<Thread>),
-{
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let send2me_id = s
-        .login
-        .as_ref()
-        .map(|l| l.send2me_id.clone())
-        .unwrap_or_default();
-
-    // 0. Prioritize currently selected group / Cloud thread first so active view updates immediately.
-    let mut synced_priority_cloud = false;
-    if let Some(sel_id) = priority_thread_id.filter(|id| !id.is_empty()) {
-        if let Some(idx) = threads.iter().position(|t| t.id == sel_id) {
-            let is_cloud_or_group =
-                threads[idx].is_group || (!send2me_id.is_empty() && threads[idx].id == send2me_id);
-            if is_cloud_or_group {
-                if let Ok(cm_resp) = get_cloud_messages(s, sel_id, "0", false, 50).await {
-                    merge_group_history(&mut threads[idx], &cm_resp);
-                    synced_priority_cloud = true;
-                    on_batch(vec![threads[idx].clone()]);
-                }
-            }
-        }
-    }
-
     // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
     for _ in 0..3 {
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
@@ -8222,16 +8051,16 @@ where
             merge_previews(threads, &preview_resp);
         }
     }
-    if !threads.is_empty() {
-        on_batch(threads.clone());
-    }
-
     // 2b. Sync Cloud của tôi (`send2me_id`) and group conversations via `/api/cm/getrecentv2`
-    if !send2me_id.is_empty() && !(synced_priority_cloud && priority_thread_id == Some(send2me_id.as_str())) {
+    let send2me_id = s
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.clone())
+        .unwrap_or_default();
+    if !send2me_id.is_empty() {
         if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
             if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
                 merge_group_history(t, &cm_resp);
-                on_batch(vec![t.clone()]);
             } else {
                 merge_previews(threads, &cm_resp);
             }
@@ -8240,27 +8069,15 @@ where
     let group_ids: Vec<String> = threads
         .iter()
         .filter(|t| t.is_group && !t.id.is_empty())
-        .filter(|t| !(synced_priority_cloud && priority_thread_id == Some(t.id.as_str())))
         .map(|t| t.id.clone())
         .collect();
-    let mut streamed_groups: Vec<Thread> = Vec::new();
     for gid in group_ids {
         if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
             if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
                 merge_group_history(t, &cm_resp);
-                if !t.messages.is_empty() {
-                    streamed_groups.push(t.clone());
-                    if streamed_groups.len() >= 8 {
-                        on_batch(std::mem::take(&mut streamed_groups));
-                    }
-                }
             }
         }
     }
-    if !streamed_groups.is_empty() {
-        on_batch(streamed_groups);
-    }
-    // 3. Resolve display names for any newly discovered threads
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
@@ -8521,7 +8338,6 @@ pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
     {
         return true;
     }
-    // Zalo specific photo CDNs and subpaths
     u.contains("photo-stal")
         || u.contains("photo-zmp")
         || u.contains("photo-aka")
@@ -8556,7 +8372,7 @@ pub fn is_safe_external_image_url(url: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim();
-    if host.is_empty()
+    !(host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -8574,11 +8390,52 @@ pub fn is_safe_external_image_url(url: &str) -> bool {
                 .and_then(|p| p.parse::<u8>().ok())
                 .map(|b| (16..=31).contains(&b))
                 .unwrap_or(false)
-        })
-    {
-        return false;
+        }))
+}
+
+/// Strip a trailing formatted file-size suffix such as `" (183.1 KB)"` or `" (1.4 MB)"`,
+/// while keeping genuine parenthesized filename suffixes like `"report (final).pdf"` or `"photo (2).jpg"`.
+fn strip_trailing_size_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let Some(without_close) = trimmed.strip_suffix(')') else {
+        return trimmed;
+    };
+    let Some((base, inner)) = without_close.rsplit_once(" (") else {
+        return trimmed;
+    };
+    let base = base.trim_end();
+    if base.is_empty() {
+        return trimmed;
     }
-    true
+    let Some((num, unit)) = inner.trim().split_once(' ') else {
+        return trimmed;
+    };
+    let num = num.trim();
+    let unit = unit.trim();
+    let valid_unit = matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB");
+    let valid_num = !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().any(|b| b.is_ascii_digit());
+    if valid_unit && valid_num {
+        base
+    } else {
+        trimmed
+    }
+}
+
+/// Extract the lowercase extension (without leading dot) from an attachment filename,
+/// ignoring any trailing `" (<size>)"` suffix. Returns empty string if extensionless.
+pub fn attachment_file_extension(file_name: &str) -> String {
+    let clean = strip_trailing_size_suffix(file_name).trim();
+    let Some((stem, ext)) = clean.rsplit_once('.') else {
+        return String::new();
+    };
+    let ext = ext.trim();
+    if stem.is_empty() || ext.is_empty() || ext.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    ext.to_ascii_lowercase()
 }
 
 /// Sanitize and resolve the original sender filename for a Zalo file attachment (#74),
@@ -8600,10 +8457,12 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
 
     fn strip_prefix_tag(s: &str) -> &str {
         let t = s.trim();
-        t.strip_prefix("[Tập tin]")
+        let stripped = t
+            .strip_prefix("[Tập tin]")
             .or_else(|| t.strip_prefix("[Chia sẻ]"))
             .map(str::trim)
-            .unwrap_or(t)
+            .unwrap_or(t);
+        strip_trailing_size_suffix(stripped)
     }
 
     let raw_candidate = title
@@ -8653,17 +8512,17 @@ pub(crate) fn is_video_file_extension(ext: &str) -> bool {
     )
 }
 
+type LinkCardFields = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// Extract rich link/media card metadata (`link_url`, `link_title`, `link_desc`, `link_thumb`, `link_src`)
 /// from a Zalo `chat.recommended` (`recommened.link`) or rich-object `content`.
-fn extract_link_info(
-    v: &Value,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+fn extract_link_info(v: &Value) -> LinkCardFields {
     match v {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -8799,9 +8658,6 @@ fn extract_link_info(
             }
             if is_video {
                 src = Some("Video Zalo".to_string());
-                if file_ext.is_none() {
-                    file_ext = Some("mp4".to_string());
-                }
                 if title.is_none()
                     || title
                         .as_deref()
@@ -9026,8 +8882,67 @@ fn build_oa_list_card(arr: &[Value]) -> Option<OaRichCard> {
     (!card.is_empty()).then_some(card)
 }
 
+fn decode_zinstant_data_payload(raw: &Value) -> Option<Value> {
+    use base64::Engine;
+    use std::io::Read;
+    let parsed = parse_embedded_json(raw)?;
+    let encoded = match &parsed {
+        Value::Object(m) => {
+            if m.contains_key("item") || m.contains_key("pcItem") || m.contains_key("post") {
+                return Some(parsed);
+            }
+            m.get("data").and_then(Value::as_str)?
+        }
+        Value::String(s) => s.as_str(),
+        _ => return None,
+    };
+    let clean = encoded.trim().trim_end_matches('=');
+    if clean.is_empty() {
+        return None;
+    }
+    let raw_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(clean)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean))
+        .ok()?;
+    const MAX_ZINSTANT_JSON: u64 = 256 * 1024;
+    let mut out = Vec::new();
+    if flate2::read::ZlibDecoder::new(&raw_bytes[..])
+        .take(MAX_ZINSTANT_JSON)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+    {
+        if let Ok(v) = serde_json::from_slice::<Value>(&out) {
+            return Some(v);
+        }
+    }
+    if raw_bytes.first().is_some_and(|b| *b == b'{' || *b == b'[') {
+        if let Ok(v) = serde_json::from_slice::<Value>(&raw_bytes) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// True when `url` is an HTTPS URL hosted directly on Zalo's `zadn.vn` CDN.
+pub fn is_allowed_zinstant_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "zadn.vn" || host.ends_with(".zadn.vn")
+}
+
 /// Extract structured OA / MiniApp / ZInstant / ECard rich card metadata from a Zalo wire payload.
-pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> Option<OaRichCard> {
+pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> Option<OaRichCard> {
     let raw = raw_content_val?;
     let parsed = parse_embedded_json(raw)?;
 
@@ -9054,17 +8969,23 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
     }
 
     let params_val = obj.get("params").and_then(parse_embedded_json);
+    let params_obj_pre = params_val.as_ref().and_then(Value::as_object);
+    let zinstant_data_val = obj
+        .get("zinstant_data")
+        .or_else(|| params_obj_pre.and_then(|p| p.get("zinstant_data")))
+        .and_then(decode_zinstant_data_payload);
     let zinstant_val = obj
         .get("zinstant_msg")
         .and_then(parse_embedded_json)
         .or_else(|| {
-            params_val
-                .as_ref()
-                .and_then(Value::as_object)
+            params_obj_pre
                 .and_then(|p| p.get("zinstant_msg"))
                 .and_then(parse_embedded_json)
         });
-    let meta_val = zinstant_val.as_ref().or(params_val.as_ref());
+    let meta_val = zinstant_val
+        .as_ref()
+        .or(zinstant_data_val.as_ref())
+        .or(params_val.as_ref());
 
     if msg_type == "chat.ecard" {
         let ecard_type = obj
@@ -9096,6 +9017,7 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
             source_label: None,
             items: Vec::new(),
             buttons,
+            zinstant_html_url: None,
         };
         return (!card.is_empty()).then_some(card);
     }
@@ -9114,11 +9036,57 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
     if let Some(z) = &zinstant_val {
         collect_oa_buttons(z, &mut buttons);
     }
+    if let Some(zd) = &zinstant_data_val {
+        collect_oa_buttons(zd, &mut buttons);
+    }
 
     let mut items = collect_oa_nested_items(&parsed);
     if items.is_empty() {
         if let Some(m) = meta_val {
             items = collect_oa_nested_items(m);
+        }
+    }
+
+    let zdata_obj = zinstant_data_val.as_ref().and_then(Value::as_object);
+    let params_obj = params_obj_pre;
+    let item_obj = params_obj
+        .and_then(|p| p.get("item"))
+        .or_else(|| zdata_obj.and_then(|z| z.get("item")))
+        .and_then(Value::as_object);
+    let pc_item_obj = params_obj
+        .and_then(|p| p.get("pcItem"))
+        .or_else(|| zdata_obj.and_then(|z| z.get("pcItem")))
+        .and_then(Value::as_object);
+    let zinstant_html_url = pc_item_obj
+        .and_then(|m| pick_http_url(m, &["data_url"]))
+        .filter(|u| is_allowed_zinstant_url(u))
+        .or_else(|| {
+            item_obj
+                .and_then(|m| pick_http_url(m, &["data_url"]))
+                .filter(|u| u.contains("data=html") && is_allowed_zinstant_url(u))
+        });
+    let bundle_val = item_obj
+        .and_then(|m| m.get("bundle_data"))
+        .and_then(parse_embedded_json)
+        .or_else(|| {
+            pc_item_obj
+                .and_then(|m| m.get("bundle_data"))
+                .and_then(parse_embedded_json)
+        });
+    let post_obj = bundle_val
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|b| b.get("post"))
+        .and_then(Value::as_object);
+
+    if items.is_empty() {
+        if let Some(arr) = bundle_val
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("items"))
+            .and_then(Value::as_array)
+        {
+            items = extract_oa_card_items(arr);
         }
     }
 
@@ -9128,27 +9096,35 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
         &["thumb", "thumbUrl", "image", "banner", "cover", "icon"],
     )
     .or_else(|| {
+        post_obj.and_then(|p| pick_http_url(p, &["thumbnail", "thumb", "image", "banner", "cover"]))
+    })
+    .or_else(|| {
         meta_val
             .and_then(Value::as_object)
             .and_then(|m| pick_http_url(m, &["thumb", "thumbUrl", "image", "banner", "cover"]))
     });
-    let title = pick_nonempty_str(obj, &["title", "name"]).or_else(|| {
-        meta_val
-            .and_then(Value::as_object)
-            .and_then(|m| pick_nonempty_str(m, &["title", "name"]))
-    });
+    let title = pick_nonempty_str(obj, &["title", "name"])
+        .or_else(|| post_obj.and_then(|p| pick_nonempty_str(p, &["title", "name"])))
+        .or_else(|| {
+            meta_val
+                .and_then(Value::as_object)
+                .and_then(|m| pick_nonempty_str(m, &["title", "name"]))
+        });
     let description = pick_nonempty_str(obj, &["description", "caption", "subTitle"])
+        .or_else(|| post_obj.and_then(|p| pick_nonempty_str(p, &["description", "desc", "caption"])))
         .or_else(|| meta_val.and_then(extract_custom_msg_text))
         .or_else(|| {
             meta_val
                 .and_then(Value::as_object)
                 .and_then(|m| pick_nonempty_str(m, &["description", "previewTxt"]))
         });
-    let url = pick_action_url(obj, &["href", "url", "link"]).or_else(|| {
-        meta_val
-            .and_then(Value::as_object)
-            .and_then(|m| pick_action_url(m, &["href", "url", "link"]))
-    });
+    let url = pick_action_url(obj, &["href", "url", "link"])
+        .or_else(|| post_obj.and_then(|p| pick_action_url(p, &["url", "href", "link"])))
+        .or_else(|| {
+            meta_val
+                .and_then(Value::as_object)
+                .and_then(|m| pick_action_url(m, &["href", "url", "link"]))
+        });
     let source_label = pick_nonempty_str(obj, &["src", "appName", "oaName"]).or_else(|| {
         meta_val
             .and_then(Value::as_object)
@@ -9166,6 +9142,7 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
         && !is_oa_action_type
         && items.is_empty()
         && buttons.is_empty()
+        && zinstant_html_url.is_none()
         && !is_banner_only_notice
     {
         return None;
@@ -9198,6 +9175,7 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
         source_label,
         items,
         buttons,
+        zinstant_html_url,
     };
     if let (Some(t), Some(d)) = (card.title.as_deref(), card.description.as_deref()) {
         if t.trim() == d.trim() {
@@ -9207,7 +9185,309 @@ pub(crate) fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Valu
     (!card.is_empty()).then_some(card)
 }
 
-fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
+fn decode_basic_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags_and_normalize(raw: &str) -> String {
+    let mut text_only = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text_only.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = decode_basic_html_entities(&text_only);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_html_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let mut offset = 0usize;
+    while let Some(pos) = tag[offset..].find(attr) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0
+            || tag.as_bytes()[abs - 1].is_ascii_whitespace()
+            || tag.as_bytes()[abs - 1] == b'<';
+        let after = abs + attr.len();
+        if boundary_ok && tag[after..].starts_with('=') {
+            let val_part = &tag[after + 1..];
+            let mut chars = val_part.char_indices();
+            if let Some((_, quote @ ('"' | '\''))) = chars.next() {
+                if let Some(end) = val_part[1..].find(quote) {
+                    return Some(&val_part[1..1 + end]);
+                }
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+fn resolve_zinstant_click_url(raw: &str) -> Option<String> {
+    let decoded = decode_basic_html_entities(raw.trim());
+    let t = decoded.trim();
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("zalo://") {
+        return Some(t.to_string());
+    }
+    if t.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(t) {
+            return pick_action_url(&obj, &["url", "href", "link"]);
+        }
+    }
+    None
+}
+
+fn parse_zinstant_attr_theme_urls(html: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(start_tag) = html.find("<zinstant-attr-theme>") else {
+        return map;
+    };
+    let json_start = start_tag + "<zinstant-attr-theme>".len();
+    let Some(rel_end) = html[json_start..].find("</zinstant-attr-theme>") else {
+        return map;
+    };
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&html[json_start..json_start + rel_end]) else {
+        return map;
+    };
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        for (class_name, attrs_val) in obj {
+            let Some(attrs) = attrs_val.as_object() else {
+                continue;
+            };
+            let url = attrs
+                .get("data-click-data")
+                .or_else(|| attrs.get("data-href"))
+                .and_then(Value::as_str)
+                .and_then(resolve_zinstant_click_url);
+            if let Some(u) = url {
+                let base_class = class_name.split("--").next().unwrap_or(class_name);
+                map.entry(base_class.to_string()).or_insert(u);
+            }
+        }
+    }
+    map
+}
+
+fn find_first_class_url(
+    tag: &str,
+    url_map: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let classes = extract_html_attr(tag, "class")?;
+    for tok in classes.split_whitespace().rev() {
+        if let Some(url) = url_map.get(tok) {
+            return Some(url.clone());
+        }
+    }
+    None
+}
+
+fn extract_zinstant_banner_url(html: &str) -> Option<String> {
+    if let Some(img_pos) = html.find("id=\"img_banner\"").or_else(|| html.find("id='img_banner'")) {
+        let tag_start = html[..img_pos].rfind('<').unwrap_or(img_pos);
+        if let Some(tag_end_rel) = html[tag_start..].find('>') {
+            let img_tag = &html[tag_start..tag_start + tag_end_rel + 1];
+            if let Some(src) = extract_html_attr(img_tag, "src").map(str::trim) {
+                if src.starts_with("https://") || src.starts_with("http://") {
+                    return Some(src.to_string());
+                }
+            }
+            if let Some(classes) = extract_html_attr(img_tag, "class") {
+                if let (Some(st_s), Some(st_e)) = (html.find("<style>"), html.find("</style>")) {
+                    let style = &html[st_s..st_e];
+                    for cls in classes.split_whitespace().rev() {
+                        let selector = format!(".{cls} ");
+                        let selector_brace = format!(".{cls}{{");
+                        if let Some(rule_pos) = style.find(&selector).or_else(|| style.find(&selector_brace)) {
+                            let rule_end = style[rule_pos..].find('}').map_or(style.len(), |r| rule_pos + r);
+                            let rule = &style[rule_pos..rule_end];
+                            if let Some(url_idx) = rule.find("url(") {
+                                let after = &rule[url_idx + 4..];
+                                if let Some(close_idx) = after.find(')') {
+                                    let candidate = after[..close_idx].trim().trim_matches(|c| c == '"' || c == '\'');
+                                    if candidate.starts_with("https://") || candidate.starts_with("http://") {
+                                        return Some(candidate.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut search_from = 0usize;
+    while let Some(link_rel) = html[search_from..].find("<link") {
+        let tag_start = search_from + link_rel;
+        let Some(tag_end_rel) = html[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &html[tag_start..tag_start + tag_end_rel + 1];
+        search_from = tag_start + tag_end_rel + 1;
+        let is_preload = extract_html_attr(tag, "rel") == Some("preload");
+        let is_img = extract_html_attr(tag, "type").is_some_and(|t| t.starts_with("image/"));
+        if is_preload && is_img {
+            if let Some(href) = extract_html_attr(tag, "href").map(str::trim) {
+                if (href.starts_with("https://") || href.starts_with("http://"))
+                    && !href.contains("zds_ic_")
+                    && !href.contains("/icon_")
+                {
+                    return Some(href.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_tag_inner_by_id(html: &str, id_attr: &str, close_tag: &str) -> Option<String> {
+    let needle_d = format!("id=\"{id_attr}\"");
+    let needle_s = format!("id='{id_attr}'");
+    let pos = html.find(&needle_d).or_else(|| html.find(&needle_s))?;
+    let open_end = html[pos..].find('>')? + pos + 1;
+    let close_rel = html[open_end..].find(close_tag)?;
+    let cleaned = strip_html_tags_and_normalize(&html[open_end..open_end + close_rel]);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn collect_p_paragraphs(slice: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(p_rel) = slice[pos..].find("<p") {
+        let p_start = pos + p_rel;
+        let next_ch = slice.as_bytes().get(p_start + 2).copied();
+        if !matches!(next_ch, Some(b' ' | b'>' | b'\t' | b'\r' | b'\n')) {
+            pos = p_start + 2;
+            continue;
+        }
+        let Some(open_end_rel) = slice[p_start..].find('>') else {
+            break;
+        };
+        let inner_start = p_start + open_end_rel + 1;
+        let Some(close_rel) = slice[inner_start..].find("</p>") else {
+            break;
+        };
+        let cleaned = strip_html_tags_and_normalize(&slice[inner_start..inner_start + close_rel]);
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+        pos = inner_start + close_rel + 4;
+    }
+    out
+}
+
+/// Parse a Zalo ZInstant PC HTML document (`pcItem.data_url`) into an enriched [`OaRichCard`].
+pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> {
+    if html.trim().is_empty() {
+        return None;
+    }
+    let url_map = parse_zinstant_attr_theme_urls(html);
+    let banner_thumb = extract_zinstant_banner_url(html);
+    let title = extract_tag_inner_by_id(html, "title", "</p>")
+        .or_else(|| extract_tag_inner_by_id(html, "title", "</div>"))
+        .or_else(|| extract_tag_inner_by_id(html, "title", "</span>"))
+        .or_else(|| extract_tag_inner_by_id(html, "title", "</h1>"))
+        .or_else(|| extract_tag_inner_by_id(html, "title", "</h2>"))
+        .or_else(|| extract_tag_inner_by_id(html, "title", "</h3>"));
+
+    let primary_url = html
+        .find("id=\"content\"")
+        .or_else(|| html.find("id='content'"))
+        .and_then(|pos| {
+            let start = html[..pos].rfind('<')?;
+            let end = html[start..].find('>')? + start + 1;
+            find_first_class_url(&html[start..end], &url_map)
+        });
+
+    let messages_desc = html
+        .find("id=\"messages\"")
+        .or_else(|| html.find("id='messages'"))
+        .map(|pos| {
+            let tail = &html[pos..];
+            let end_rel = tail
+                .find("id=\"messages_wmen\"")
+                .or_else(|| tail.find("id=\"buttons\""))
+                .or_else(|| tail.find("id=\"ReactionContainer\""))
+                .unwrap_or(tail.len());
+            collect_p_paragraphs(&tail[..end_rel]).join("\n")
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut buttons = Vec::new();
+    if let Some(btn_pos) = html.find("id=\"buttons\"").or_else(|| html.find("id='buttons'")) {
+        let tail = &html[btn_pos..];
+        let end_rel = tail
+            .find("id=\"buttons_wmen\"")
+            .or_else(|| tail.find("id=\"ReactionContainer\""))
+            .unwrap_or(tail.len());
+        let btn_slice = &tail[..end_rel];
+        let mut search = 0usize;
+        while let Some(b_rel) = btn_slice[search..].find("id=\"button_") {
+            let attr_pos = search + b_rel;
+            let tag_start = btn_slice[..attr_pos].rfind('<').unwrap_or(attr_pos);
+            let Some(tag_end_rel) = btn_slice[tag_start..].find('>') else {
+                break;
+            };
+            let btn_tag = &btn_slice[tag_start..tag_start + tag_end_rel + 1];
+            let block_start = tag_start + tag_end_rel + 1;
+            let next_btn = btn_slice[block_start..]
+                .find("id=\"button_")
+                .map_or(btn_slice.len(), |n| block_start + n);
+            let block = &btn_slice[block_start..next_btn];
+            let label = collect_p_paragraphs(block).into_iter().next().unwrap_or_default();
+            let btn_url = find_first_class_url(btn_tag, &url_map);
+            if !label.is_empty() && !buttons.iter().any(|b: &OaCardButton| b.label == label && b.url == btn_url) {
+                buttons.push(OaCardButton {
+                    label,
+                    url: btn_url,
+                    action: None,
+                });
+            }
+            search = next_btn;
+        }
+    }
+
+    let mut updated = base.clone();
+    if banner_thumb.is_some() {
+        updated.banner_thumb = banner_thumb;
+    }
+    if title.is_some() {
+        updated.title = title;
+    }
+    if let Some(desc) = messages_desc {
+        updated.description = Some(desc);
+    }
+    if let Some(u) = primary_url {
+        updated.url = Some(u);
+    }
+    if !buttons.is_empty() {
+        if updated.url.is_none() {
+            updated.url = buttons.first().and_then(|b| b.url.clone());
+        }
+        updated.buttons = buttons;
+    }
+    if let (Some(t), Some(d)) = (updated.title.as_deref(), updated.description.as_deref()) {
+        if t.trim() == d.trim() {
+            updated.description = None;
+        }
+    }
+    (updated.richness() > base.richness() || updated.description != base.description)
+        .then_some(updated)
+}
+
+pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let msg_type = normalize_msg_type(it);
 
     let raw_content_val = it
@@ -9225,9 +9505,15 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     {
         sticker_meta = extract_sticker_info(it);
     }
-    let (link_url, mut link_title, link_desc, mut link_thumb, mut link_src) = raw_content_val
-        .map(extract_link_info)
-        .unwrap_or((None, None, None, None, None));
+    let is_location_type = crate::location::is_location_msg_type(&msg_type);
+    let (mut link_url, mut link_title, mut link_desc, mut link_thumb, mut link_src) =
+        if is_location_type {
+            (None, None, None, None, None)
+        } else {
+            raw_content_val
+                .map(extract_link_info)
+                .unwrap_or((None, None, None, None, None))
+        };
 
     let mut content = raw_content_val
         .and_then(extract_content_text)
@@ -9240,6 +9526,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Thoại Zalo".to_string());
     }
     let is_video_msg = !is_voice_msg
+        && !is_location_type
         && (matches!(
             msg_type.as_str(),
             "chat.video" | "video" | "18" | "chat.video.msg"
@@ -9260,13 +9547,52 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Video Zalo".to_string());
     }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let oa_card = if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+    let wire_location =
+        if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+            crate::location::extract_location_from_wire(raw_content_val, it, &msg_type)
+        } else {
+            None
+        };
+    let is_explicit_non_location_card = matches!(
+        msg_type.as_str(),
+        "chat.list.action"
+            | "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "chat.ecard"
+            | "chat.photo"
+            | "photo"
+            | "2"
+            | "11"
+            | "chat.file"
+            | "file"
+            | "19"
+            | "share.file"
+    );
+    let is_location_msg = !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && sticker_meta.is_none()
+        && (is_location_type || (wire_location.is_some() && !is_explicit_non_location_card));
+    if is_location_msg {
+        link_url = None;
+        link_title = None;
+        link_desc = None;
+        link_thumb = None;
+        link_src = None;
+    }
+    let oa_card = if !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && !is_location_msg
+        && sticker_meta.is_none()
+    {
         extract_oa_rich_card(&msg_type, raw_content_val)
     } else {
         None
     };
     let is_link_card_msg = !is_voice_msg
         && !is_video_msg
+        && !is_location_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -9282,6 +9608,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             )));
 
     let is_photo_msg = !is_video_msg
+        && !is_location_msg
         && !is_link_card_msg
         && oa_card.is_none()
         && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
@@ -9290,6 +9617,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
     let is_file_msg = !is_voice_msg
         && !is_video_msg
+        && !is_location_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -9411,6 +9739,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
     }
 
+    if content.is_empty() && is_location_msg {
+        content = "[Vị trí]".to_string();
+    }
     if content.is_empty() {
         content = match msg_type.as_str() {
             "chat.sticker" | "sticker" | "4" | "5" | "13" => "[Nhãn dán]".to_string(),
@@ -9418,7 +9749,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             "chat.voice" | "voice" | "3" => "[Tin nhắn thoại]".to_string(),
             "chat.video" | "video" | "18" => "[Video]".to_string(),
             "chat.file" | "file" | "19" => "[Tập tin]".to_string(),
-            "chat.location" | "location" | "17" | "24" => "[Vị trí]".to_string(),
+            "chat.location" | "chat.location.new" | "location" | "17" | "24" => {
+                "[Vị trí]".to_string()
+            }
             "chat.contact" | "contact" | "6" => "[Danh thiếp]".to_string(),
             "chat.undo" | "undo" | "20" | "31" => "[Tin nhắn đã thu hồi]".to_string(),
             "chat.recommended" | "share.file" => "[Chia sẻ]".to_string(),
@@ -9446,6 +9779,23 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
                 }
             }
         };
+    }
+
+    let location = if is_undo_type {
+        None
+    } else {
+        wire_location
+            .or_else(|| crate::location::extract_location_from_text(&content))
+            .or_else(|| {
+                link_url
+                    .as_deref()
+                    .and_then(crate::location::extract_location_from_text)
+            })
+    };
+    if let Some(ref loc) = location {
+        if content.is_empty() || content == "[Vị trí]" {
+            content = loc.summary_text();
+        }
     }
 
     let (undo_server_id, undo_client_id) = if is_undo_type {
@@ -9562,36 +9912,18 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::ui::clock()
     };
 
-    let (reply_to_id, reply_to_sender, reply_to_text) =
-        if let Some(q) = it.get("quote").filter(|v| v.is_object()) {
-            let q_id = pick_str(q, &["cliMsgId", "globalMsgId", "msgId"]);
-            let q_sender = pick_str(q, &["fromD", "dName", "ownerId", "fromUid", "uidFrom"]);
-            let raw_q_text = pick_str(q, &["msg", "message", "content"]).or_else(|| {
-                q.get("msg")
-                    .or_else(|| q.get("content"))
-                    .and_then(extract_content_text)
-            });
-            let q_cli_type = q
-                .get("cliMsgType")
-                .or_else(|| q.get("qmsgType"))
-                .or_else(|| q.get("type"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
-            let q_msg_type = pick_str(q, &["msgType"]);
-            let parsed_attach: Option<Value> = q.get("attach").and_then(|v| match v {
-                Value::Object(_) => Some(v.clone()),
-                Value::String(s) if !s.trim().is_empty() => serde_json::from_str(s).ok(),
-                _ => None,
-            });
-            let q_text = format_quote_preview(
-                raw_q_text.as_deref(),
-                q_cli_type,
-                q_msg_type.as_deref(),
-                parsed_attach.as_ref(),
-            );
-            (q_id, q_sender, q_text)
-        } else {
-            (None, None, None)
-        };
+    let quote_val = it
+        .get("quote")
+        .and_then(parse_embedded_json)
+        .filter(Value::is_object);
+    let (reply_to_id, reply_to_sender, reply_to_text) = quote_val
+        .as_ref()
+        .map(extract_quote_reply_fields)
+        .unwrap_or((None, None, None));
+    let reply_to_thumb = quote_val
+        .as_ref()
+        .and_then(extract_quote_thumb_url)
+        .map(|(u, _)| u);
 
     let (reactions, reaction_summaries) = {
         let mut summaries = crate::reactions::parse_reactions(it);
@@ -9681,6 +10013,8 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::message_model::MessageKind::Video
     } else if is_file_msg {
         crate::message_model::MessageKind::File
+    } else if is_location_msg {
+        crate::message_model::MessageKind::Location
     } else if msg_type == "chat.list.action"
         || oa_card
             .as_ref()
@@ -9697,6 +10031,8 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::message_model::MessageKind::Link
     } else if is_photo_msg {
         crate::message_model::MessageKind::Photo
+    } else if location.is_some() {
+        crate::message_model::MessageKind::Location
     } else if link_url.is_some()
         && (link_title.is_some() || link_thumb.is_some() || link_desc.is_some())
     {
@@ -9704,8 +10040,6 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     } else {
         crate::message_model::MessageKind::Text
     };
-
-    let resolved_mention_uids = extract_resolved_mention_uids_from_wire(&content, it);
 
     Some(ChatMessage {
         kind: msg_kind,
@@ -9728,6 +10062,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         reply_to_id,
         reply_to_sender,
         reply_to_text,
+        reply_to_thumb,
         reactions,
         reaction_summaries,
         is_pinned: false,
@@ -9737,14 +10072,21 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_desc,
         link_thumb,
         link_src,
+        location,
         oa_card,
         media_group: if is_photo_msg {
             raw_content_val.and_then(MediaGroupLayout::from_content)
         } else {
             None
         },
+        media_size: if is_photo_msg {
+            raw_content_val.and_then(photo_size_from_content)
+        } else if is_video_msg {
+            raw_content_val.and_then(video_size_from_content)
+        } else {
+            None
+        },
         history_source,
-        resolved_mention_uids,
 
         ..Default::default()
     })
@@ -9808,7 +10150,6 @@ fn extract_message_thread_id_ext(
         }
     }
 
-    // 2. 1-on-1 or self ("Cloud của tôi") message routing
     // [O] `sync-v2-sub-worker.js:3500260`:
     //   `"0" == e.idTo && "0" == e.uidFrom && (e.idTo = "" + this.userId)`
     // [O] `sync-v2-sub-worker.js:829500` (`_filterDuplicatedMessages`):
@@ -9855,16 +10196,6 @@ fn extract_message_thread_id_ext(
 
 /// Fold a `get-last-msgs` or `getChatFromPolling` response into thread previews and conversation messages.
 pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
-    merge_previews_with_group_hint(threads, resp, false);
-}
-
-/// Like [`merge_previews`], with `default_in_group` set `true` for WebSocket group commands (`521`/`511`)
-/// whose items may omit an explicit `isGroup` or `grid` field.
-pub fn merge_previews_with_group_hint(
-    threads: &mut Vec<Thread>,
-    resp: &Value,
-    default_in_group: bool,
-) {
     let mut entries: Vec<(&Value, bool)> = Vec::new();
     let parsed_str_data: Option<Value> = resp
         .get("data")
@@ -9886,7 +10217,7 @@ pub fn merge_previews_with_group_hint(
 
     if let Some(arr) = data_node.as_array() {
         for item in arr {
-            entries.push((item, default_in_group || is_group_flag(item)));
+            entries.push((item, is_group_flag(item)));
         }
     } else if let Some(obj) = data_node.as_object() {
         let mut found_list = false;
@@ -9900,7 +10231,7 @@ pub fn merge_previews_with_group_hint(
         ] {
             if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                 for item in arr {
-                    entries.push((item, default_in_group || is_grp || is_group_flag(item)));
+                    entries.push((item, is_grp || is_group_flag(item)));
                 }
                 found_list = true;
             }
@@ -9934,14 +10265,9 @@ pub fn merge_previews_with_group_hint(
             found_list = true;
         }
         if !found_list {
-            if obj.contains_key("content") || obj.contains_key("msg") || obj.contains_key("msgId")
-            {
-                entries.push((data_node, default_in_group || is_group_flag(data_node)));
-            } else {
-                for (_, val) in obj {
-                    if val.is_object() {
-                        entries.push((val, default_in_group || is_group_flag(val)));
-                    }
+            for (_, val) in obj {
+                if val.is_object() {
+                    entries.push((val, is_group_flag(val)));
                 }
             }
         }
@@ -10080,6 +10406,7 @@ pub fn merge_previews_with_group_hint(
                     identities.remove(existing, row);
                     existing.merge_reaction_metadata(&parsed);
                     merge_delivery_state(&mut existing.delivery, parsed.delivery);
+                    merge_reply_metadata(existing, &parsed);
                     if existing.id.starts_with("out_")
                         && !parsed.id.is_empty()
                         && !parsed.id.starts_with("out_")
@@ -10099,11 +10426,6 @@ pub fn merge_previews_with_group_hint(
                         existing.sticker_id = parsed.sticker_id;
                         existing.sticker_cate_id = parsed.sticker_cate_id;
                         existing.sticker_type = parsed.sticker_type;
-                    }
-                    if existing.reply_to_text.is_none() && parsed.reply_to_text.is_some() {
-                        existing.reply_to_id = parsed.reply_to_id;
-                        existing.reply_to_sender = parsed.reply_to_sender;
-                        existing.reply_to_text = parsed.reply_to_text;
                     }
                     if existing.link_url.is_none() && parsed.link_url.is_some() {
                         existing.link_url = parsed.link_url;
@@ -10125,6 +10447,10 @@ pub fn merge_previews_with_group_hint(
                         {
                             existing.kind = parsed.kind;
                         }
+                    }
+                    if existing.location.is_none() && parsed.location.is_some() {
+                        existing.location = parsed.location;
+                        existing.kind = crate::message_model::MessageKind::Location;
                     }
                     if !parsed.reactions.is_empty() {
                         existing.reactions = parsed.reactions;
@@ -10181,6 +10507,7 @@ pub fn merge_previews_with_group_hint(
     for t in threads.iter_mut() {
         if !t.messages.is_empty() {
             t.messages.sort_by_key(|m| m.ts);
+            repair_thread_quote_replies(&mut t.messages);
             if let Some(newest) = t.messages.last() {
                 if !newest.text.is_empty() {
                     t.preview = newest.text.replace('\n', " ");
@@ -10248,6 +10575,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                 identities.remove(existing, row);
                 existing.merge_reaction_metadata(&m);
                 merge_delivery_state(&mut existing.delivery, m.delivery);
+                merge_reply_metadata(existing, &m);
                 if existing.id.starts_with("out_") && !m.id.is_empty() && !m.id.starts_with("out_")
                 {
                     existing.id = m.id.clone();
@@ -10258,6 +10586,11 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                     existing.time = m.time;
                 }
                 apply_recall_merge(existing, &m.text);
+                if existing.sticker_id.is_none() && m.sticker_id.is_some() {
+                    existing.sticker_id = m.sticker_id;
+                    existing.sticker_cate_id = m.sticker_cate_id;
+                    existing.sticker_type = m.sticker_type;
+                }
                 if existing.link_url.is_none() && m.link_url.is_some() {
                     existing.link_url = m.link_url;
                     existing.link_title = m.link_title;
@@ -10279,6 +10612,10 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                         existing.kind = m.kind;
                     }
                 }
+                if existing.location.is_none() && m.location.is_some() {
+                    existing.location = m.location;
+                    existing.kind = crate::message_model::MessageKind::Location;
+                }
                 identities.insert(existing, row);
             } else {
                 identities.insert(&m, thread.messages.len());
@@ -10288,6 +10625,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
     }
 
     thread.messages.sort_by_key(|m| m.ts);
+    repair_thread_quote_replies(&mut thread.messages);
 
     if let Some(newest) = thread.messages.last() {
         if !newest.text.is_empty() {
@@ -10406,6 +10744,21 @@ pub async fn check_friendship_status(s: &Session, fid: &str) -> Result<Friendshi
     let resp = get_friend_request_status(s, fid).await?;
     Ok(parse_friendship_status_response(&resp))
 }
+
+/// Check friendship status and clarify whether a `Stranger` result actually belongs to an OA (`type >= 1`).
+pub async fn check_friendship_or_oa(s: &Session, fid: &str) -> Result<(FriendshipStatus, bool)> {
+    let st = check_friendship_status(s, fid).await?;
+    if st == FriendshipStatus::Stranger {
+        if let Ok(profiles) = get_mini_profiles(s, &[fid.to_string()]).await {
+            if let Some(p) = profiles.get(fid) {
+                if profile_is_oa(p) == Some(true) {
+                    return Ok((FriendshipStatus::Unknown, true));
+                }
+            }
+        }
+    }
+    Ok((st, false))
+}
 /// Check friend request status with a target user (`/api/friend/reqstatus`, cmd `11430`).
 pub async fn get_friend_request_status(s: &Session, fid: &str) -> Result<Value> {
     if s.login.is_none() {
@@ -10482,7 +10835,7 @@ pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, Str
     } else {
         last_onl_raw
     };
-    let now_sec = crate::login::unix_now() as i64;
+    let now_sec = crate::login::unix_now();
     let diff_sec = (now_sec - last_sec).max(0);
     if diff_sec <= 300 {
         return Ok((true, "Vừa mới truy cập".into()));
@@ -10776,73 +11129,39 @@ fn board_reject_nonzero(resp: Value) -> Result<Value> {
     Ok(resp)
 }
 
-fn wire_msg_type_for_pin(msg: &ChatMessage) -> String {
-    if let Some(t) = msg
-        .wire_ref
-        .original_type
-        .as_ref()
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        return t.trim().to_string();
-    }
-    match msg.kind {
-        crate::message_model::MessageKind::Sticker => "chat.sticker",
-        crate::message_model::MessageKind::Photo => "chat.photo",
-        crate::message_model::MessageKind::Video => "chat.video.msg",
-        crate::message_model::MessageKind::Voice => "chat.voice",
-        crate::message_model::MessageKind::File => "share.file",
-        crate::message_model::MessageKind::Link => "chat.link",
-        _ => "webchat",
-    }
-    .to_string()
-}
-
 /// Topic `params` object for a pinned message, using the field names Zalo reads back
 /// (`params.global_msg_id`, `params.client_msg_id`, `params.senderUid`, `params.msg_type`,
 /// `params.title` — `getTopicDataFromMessage` in `compact-app-pc.js`).
-pub(crate) fn message_topic_params(msg: &ChatMessage, thread_id: &str, my_uid: &str) -> Value {
-    let raw_title = if msg.text.trim().is_empty() || msg.sticker_id.is_some() {
-        format_message_quote_preview(msg)
+fn message_topic_params(msg: &ChatMessage, thread_id: &str) -> Value {
+    let title = if msg.sticker_id.is_some() {
+        "[Nhãn dán]".to_string()
     } else {
-        msg.text.trim().to_string()
-    };
-    let mut title: String = raw_title.chars().take(120).collect();
-    if raw_title.chars().count() > 120 {
-        title.push('…');
-    }
-    if title.is_empty() {
-        title = "[Tin nhắn]".to_string();
-    }
-    let sender = if msg.is_outgoing {
-        let trimmed = my_uid.trim();
-        if trimmed.is_empty() {
-            "0".to_string()
-        } else {
-            trimmed.to_string()
+        let trimmed = msg.text.trim();
+        let mut s: String = trimmed.chars().take(120).collect();
+        if trimmed.chars().count() > 120 {
+            s.push('…');
         }
+        if s.is_empty() {
+            "[Tin nhắn]".to_string()
+        } else {
+            s
+        }
+    };
+    let sender = if msg.is_outgoing {
+        "0".to_string()
     } else {
         sidebar_sender_id(msg).unwrap_or_else(|| thread_id.to_string())
     };
-    let global_id = server_message_id(msg).unwrap_or_else(|| msg.id.clone());
-    let cli_id = client_message_id(msg).unwrap_or_else(|| msg.client_message_id.clone());
     json!({
-        "global_msg_id": global_id,
-        "client_msg_id": cli_id,
+        "global_msg_id": msg.id,
+        "client_msg_id": msg.client_message_id,
         "senderUid": sender,
-        "msg_type": wire_msg_type_for_pin(msg),
         "title": title,
         "createTime": msg.ts,
     })
 }
 
-fn board_topic_body(
-    grid: &str,
-    thread_id: &str,
-    msg: &ChatMessage,
-    my_uid: &str,
-    imei: &str,
-) -> Value {
+fn board_topic_body(grid: &str, thread_id: &str, msg: &ChatMessage, imei: &str) -> Value {
     json!({
         "grid": grid,
         "type": MSG_TOPIC,
@@ -10850,7 +11169,7 @@ fn board_topic_body(
         "emoji": "",
         "startTime": -1,
         "duration": -1,
-        "params": message_topic_params(msg, thread_id, my_uid).to_string(),
+        "params": message_topic_params(msg, thread_id).to_string(),
         "needPin": true,
         "pinAct": 1,
         "repeat": 0,
@@ -10870,16 +11189,15 @@ pub async fn pin_message(
     is_group: bool,
     msg: &ChatMessage,
 ) -> Result<Value> {
-    let Some(login) = s.login.as_ref() else {
+    if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
-    };
-    let my_uid = login.uin.as_str();
+    }
     let grid = board_grid(thread_id);
     let body = if is_group {
-        board_topic_body(&grid, thread_id, msg, my_uid, &s.imei)
+        board_topic_body(&grid, thread_id, msg, &s.imei)
     } else {
         // 1-1 uses the friend board: same topic fields, keyed by the peer uid.
-        let mut v = board_topic_body(&grid, thread_id, msg, my_uid, &s.imei);
+        let mut v = board_topic_body(&grid, thread_id, msg, &s.imei);
         if let Some(obj) = v.as_object_mut() {
             obj.remove("grid");
             obj.insert("uid".into(), json!(grid));
@@ -11018,113 +11336,6 @@ pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
             collect_msg_ids(&params, &mut msg_ids);
         }
         out.push(BoardTopic { id, msg_ids });
-    }
-    out
-}
-
-/// Real-time pin/unpin board control notification from WebSocket `cmd 601` / `lp_control`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoardPinControlEvent {
-    pub thread_id: String,
-    pub is_group: bool,
-    pub topic_id: String,
-    pub msg_ids: Vec<String>,
-    pub pinned: bool,
-}
-
-/// Extract pin/unpin board control events (`pin_message`, `pin_topic`, `add_topic`, `create_topic`,
-/// `unpin_topic`, `unpin_message`, `delete_topic`, `remove_topic`) from WS/LP control payloads.
-pub fn extract_board_pin_controls(data_node: &Value) -> Vec<BoardPinControlEvent> {
-    let mut candidates: Vec<&Value> = Vec::new();
-    if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
-        candidates.extend(arr.iter());
-    } else if let Some(arr) = data_node.as_array() {
-        for item in arr {
-            if let Some(sub) = item.get("controls").and_then(Value::as_array) {
-                candidates.extend(sub.iter());
-            } else {
-                candidates.push(item);
-            }
-        }
-    } else {
-        candidates.push(data_node);
-    }
-
-    let mut out = Vec::new();
-    for item in candidates {
-        let parsed_c: Value;
-        let c = match item.get("content") {
-            Some(Value::String(s)) => {
-                parsed_c = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-                &parsed_c
-            }
-            Some(other) => other,
-            None => item,
-        };
-        let act = c
-            .get("act_type")
-            .or_else(|| c.get("act"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let pinned = match act {
-            "pin_message" | "pin_topic" | "add_topic" | "create_topic" => true,
-            "unpin_topic" | "unpin_message" | "delete_topic" | "remove_topic" => false,
-            _ => continue,
-        };
-        let parsed_d: Value;
-        let d = match c.get("data") {
-            Some(Value::String(s)) => {
-                parsed_d = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-                &parsed_d
-            }
-            Some(other) => other,
-            None => c,
-        };
-
-        let group_id = pick_str(d, &["groupId", "grid"])
-            .or_else(|| pick_str(c, &["groupId", "grid"]));
-        let peer_id = pick_str(d, &["uid", "toUid", "friendId", "fromUid"])
-            .or_else(|| pick_str(c, &["uid", "toUid", "friendId", "fromUid"]));
-        let (thread_id, is_group) = if let Some(gid) = group_id {
-            let clean = clean_group_id(&gid);
-            if clean.is_empty() {
-                continue;
-            }
-            (format!("group_{clean}"), true)
-        } else if let Some(uid) = peer_id {
-            if uid.is_empty() || uid == "0" {
-                continue;
-            }
-            (uid, false)
-        } else {
-            continue;
-        };
-
-        let topic_id = pick_str(d, &["topicId", "id"])
-            .or_else(|| d.pointer("/topic/id").and_then(file_id_key))
-            .or_else(|| pick_str(c, &["topicId", "id"]))
-            .unwrap_or_default();
-
-        let mut msg_ids = Vec::new();
-        collect_msg_ids(d, &mut msg_ids);
-        collect_msg_ids(c, &mut msg_ids);
-        for parent in [d, d.get("topic").unwrap_or(&Value::Null), c] {
-            if let Some(params) = parent.get("params") {
-                let parsed_p = match params {
-                    Value::String(txt) => serde_json::from_str::<Value>(txt).unwrap_or(Value::Null),
-                    other => other.clone(),
-                };
-                collect_msg_ids(&parsed_p, &mut msg_ids);
-            }
-        }
-
-        out.push(BoardPinControlEvent {
-            thread_id,
-            is_group,
-            topic_id,
-            msg_ids,
-            pinned,
-        });
     }
     out
 }
@@ -11882,7 +12093,7 @@ pub async fn send_seen_v2(
 /// Request mobile message sync (`pullMobileMsg` @ `app.asar`, cmd `12000`, `file` endpoint, #68, #73).
 /// Sends a wake-up/sync signal with a 2048-bit RSA SPKI DER public key to the user's phone Zalo client.
 pub async fn request_phone_sync(s: &Session, public_key: &str) -> Result<Value> {
-    let temp_key = crate::history_sync::take_latest_mobile_temp_key();
+    let temp_key = crate::history_sync::latest_mobile_temp_key();
     request_phone_sync_with_temp_key(s, public_key, &temp_key).await
 }
 
@@ -11912,12 +12123,7 @@ pub async fn request_phone_sync_with_temp_key(
     );
     if let Ok(resp) = s.get_endpoint("file", &path).await {
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
-            crate::logger::log_sync_event(
-                "sync::v1_pull",
-                &format!("GET pull_mobile_msg error_code={code}"),
-                code != 0,
-            );
+        if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
             return Ok(dec);
         }
     }
@@ -11927,14 +12133,7 @@ pub async fn request_phone_sync_with_temp_key(
         s.common_params()
     );
     let resp = s.post_form(&post_url, format!("params={params}")).await?;
-    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    let code = dec.get("error_code").and_then(Value::as_i64);
-    crate::logger::log_sync_event(
-        "sync::v1_pull",
-        &format!("POST pull_mobile_msg error_code={code:?}"),
-        code.is_some_and(|c| c != 0),
-    );
-    Ok(dec)
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
 /// Wake-up điện thoại cho Sync V2 (`cmd 592`). Zalo PC gửi wake-up TRƯỚC, chờ
@@ -11958,53 +12157,41 @@ pub async fn wake_phone_sync_v2(s: &Session) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Không sinh được khóa Sync V2: {e}"))?;
     crate::logger::log_sync(&format!(
         "V2 session mở: sync={}",
-        &sync_id.chars().take(8).collect::<String>()
+        sync_id.chars().take(8).collect::<String>()
     ));
     // KHÔNG gửi 592 ở đây: Zalo chỉ dùng 592 wake-up cho session ĐÃ tồn tại
     // (shared-worker.js `session.wakeup()`). Lệnh mở màn là 590.
     Ok(sync_id)
 }
 
-/// Maximum number of partition queries included in a single Sync V2 `cmd 590` frame.
-pub const MAX_SYNC_V2_QUERIES: usize = 50;
-
 /// Tạo payload cho SyncFull v2 request theo đúng Zalo PC (`shared-worker.js:282247` & `314736`).
 /// Khi `partitions` rỗng: gửi `type: "conversation"` với partition `"conversations"`.
-/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng (tối đa [`MAX_SYNC_V2_QUERIES`]).
+/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng.
 pub fn build_sync_v2_payload(
     s: &Session,
     sync_id: &str,
     partitions: &[String],
 ) -> Result<serde_json::Value> {
     let temp_key = crate::history_sync::latest_mobile_temp_key();
-    build_sync_v2_payload_with_temp_key(s, sync_id, partitions, &temp_key)
-}
-
-/// Like [`build_sync_v2_payload`], using an explicit `temp_key` (consumed once by the caller).
-pub fn build_sync_v2_payload_with_temp_key(
-    s: &Session,
-    sync_id: &str,
-    partitions: &[String],
-    temp_key: &str,
-) -> Result<serde_json::Value> {
     let keys = crate::history_sync::current_v2_keys()
         .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
     let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
 
+    // Zalo PC 26.11.12 `shared-worker.js` uses 1_000 for conversations and 100_000 for messages;
+    // keeping limits within i32 prevents mobile JSON/protobuf decoders from rejecting the request.
     let (req_type, queries) = if partitions.is_empty() {
         (
             "conversation",
             vec![json!({
-                "partition": "conversations",
+                "partition": "",
                 "from": 0,
                 "to": 9_007_199_254_740_991_i64,
-                "limit": 9_007_199_254_740_991_i64
+                "limit": 1_000_i64
             })],
         )
     } else {
         let q: Vec<serde_json::Value> = partitions
             .iter()
-            .take(MAX_SYNC_V2_QUERIES)
             .map(|p| {
                 let partition_str = if p.starts_with("oneone/") || p.starts_with("group/") {
                     p.clone()
@@ -12015,7 +12202,7 @@ pub fn build_sync_v2_payload_with_temp_key(
                     "partition": partition_str,
                     "from": 0,
                     "to": 9_007_199_254_740_991_i64,
-                    "limit": 9_007_199_254_740_991_i64
+                    "limit": 100_000_i64
                 })
             })
             .collect();
@@ -12094,18 +12281,11 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         .map(|l| l.send2me_id.trim().to_string())
         .unwrap_or_default();
 
-    let mut ordered_threads: Vec<&Thread> = threads.iter().collect();
-    ordered_threads.sort_by_key(|t| {
-        std::cmp::Reverse(t.messages.last().map(|m| m.ts).unwrap_or(0))
-    });
-
     let mut fids: Vec<String> = Vec::new();
     // (clean_numeric_gid, original_thread_id)
     let mut gids: Vec<(String, String)> = Vec::new();
-    // Preserve active order across 1-1 & group threads when capping partitions to MAX_SYNC_V2_QUERIES.
-    let mut ordered_targets: Vec<(bool, String)> = Vec::new();
 
-    for t in ordered_threads {
+    for t in threads {
         let tid = t.id.trim();
         if tid.is_empty() || (!send2me_id.is_empty() && tid == send2me_id) {
             continue;
@@ -12121,11 +12301,9 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
                 && !gids.iter().any(|(c, _)| c == clean)
             {
                 gids.push((clean.to_string(), tid.to_string()));
-                ordered_targets.push((true, clean.to_string()));
             }
         } else if tid.bytes().all(|b| b.is_ascii_digit()) && !fids.iter().any(|u| u == tid) {
             fids.push(tid.to_string());
-            ordered_targets.push((false, tid.to_string()));
         }
     }
 
@@ -12227,8 +12405,16 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         }
     }
 
-    let mut resolved_groups: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    for fid in &fids {
+        if !own_uin.is_empty() && fid == &own_uin {
+            continue;
+        }
+        if let Some(gid) = resolved_users.get(fid) {
+            partitions.push(format!("oneone/{gid}"));
+            noised_to_real.push((gid.clone(), fid.clone(), false));
+        }
+    }
+
     if !gids.is_empty() {
         let raw_gids: Vec<String> = gids.iter().map(|(c, _)| c.clone()).collect();
         if let Ok((info_map, _)) = fetch_group_profiles(s, &raw_gids).await {
@@ -12238,35 +12424,13 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
                     .or_else(|| info_map.get(&format!("g{clean_gid}")))
                 {
                     if let Some(gid) = extract_gid(gval) {
-                        resolved_groups.insert(clean_gid.clone(), gid.clone());
+                        partitions.push(format!("group/{gid}"));
                         noised_to_real.push((gid, orig_tid.clone(), true));
                     }
                 }
             }
         }
     }
-
-    for (is_grp, id) in ordered_targets {
-        if is_grp {
-            if let Some(gid) = resolved_groups.get(&id) {
-                partitions.push(format!("group/{gid}"));
-            }
-        } else if !own_uin.is_empty() && id == own_uin {
-            continue;
-        } else if let Some(gid) = resolved_users.get(&id) {
-            partitions.push(format!("oneone/{gid}"));
-        }
-    }
-    // Note: keep 1-1 entries in noised_to_real even beyond the MAX_SYNC_V2_QUERIES cap.
-    for fid in &fids {
-        if !own_uin.is_empty() && fid == &own_uin {
-            continue;
-        }
-        if let Some(gid) = resolved_users.get(fid) {
-            noised_to_real.push((gid.clone(), fid.clone(), false));
-        }
-    }
-    partitions.truncate(MAX_SYNC_V2_QUERIES);
 
     if !noised_to_real.is_empty() {
         crate::history_sync::record_sync_v2_partition_map(&noised_to_real);
@@ -12287,49 +12451,18 @@ pub fn send_sync_v2_request_with_queries(
     sync_id: &str,
     noised_ids: &[String],
 ) -> Result<bool> {
-    let temp_key = crate::history_sync::take_latest_mobile_temp_key();
-    let has_temp_key = !temp_key.is_empty();
-    let sync_data = build_sync_v2_payload_with_temp_key(s, sync_id, noised_ids, &temp_key)?;
-    let req_type = sync_data
-        .pointer("/req/type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let query_count = sync_data
-        .pointer("/req/queries")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let sync_data = build_sync_v2_payload(s, sync_id, noised_ids)?;
+    crate::logger::log_sync(&format!(
+        "590 payload: {}",
+        sync_data.to_string().chars().take(600).collect::<String>()
+    ));
     let sent_ws = crate::socket::send_sync_message_ws_request(&sync_data);
-    crate::logger::log_sync_event(
-        "sync::cmd_590_send",
-        &format!(
-            "sync={} type={req_type} queries={query_count} has_temp_key={has_temp_key} sent={sent_ws}",
-            sync_id.chars().take(8).collect::<String>()
-        ),
-        !sent_ws,
-    );
+    crate::logger::log_sync(&format!(
+        "590 gửi: sync={} ws_590={}",
+        sync_id.chars().take(8).collect::<String>(),
+        sent_ws
+    ));
     Ok(sent_ws)
-}
-
-/// Parse a WebSocket `cmd 590` (`CMD_SYNC_REQUEST`) server ACK payload for `error_code` / `err`.
-pub fn parse_sync_v2_cmd_ack(cmd: u16, payload: &Value) -> Option<(i64, String)> {
-    if cmd != crate::socket::CMD_SYNC_REQUEST {
-        return None;
-    }
-    let code = payload
-        .get("error_code")
-        .or_else(|| payload.get("err"))
-        .or_else(|| payload.pointer("/data/error_code"))
-        .or_else(|| payload.pointer("/data/err"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))?;
-    let msg = payload
-        .get("error_message")
-        .or_else(|| payload.get("message"))
-        .or_else(|| payload.pointer("/data/error_message"))
-        .or_else(|| payload.pointer("/data/message"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Some((code, msg))
 }
 
 /// Cancel an active mobile message sync request (`cancelTransferMessage` @ `app.asar:14372356`, cmd `12700`, #68).
@@ -12373,17 +12506,24 @@ pub async fn clean_sync(s: &Session, public_key: &str) -> Result<Value> {
 /// Mobile sync control event received via WebSocket (`cmd 601`/`602`/`603`) or `lp_control`
 /// (`act_type: "transfer_msg" | "syncmsgmb" | "transfer_sync2"`, `main-startup.js:647494`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MobileSyncV1Status {
+    Active,
+    Idle,
+    Failed(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MobileSyncControlEvent {
     /// `act == "transfer_after_login"` — carries `temp_key` issued right after QR scan.
     TransferAfterLogin { temp_key: String },
     /// `act == "transfer_status"` (`status == 3`) — phone displayed confirmation prompt and is waiting for user tap!
     WaitingConfirmOnPhone { sync_id: String },
     /// `act == "user_confirm"` (`user_action == 1 | 3`) or `transfer_status` (`status == 4 | 5`) — user tapped "Đồng bộ" on their phone!
-    UserConfirmed { sync_id: String },
+    UserConfirmed,
     /// `act == "user_confirm"` (`user_action == 0`) or `transfer_status` (`status == 6 | 7`) — user declined sync on their phone.
-    UserRejected { sync_id: String },
+    UserRejected,
     /// `act == "user_confirm"` (`user_action == 2`) or `transfer_status` (`status == 8`) — phone is busy backing up/restoring (`BUSY_RESTORING`).
-    MobileBusyRestoring { sync_id: String },
+    MobileBusyRestoring,
     /// `act == "syncmsg_info"` or `act == "upload_batch"` — phone finished uploading backup package (`url`, `file_name`, `encrypted_key`).
     BackupReady {
         url: String,
@@ -12402,6 +12542,11 @@ pub enum MobileSyncControlEvent {
     SyncV2EmptyDone { sync_id: String },
     /// `act == "transfer_status"` (`status == 2`) — phone went idle/backgrounded.
     SyncV2MobileIdle { sync_id: String },
+    SyncV1Status {
+        pc_name: String,
+        public_key: String,
+        status: MobileSyncV1Status,
+    },
     /// `act == "transfer_error"`, `upload_batch` with `err != 0`, or fatal mobile status (9/10).
     SyncV2Error {
         sync_id: String,
@@ -12472,7 +12617,9 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
             crate::logger::log_sync(&format!(
                 "ctrl transfer_sync2: act={act} sync={sid_log} status={st_log:?} batchType={bt_log:?} err={err_log:?} isLast={last_log:?} has_url={has_url}"
             ));
-        } else if matches!(act_type, "transfer_msg" | "syncmsgmb") && act != "transfer_after_login" {
+        } else if matches!(act_type, "transfer_msg" | "syncmsgmb")
+            && !matches!(act, "transfer_after_login" | "transfer_error")
+        {
             let ua_log = parsed_data
                 .get("user_action")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
@@ -12502,17 +12649,12 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .get("user_action")
                     .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(-1);
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
                 if ua == 1 || ua == 3 {
-                    out.push(MobileSyncControlEvent::UserConfirmed { sync_id: sid });
+                    out.push(MobileSyncControlEvent::UserConfirmed);
                 } else if ua == 2 {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring { sync_id: sid });
+                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
                 } else if ua == 0 {
-                    out.push(MobileSyncControlEvent::UserRejected { sync_id: sid });
+                    out.push(MobileSyncControlEvent::UserRejected);
                 }
             }
             "transfer_status" => {
@@ -12528,9 +12670,9 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 match st {
                     2 => out.push(MobileSyncControlEvent::SyncV2MobileIdle { sync_id: sid }),
                     3 => out.push(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id: sid }),
-                    4 | 5 => out.push(MobileSyncControlEvent::UserConfirmed { sync_id: sid }),
-                    6 | 7 => out.push(MobileSyncControlEvent::UserRejected { sync_id: sid }),
-                    8 => out.push(MobileSyncControlEvent::MobileBusyRestoring { sync_id: sid }),
+                    4 | 5 => out.push(MobileSyncControlEvent::UserConfirmed),
+                    6 | 7 => out.push(MobileSyncControlEvent::UserRejected),
+                    8 => out.push(MobileSyncControlEvent::MobileBusyRestoring),
                     9 => out.push(MobileSyncControlEvent::SyncV2Error {
                         sync_id: sid,
                         err: 1105,
@@ -12601,7 +12743,33 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 } else if is_last && act_type == "transfer_sync2" {
                     out.push(MobileSyncControlEvent::SyncV2EmptyDone { sync_id: sid });
                 } else {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring { sync_id: sid });
+                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
+                }
+            }
+            "transfer_error" if act_type != "transfer_sync2" => {
+                let number = |field| {
+                    parsed_data
+                        .get(field)
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                };
+                let status = match (number("error_code"), number("status")) {
+                    (Some(code), _) if code != 0 => MobileSyncV1Status::Failed(code),
+                    (_, Some(1)) => MobileSyncV1Status::Active,
+                    (_, Some(2)) => MobileSyncV1Status::Idle,
+                    _ => continue,
+                };
+                let Some(pc_name) = parsed_data.get("pc_name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(public_key) = parsed_data.get("public_key").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !pc_name.is_empty() && !public_key.is_empty() {
+                    out.push(MobileSyncControlEvent::SyncV1Status {
+                        pc_name: pc_name.to_owned(),
+                        public_key: public_key.to_owned(),
+                        status,
+                    });
                 }
             }
             "transfer_error" => {
@@ -12613,7 +12781,6 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 let err = parsed_data
                     .get("errorCode")
                     .or_else(|| parsed_data.get("err"))
-                    .or_else(|| parsed_data.get("code"))
                     .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(-1);
                 let batch_type = parsed_data
@@ -12635,14 +12802,6 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .and_then(Value::as_str)
                     .unwrap_or("Điện thoại báo lỗi đồng bộ")
                     .to_string();
-                crate::logger::log_sync_event(
-                    "sync::ctrl",
-                    &format!(
-                        "transfer_error sync={sid} err={err} isLast={is_last} batchType={batch_type} msg={message} raw={}",
-                        parsed_data.to_string().chars().take(240).collect::<String>()
-                    ),
-                    true,
-                );
                 out.push(MobileSyncControlEvent::SyncV2Error {
                     sync_id: sid,
                     err,
@@ -12726,63 +12885,6 @@ pub async fn set_hidden_conversation(
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
-/// Build the payload for deleting a conversation (`deleteconver`).
-pub(crate) fn build_delete_conversation_payload(
-    thread_id: &str,
-    is_group: bool,
-    owner_id: &str,
-    last_cli_msg_id: &str,
-    last_global_msg_id: &str,
-    imei: &str,
-) -> Result<Value> {
-    let clean = if is_group {
-        clean_group_id(thread_id)
-    } else {
-        thread_id.trim()
-    };
-    if clean.is_empty() {
-        anyhow::bail!("thread ID không hợp lệ");
-    }
-    let fallback_ts = format!("{}", crate::login::unix_now() * 1000);
-    let cli_id = if last_cli_msg_id.trim().is_empty() || last_cli_msg_id.trim() == "0" {
-        fallback_ts.as_str()
-    } else {
-        last_cli_msg_id.trim()
-    };
-    let global_id = if last_global_msg_id.trim().is_empty() || last_global_msg_id.trim() == "0" {
-        cli_id
-    } else {
-        last_global_msg_id.trim()
-    };
-    let owner = if owner_id.trim().is_empty() {
-        clean
-    } else {
-        owner_id.trim()
-    };
-    let conver = json!({
-        "ownerId": owner,
-        "cliMsgId": cli_id,
-        "globalMsgId": global_id,
-    });
-    if is_group {
-        Ok(json!({
-            "grid": clean,
-            "cliMsgId": cli_id,
-            "conver": conver,
-            "onlyMe": 1,
-            "imei": imei
-        }))
-    } else {
-        Ok(json!({
-            "toid": clean,
-            "cliMsgId": cli_id,
-            "conver": conver,
-            "onlyMe": 1,
-            "imei": imei
-        }))
-    }
-}
-
 /// Delete conversation history for me (`deleteOneOneConversationV2` / `deleteGroupConversationV2` @ `compact-app-pc.js:14374881`, cmd `11778` / `11835`).
 pub async fn delete_conversation(
     s: &Session,
@@ -12790,71 +12892,52 @@ pub async fn delete_conversation(
     is_group: bool,
     last_cli_msg_id: &str,
 ) -> Result<Value> {
-    delete_conversation_with_meta(s, thread_id, is_group, "", last_cli_msg_id, "").await
-}
-
-/// Delete conversation history with full `conver` metadata (`ownerId`, `cliMsgId`, `globalMsgId`),
-/// failing explicitly when the server returns a non-zero `error_code`.
-pub async fn delete_conversation_with_meta(
-    s: &Session,
-    thread_id: &str,
-    is_group: bool,
-    owner_id: &str,
-    last_cli_msg_id: &str,
-    last_global_msg_id: &str,
-) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let body = build_delete_conversation_payload(
-        thread_id,
-        is_group,
-        owner_id,
-        last_cli_msg_id,
-        last_global_msg_id,
-        &s.imei,
-    )?;
-    let params = s.encoded_params(&body)?;
-    let url = if is_group {
-        format!(
+    let clean = thread_id
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G')
+        .trim();
+    let cli_id = if last_cli_msg_id.is_empty() {
+        format!("{}", crate::login::unix_now() * 1000)
+    } else {
+        last_cli_msg_id.to_string()
+    };
+    if is_group {
+        let body = json!({
+            "grid": clean,
+            "cliMsgId": cli_id,
+            "conver": {},
+            "onlyMe": 1,
+            "imei": s.imei
+        });
+        let params = s.encoded_params(&body)?;
+        let url = format!(
             "{}/api/group/deleteconver?{}",
             s.domains.group,
             s.common_params()
-        )
+        );
+        let resp = s.post_form(&url, format!("params={params}")).await?;
+        Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
     } else {
-        format!(
+        let body = json!({
+            "toid": clean,
+            "cliMsgId": cli_id,
+            "conver": {},
+            "onlyMe": 1,
+            "imei": s.imei
+        });
+        let params = s.encoded_params(&body)?;
+        let url = format!(
             "{}/api/message/deleteconver?{}",
             s.domains.chat,
             s.common_params()
-        )
-    };
-    let resp = s.post_form(&url, format!("params={params}")).await?;
-    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = dec
-                .get("error_message")
-                .and_then(Value::as_str)
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or("Không thể xóa cuộc trò chuyện");
-            anyhow::bail!("{msg} (mã {code})");
-        }
+        );
+        let resp = s.post_form(&url, format!("params={params}")).await?;
+        Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
     }
-    Ok(dec)
-}
-
-/// Build the payload for leaving a group (`/api/group/leave`).
-pub(crate) fn build_leave_group_payload(grid: &str, silent: bool, imei: &str) -> Result<Value> {
-    let clean = clean_group_id(grid);
-    if clean.is_empty() {
-        anyhow::bail!("group ID không hợp lệ");
-    }
-    Ok(json!({
-        "grids": [clean],
-        "imei": imei,
-        "silent": if silent { 1 } else { 0 },
-        "language": "vi"
-    }))
 }
 
 /// Leave a Zalo group: `POST {domains.group}/api/group/leave?{common}` (commandId 11189).
@@ -12863,7 +12946,20 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let body = build_leave_group_payload(grid, silent, &s.imei)?;
+    let clean = grid
+        .trim()
+        .trim_start_matches("g_")
+        .trim_start_matches("group_")
+        .trim();
+    if clean.is_empty() {
+        anyhow::bail!("group ID không hợp lệ");
+    }
+    let body = json!({
+        "grids": [clean],
+        "imei": s.imei,
+        "silent": if silent { 1 } else { 0 },
+        "language": "vi"
+    });
     let params = s.encoded_params(&body)?;
     let url = format!(
         "{}/api/group/leave?{}",
@@ -12884,3180 +12980,1134 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
     Ok(resp)
 }
 
-/// Build the payload for disbanding/deleting a group as the group creator (`/api/group/disperse`).
-pub(crate) fn build_disperse_group_payload(grid: &str, imei: &str) -> Result<Value> {
-    let clean = clean_group_id(grid);
+/// Entry in Zalo's archived chat list (`/api/archivedchat/list` and `/api/archivedchat/update`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ArchivedChatItem {
+    /// Raw Zalo peer or group ID without `g` / `group_` prefix.
+    pub id: String,
+    /// `0` for 1-1 direct chat, `1` for group chat.
+    #[serde(rename = "type")]
+    pub item_type: u8,
+}
+
+impl ArchivedChatItem {
+    /// Convert this server entry into the canonical local thread ID (`g<id>` for groups, `<id>` for 1-1).
+    pub fn to_canonical_thread_id(&self) -> String {
+        canonical_archived_thread_id(&self.id, self.item_type == 1)
+    }
+}
+
+/// Snapshot returned by `GET /api/archivedchat/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatListSnapshot {
+    /// `Some(items)` when the server included an `items` array; `None` when omitted (unchanged version).
+    pub items: Option<Vec<ArchivedChatItem>>,
+    pub version: i64,
+}
+
+/// Result returned by `POST /api/archivedchat/update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatUpdateResult {
+    pub version: i64,
+    /// True when the server set either `needSync` or `needResync`.
+    pub need_sync: bool,
+}
+
+/// Real-time `act_type == "archived_chat"` control payload from WebSocket or `lp_control`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedChatControlEvent {
+    pub version: i64,
+    pub items: Vec<ArchivedChatItem>,
+}
+
+/// Real-time `act_type == "my_settings"` control payload updating `archived_chat_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedChatStatusEvent {
+    pub enabled: bool,
+}
+
+/// Sidebar inbox filter tab mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxTabFilter {
+    /// "Ưu tiên" when priority split is enabled, or "Tất cả" when disabled.
+    AllOrPriority,
+    /// "Khác" (archived conversations) when priority split is enabled.
+    Other,
+    /// "Cá nhân" (non-archived direct chats when split is enabled).
+    Direct,
+    /// "Nhóm" (non-archived group chats when split is enabled).
+    Groups,
+}
+
+/// Strip a single group prefix (`group_`, `g_`, `G_`, `g`, `G`) from a thread ID for Zalo API payloads.
+pub fn raw_archived_item_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    let stripped = trimmed
+        .strip_prefix("group_")
+        .or_else(|| trimmed.strip_prefix("g_"))
+        .or_else(|| trimmed.strip_prefix("G_"))
+        .or_else(|| trimmed.strip_prefix('g'))
+        .or_else(|| trimmed.strip_prefix('G'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped == "0" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Canonicalize a thread ID for archived-chat membership (`g<id>` for groups, `<id>` for 1-1 chats).
+pub fn canonical_archived_thread_id(raw_id: &str, is_group: bool) -> String {
+    let clean = raw_archived_item_id(raw_id);
     if clean.is_empty() {
-        anyhow::bail!("group ID không hợp lệ");
+        return String::new();
+    }
+    if is_group {
+        format!("g{clean}")
+    } else {
+        clean
+    }
+}
+
+/// Return whether `(thread_id, is_group)` is present in a canonical archived-thread set.
+pub fn is_thread_archived_in_set(
+    thread_id: &str,
+    is_group: bool,
+    archived_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let canonical = canonical_archived_thread_id(thread_id, is_group);
+    !canonical.is_empty() && archived_ids.contains(&canonical)
+}
+
+/// Return whether a thread belongs in the active sidebar tab under priority-inbox rules.
+///
+/// Hidden threads are never shown in [`InboxTabFilter::Other`]. Searching (`!query_is_empty`)
+/// still matches archived threads across tabs.
+pub fn thread_matches_inbox_filter(
+    tab: InboxTabFilter,
+    split_priority_inbox: bool,
+    query_is_empty: bool,
+    is_group: bool,
+    is_archived: bool,
+    is_hidden: bool,
+) -> bool {
+    if !split_priority_inbox {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    if tab == InboxTabFilter::Other && is_hidden {
+        return false;
+    }
+    if !query_is_empty {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    match tab {
+        InboxTabFilter::AllOrPriority => !is_archived,
+        InboxTabFilter::Other => is_archived && !is_hidden,
+        InboxTabFilter::Direct => !is_group && !is_archived,
+        InboxTabFilter::Groups => is_group && !is_archived,
+    }
+}
+
+/// Sum unread message counts across non-hidden archived threads for the "Khác" tab indicator.
+pub fn count_other_inbox_unread<F>(
+    threads: &[Thread],
+    unread_counts: &std::collections::HashMap<String, usize>,
+    archived_ids: &std::collections::HashSet<String>,
+    mut is_hidden: F,
+) -> usize
+where
+    F: FnMut(&Thread) -> bool,
+{
+    threads
+        .iter()
+        .filter(|t| !is_hidden(t) && is_thread_archived_in_set(&t.id, t.is_group, archived_ids))
+        .map(|t| unread_counts.get(&t.id).copied().unwrap_or(0))
+        .sum()
+}
+
+fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_json_bool(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_json_id_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Return whether an archived-chat list snapshot is fresh enough to replace local state.
+///
+/// Rejects snapshots with an older version than `current_version` so slow background refreshes
+/// cannot roll back newer local or server-confirmed mutations.
+pub fn should_apply_archived_list_snapshot(current_version: i64, incoming_version: i64) -> bool {
+    current_version <= 0 || incoming_version >= current_version
+}
+
+fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match v {
+        Value::Object(_) => Some(std::borrow::Cow::Borrowed(v)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .filter(Value::is_object)
+                    .map(std::borrow::Cow::Owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_error_code_on_obj(obj: &serde_json::Map<String, Value>, default_msg: &str) -> Result<()> {
+    if let Some(code) = parse_json_i64(obj.get("error_code")) {
+        if code != 0 {
+            let msg = obj
+                .get("error_message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_msg);
+            anyhow::bail!("{msg} (mã {code})");
+        }
+    }
+    Ok(())
+}
+
+fn check_nested_error_code(resp: &Value, default_msg: &str) -> Result<()> {
+    let Some(obj) = resp.as_object() else {
+        anyhow::bail!("{default_msg} (phản hồi không hợp lệ)");
+    };
+    check_error_code_on_obj(obj, default_msg)?;
+    if let Some(data_val) = obj.get("data").and_then(parse_json_object_or_str) {
+        if let Some(data_obj) = data_val.as_object() {
+            check_error_code_on_obj(data_obj, default_msg)?;
+        }
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            if let Some(inner_obj) = inner_val.as_object() {
+                check_error_code_on_obj(inner_obj, default_msg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_response_payload(resp: &Value) -> std::borrow::Cow<'_, Value> {
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            return std::borrow::Cow::Owned(inner_val.into_owned());
+        }
+        return data_val;
+    }
+    std::borrow::Cow::Borrowed(resp)
+}
+
+fn parse_archived_items_array(arr: &[Value]) -> Vec<ArchivedChatItem> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in arr {
+        let Some(raw) = parse_json_id_str(entry.get("id")) else {
+            continue;
+        };
+        let clean = raw_archived_item_id(&raw);
+        if clean.is_empty() {
+            continue;
+        }
+        let item_type = match parse_json_i64(entry.get("type")).unwrap_or(0) {
+            1 => 1,
+            _ => 0,
+        };
+        if seen.insert((clean.clone(), item_type)) {
+            out.push(ArchivedChatItem {
+                id: clean,
+                item_type,
+            });
+        }
+    }
+    out
+}
+
+/// Build the inner JSON params for `GET /api/archivedchat/list` (`commandId 12076`).
+pub fn build_archived_chat_list_params(version: i64, imei: &str) -> Value {
+    json!({
+        "version": version,
+        "imei": imei,
+    })
+}
+
+/// Build the inner JSON params for `POST /api/archivedchat/update` (`commandId 12077`).
+///
+/// `actionType = 0` moves a conversation to "Khác" (archive); `actionType = 1` moves it back
+/// to "Ưu tiên" (unarchive).
+///
+/// # Errors
+/// Returns an error when `thread_id` normalizes to an empty or zero identifier.
+pub fn build_archived_chat_update_params(
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+    imei: &str,
+) -> Result<Value> {
+    let raw_id = raw_archived_item_id(thread_id);
+    if raw_id.is_empty() {
+        anyhow::bail!("ID hội thoại không hợp lệ");
     }
     Ok(json!({
-        "grid": clean,
+        "ids": [{
+            "id": raw_id,
+            "type": if is_group { 1 } else { 0 },
+        }],
+        "version": version,
+        "actionType": if archive { 0 } else { 1 },
         "imei": imei,
     }))
 }
 
-/// Disband / permanently delete a Zalo group as the group creator (`POST {domains.group}/api/group/disperse`).
-pub async fn disperse_group(s: &Session, grid: &str) -> Result<Value> {
+/// Build the inner JSON params for `GET /api/setting/update` (`commandId 12033`).
+pub fn build_archived_chat_status_update_params(enabled: bool) -> Value {
+    json!({
+        "archivedChatStatus": if enabled { 1 } else { 0 },
+    })
+}
+
+/// Parse a decrypted `GET /api/archivedchat/list` response envelope.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_list(resp: &Value) -> Result<ArchivedChatListSnapshot> {
+    check_nested_error_code(resp, "Không thể tải danh sách mục Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let items = node
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| parse_archived_items_array(arr));
+    Ok(ArchivedChatListSnapshot { items, version })
+}
+
+/// Parse a decrypted `POST /api/archivedchat/update` response envelope.
+///
+/// Handles both `needSync` and `needResync` resync flags.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_update(resp: &Value) -> Result<ArchivedChatUpdateResult> {
+    check_nested_error_code(resp, "Không thể cập nhật mục Ưu tiên/Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let need_sync = parse_json_bool(node.get("needSync")).unwrap_or(false)
+        || parse_json_bool(node.get("needResync")).unwrap_or(false);
+    Ok(ArchivedChatUpdateResult { version, need_sync })
+}
+
+fn find_archived_status_in_node(node: &Value) -> Option<bool> {
+    let candidates = [
+        node.get("setting"),
+        node.get("privacy_settings"),
+        Some(node),
+    ];
+    for obj in candidates.into_iter().flatten() {
+        if let Some(val) = obj
+            .get("archived_chat_status")
+            .or_else(|| obj.get("archivedChatStatus"))
+        {
+            if let Some(enabled) = parse_json_bool(Some(val)) {
+                return Some(enabled);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `archived_chat_status` (`0` or `1`) from a decrypted `GET /api/setting/me` response.
+///
+/// Returns `Ok(None)` when the field is absent from the response.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_status_setting(resp: &Value) -> Result<Option<bool>> {
+    check_nested_error_code(resp, "Không thể tải cài đặt tài khoản")?;
+    let payload = unwrap_response_payload(resp);
+    if let Some(enabled) = find_archived_status_in_node(payload.as_ref()) {
+        return Ok(Some(enabled));
+    }
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(enabled) = find_archived_status_in_node(data_val.as_ref()) {
+            return Ok(Some(enabled));
+        }
+    }
+    Ok(find_archived_status_in_node(resp))
+}
+
+fn collect_control_items(data_node: &Value) -> Vec<&Value> {
+    let mut candidates = Vec::new();
+    if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
+        candidates.extend(arr.iter());
+    } else if let Some(arr) = data_node.as_array() {
+        for item in arr {
+            if let Some(sub) = item.get("controls").and_then(Value::as_array) {
+                candidates.extend(sub.iter());
+            } else {
+                candidates.push(item);
+            }
+        }
+    } else {
+        candidates.push(data_node);
+    }
+    candidates
+}
+
+fn unwrap_control_content(item: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match item.get("content") {
+        Some(raw) => parse_json_object_or_str(raw),
+        None => parse_json_object_or_str(item),
+    }
+}
+
+/// Extract `act_type == "archived_chat"` (`act == "update"`) control events from WebSocket
+/// (`cmd 601`/`602`/`603`) or `lp_control` payloads.
+pub fn extract_archived_chat_controls(data_node: &Value) -> Vec<ArchivedChatControlEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("archived_chat") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        let version = parse_json_i64(d.get("version")).unwrap_or(0);
+        let items = d
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| parse_archived_items_array(arr))
+            .unwrap_or_default();
+        out.push(ArchivedChatControlEvent { version, items });
+    }
+    out
+}
+
+/// Extract `archived_chat_status` updates from `act_type == "my_settings"` (`act == "update"`)
+/// control events received over WebSocket or `lp_control`.
+pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedChatStatusEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("my_settings") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        if let Some(enabled) = find_archived_status_in_node(d.as_ref()) {
+            out.push(ArchivedChatStatusEvent { enabled });
+        }
+    }
+    out
+}
+
+/// Fetch the archived conversation list via `GET {label}/api/archivedchat/list` (`commandId 12076`).
+///
+/// Pass `version = 0` to force a full snapshot from the server.
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-zero `error_code`.
+pub async fn get_archived_chat_list(
+    s: &Session,
+    version: i64,
+) -> Result<ArchivedChatListSnapshot> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let body = build_disperse_group_payload(grid, &s.imei)?;
+    let body = build_archived_chat_list_params(version, &s.imei);
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/disperse?{}",
-        s.domains.group,
-        s.common_params()
-    );
-    let resp = s.post_form(&url, format!("params={params}")).await?;
-    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = resp
-                .get("error_message")
-                .and_then(Value::as_str)
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or("Không thể giải tán nhóm");
-            anyhow::bail!("{msg} (mã {code})");
-        }
-    }
-    Ok(resp)
+    let path = format!("/api/archivedchat/list?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("label", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_list(&dec)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quote_target_uses_wire_sender_and_message_ids() {
-        // Group row as stored from a live push: display name in `sender`, uid on the wire.
-        let group_row = ChatMessage {
-            id: "8506658781118".into(),
-            sender: "Vũ Thái Học".into(),
-            client_message_id: "1795077587420".into(),
-            ts: 1795077587922,
-            wire_ref: crate::message_model::WireMessageRef {
-                server_id: Some(json!("8506658781118")),
-                client_id: Some(json!("1795077587420")),
-                sender: Some(json!("2526995101091055705")),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(
-            quote_target(&group_row, "me", "g1", true),
-            QuoteTarget {
-                owner: "2526995101091055705".into(),
-                msg_id: Some("8506658781118".into()),
-                cli_msg_id: Some("1795077587420".into()),
-            }
-        );
-
-        // `id` holding the cliMsgId must not be sent as qmsgId.
-        let by_client_id = ChatMessage {
-            id: "1795077587420".into(),
-            ..group_row.clone()
-        };
-        assert_eq!(
-            quote_target(&by_client_id, "me", "g1", true)
-                .msg_id
-                .as_deref(),
-            Some("8506658781118")
-        );
-
-        // Own message: owner is our uid even though the wire sender is "0".
-        let own = ChatMessage {
-            is_outgoing: true,
-            wire_ref: crate::message_model::WireMessageRef {
-                sender: Some(json!("0")),
-                ..group_row.wire_ref.clone()
-            },
-            ..group_row.clone()
-        };
-        assert_eq!(quote_target(&own, "me", "g1", true).owner, "me");
-
-        // 1-1 without any uid falls back to the peer.
-        let peer = ChatMessage {
-            sender: "An".into(),
-            wire_ref: Default::default(),
-            ..group_row
-        };
-        assert_eq!(quote_target(&peer, "me", "u42", false).owner, "u42");
+/// Move a conversation between "Ưu tiên" and "Khác" via `POST {label}/api/archivedchat/update` (`commandId 12077`).
+///
+/// # Errors
+/// Returns an error when not signed in, `thread_id` is invalid, parameter encryption fails,
+/// the HTTP call fails, or Zalo responds with a non-zero `error_code`.
+pub async fn update_archived_chat_list(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+) -> Result<ArchivedChatUpdateResult> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
     }
+    let body = build_archived_chat_update_params(thread_id, is_group, archive, version, &s.imei)?;
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/archivedchat/update?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("label", &path, format!("params={params}"))
+        .await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_update(&dec)
+}
 
-    #[test]
-    fn media_group_layout_reads_incoming_params() {
-        let content = json!({
-            "href": "https://b-f17-zpcloud.zdn.vn/1/a.jpg",
-            "params": "{\"width\":1280,\"group_layout_id\":\"1731100000000\",\"is_group_layout\":1,\"id_in_group\":2,\"total_item_in_group\":4}"
-        });
-        assert_eq!(
-            MediaGroupLayout::from_content(&content),
-            Some(MediaGroupLayout::new("1731100000000", 2, 4))
-        );
-        let as_string = Value::String(content.to_string());
-        assert_eq!(
-            MediaGroupLayout::from_content(&as_string),
-            Some(MediaGroupLayout::new("1731100000000", 2, 4))
-        );
+/// Fetch account privacy/inbox settings via `GET {wpa_chat}/api/setting/me` (`commandId 12113`).
+///
+/// # Errors
+/// Returns an error when not signed in or the HTTP call fails.
+pub async fn get_user_settings(s: &Session) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
     }
+    let path = format!("/api/setting/me?{}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
 
-    #[test]
-    fn media_group_layout_ignores_standalone_photos() {
-        let single = json!({ "params": "{\"width\":800,\"is_group_layout\":0,\"group_layout_id\":\"9\"}" });
-        assert_eq!(MediaGroupLayout::from_content(&single), None);
-        assert_eq!(MediaGroupLayout::from_content(&json!({ "href": "x" })), None);
-        assert_eq!(MediaGroupLayout::from_content(&json!("plain text")), None);
+/// Fetch the server's `archived_chat_status` setting via `GET {wpa_chat}/api/setting/me`.
+///
+/// # Errors
+/// Returns an error when not signed in, the HTTP call fails, or Zalo returns a non-zero `error_code`.
+pub async fn get_archived_chat_status(s: &Session) -> Result<Option<bool>> {
+    let dec = get_user_settings(s).await?;
+    parse_archived_chat_status_setting(&dec)
+}
+
+/// Validate a decrypted `GET /api/setting/update` response envelope for `archivedChatStatus`.
+///
+/// # Errors
+/// Returns an error when the decrypted response is not a JSON object or reports a non-zero `error_code`.
+pub fn parse_archived_chat_status_update(resp: &Value) -> Result<()> {
+    check_nested_error_code(resp, "Không thể cập nhật cài đặt mục Ưu tiên/Khác")
+}
+
+/// Update `archivedChatStatus` (`0` or `1`) via `GET {wpa_chat}/api/setting/update` (`commandId 12033`).
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-object payload or non-zero `error_code`.
+pub async fn update_archived_chat_status(s: &Session, enabled: bool) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
     }
+    let body = build_archived_chat_status_update_params(enabled);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/setting/update?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_status_update(&dec)
+}
 
-    #[test]
-    fn media_group_layout_adds_album_fields() {
-        let mut params = serde_json::Map::new();
-        params.insert("photoId".into(), json!(42));
-        MediaGroupLayout::new("1731100000000", 1, 3).apply_to(&mut params);
-        assert_eq!(params["groupLayoutId"], json!("1731100000000"));
-        assert_eq!(params["isGroupLayout"], json!(1));
-        assert_eq!(params["idInGroup"], json!(1));
-        assert_eq!(params["totalItemInGroup"], json!(3));
-        let ext: Value = serde_json::from_str(params["extMsgProp"].as_str().expect("string"))
-            .expect("extMsgProp is JSON");
-        assert_eq!(ext, json!({ "groupMediaMsg": { "groupLayoutId": "1731100000000" } }));
-        assert_eq!(params["photoId"], json!(42));
-    }
+/// Return whether an account-scoped command or event matches the currently active account and activation generation.
+pub fn matches_account_activation(
+    event_uin: &str,
+    event_gen: u64,
+    active_uin: &str,
+    active_gen: u64,
+) -> bool {
+    !event_uin.is_empty()
+        && !active_uin.is_empty()
+        && event_uin == active_uin
+        && event_gen == active_gen
+}
 
-    #[test]
-    fn group_posting_restriction_respects_member_roles() {
-        let info = serde_json::json!({
-            "setting": {"lockSendMsg": 1},
-            "creatorId": "owner-1",
-            "adminIds": ["admin-1"]
-        });
-        assert_eq!(group_posting_restricted(&info, "member-1"), Some(true));
-        assert_eq!(group_posting_restricted(&info, "owner-1"), Some(false));
-        assert_eq!(group_posting_restricted(&info, "admin-1"), Some(false));
-        assert_eq!(
-            group_posting_restricted(
-                &serde_json::json!({"setting": {"lockSendMsg": 0}}),
-                "member-1"
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            group_posting_restricted(&serde_json::json!({}), "member-1"),
-            None
-        );
-    }
+/// Resolve the effective `split_priority_inbox` preference for `uin` from per-account storage.
+///
+/// Accounts with no stored entry default to `false` instead of inheriting another account's global value.
+pub fn resolve_split_priority_inbox_for_uin(
+    uin: Option<&str>,
+    by_uin: &std::collections::HashMap<String, bool>,
+) -> bool {
+    uin.filter(|u| !u.is_empty())
+        .and_then(|u| by_uin.get(u).copied())
+        .unwrap_or(false)
+}
 
-    #[test]
-    fn local_time_when_parsing_millisecond_timestamps() {
-        use chrono::TimeZone;
-        let expected = chrono::Local
-            .timestamp_millis_opt(1793467800000)
-            .single()
-            .unwrap()
-            .format("%H:%M")
-            .to_string();
-        let thread = parse_thread(&serde_json::json!({
-            "userId": "user-1", "lastActionTime": 1793467800000_i64
-        }))
-        .unwrap();
-        assert_eq!(thread.time, expected);
-        let message = parse_chat_message(&serde_json::json!({
-            "msgId": "msg-0001", "content": "hello", "ts": 1793467800000_i64
-        }))
-        .unwrap();
-        assert_eq!(message.time, expected);
-        assert_eq!(message.ts, 1793467800000_i64);
-    }
+/// Return whether a background archived-status read captured at `start_epoch` is still fresh.
+pub fn is_archived_status_epoch_current(start_epoch: u64, current_epoch: u64) -> bool {
+    start_epoch == current_epoch
+}
 
-    #[test]
-    fn anti_recall_merging_retains_original_text_and_media() {
-        let mut target = Thread {
-            id: "t1".into(),
-            name: "Test".into(),
-            is_group: false,
-            preview: "Ảnh đẹp nè".into(),
-            time: "10:00".into(),
-            messages: vec![ChatMessage {
-                id: "m1".into(),
-                client_message_id: "c1".into(),
-                sender: "Friend".into(),
-                text: "Ảnh đẹp nè".into(),
-                time: "10:00".into(),
-                is_outgoing: false,
-                ts: 1000,
-                link_url: Some("https://res-zalo.zadn.vn/photo.jpg".into()),
-                link_thumb: Some("https://res-zalo.zadn.vn/thumb.jpg".into()),
-                sticker_id: Some(123),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let incoming = Thread {
-            id: "t1".into(),
-            name: "Test".into(),
-            is_group: false,
-            preview: "[Tin nhắn đã thu hồi]".into(),
-            time: "10:05".into(),
-            messages: vec![ChatMessage {
-                id: "m1".into(),
-                client_message_id: "c1".into(),
-                sender: "Friend".into(),
-                text: "[Tin nhắn đã thu hồi]".into(),
-                time: "10:05".into(),
-                is_outgoing: false,
-                ts: 1005,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        merge_thread_into(&mut target, incoming, true);
-        let m = &target.messages[0];
-        assert_eq!(m.text, "[Đã thu hồi] Ảnh đẹp nè");
-        assert_eq!(
-            m.link_url.as_deref(),
-            Some("https://res-zalo.zadn.vn/photo.jpg")
-        );
-        assert_eq!(
-            m.link_thumb.as_deref(),
-            Some("https://res-zalo.zadn.vn/thumb.jpg")
-        );
-        assert_eq!(m.sticker_id, Some(123));
-    }
-
-    #[test]
-    fn extract_typing_and_seen_controls_parses_events() {
-        let payload = json!({
-            "controls": [
-                {
-                    "content": {
-                        "act_type": "typing",
-                        "act": "typing",
-                        "data": {
-                            "fromUid": "u123",
-                            "grid": "g456",
-                            "status": 1
-                        }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "seen",
-                        "act": "seen",
-                        "data": {
-                            "fromUid": "u789",
-                            "toid": "u789",
-                            "seenTime": 1700000000
-                        }
-                    }
-                }
-            ]
-        });
-        let (typing, seen) = extract_typing_and_seen_controls(&payload);
-        assert_eq!(typing.len(), 1);
-        assert_eq!(typing[0].thread_id, "g456");
-        assert_eq!(typing[0].uid, "u123");
-        assert!(typing[0].is_typing);
-
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].thread_id, "u789");
-        assert_eq!(seen[0].seen_ts, 1700000000);
-    }
-
-    #[test]
-    fn local_time_when_parsing_second_timestamps_and_invalid_values() {
-        let expected = crate::clock::message_time(1793467800000);
-        for ts in [
-            serde_json::json!(1793467800),
-            serde_json::json!("1793467800"),
-        ] {
-            let thread = parse_thread(&serde_json::json!({
-                "userId": "user-1", "lastActionTime": ts
-            }))
-            .unwrap();
-            let message = parse_chat_message(&serde_json::json!({
-                "msgId": "msg-0001", "content": "hello", "ts": ts
-            }))
-            .unwrap();
-            assert_eq!(thread.time, expected);
-            assert_eq!(message.time, expected);
-            assert_eq!(message.ts, 1793467800);
-        }
-        for ts in [
-            serde_json::json!(-1),
-            serde_json::json!(0),
-            serde_json::json!(i64::MAX),
-            serde_json::json!("invalid"),
-        ] {
-            let thread = parse_thread(&serde_json::json!({
-                "userId": "user-1", "lastActionTime": ts
-            }))
-            .unwrap();
-            assert_eq!(thread.time, "");
-        }
-        let message = parse_chat_message(&serde_json::json!({
-            "msgId": "msg-0001", "content": "hello", "ts": i64::MAX
-        }))
-        .unwrap();
-        assert_eq!(message.time, "");
-    }
-
-    #[tokio::test]
-    async fn unauthenticated_calls_fail_cleanly() {
-        let s = Session::new(false, false, false).unwrap();
-        let err1 = get_friends(&s).await.unwrap_err();
-        assert_eq!(err1.to_string(), "chưa đăng nhập");
-
-        let err2 = get_last_msgs(&s, &["test_tid".into()]).await.unwrap_err();
-        assert_eq!(err2.to_string(), "chưa đăng nhập");
-
-        let err3 = send_message(&s, "test_to", "hello").await.unwrap_err();
-        assert_eq!(err3.to_string(), "chưa đăng nhập");
-
-        let err4 = get_pinned(&s).await.unwrap_err();
-        assert_eq!(err4.to_string(), "chưa đăng nhập");
-
-        let err5 = get_group_history(&s, "test_gid", 20).await.unwrap_err();
-        assert_eq!(err5.to_string(), "chưa đăng nhập");
-    }
-
-    fn sample_thread(id: &str) -> Thread {
-        Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: id.into(),
-            name: format!("Name {id}"),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        }
-    }
-
-    #[test]
-    fn merge_thread_into_matches_exact_client_reference() {
-        let m = |id: &str, text: &str, ts: i64, out: bool| ChatMessage {
-            id: id.into(),
-            client_message_id: if id == "out_9" || id == "77" {
-                "client-9".into()
-            } else {
-                String::new()
-            },
-            text: text.into(),
-            ts,
-            time: format!("{}", ts / 60_000),
-            is_outgoing: out,
-            ..Default::default()
-        };
-        let mut target = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "t".into(),
-            name: "A".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: vec![
-                m("1", "chào", 1_000_000, false),
-                m("out_9", "ok", 2_000_000, true),
-            ],
-            vanish: None,
-        };
-        let incoming = Thread {
-            messages: vec![
-                m("1", "chào", 1_000_000, false),   // same id -> no duplicate
-                m("77", "ok", 2_002_000, true),     // exact client reference -> takes server ID
-                m("78", "ok", 9_000_000_000, true), // same text, other day -> new message
-                m("79", "mới", 3_000_000, false),   // new
-            ],
-            ..target.clone()
-        };
-        merge_thread_into(&mut target, incoming, false);
-        let ids: Vec<&str> = target.messages.iter().map(|x| x.id.as_str()).collect();
-        assert_eq!(ids, vec!["1", "77", "79", "78"]);
-    }
-
-    #[test]
-    fn test_merge_previews_single_message_object() {
-        let mut threads = vec![sample_thread("u1")];
-        let resp = json!({
-            "error_code": 0,
-            "data": [
-                {
-                    "idTo": "u1",
-                    "message": {
-                        "msgId": "m_single",
-                        "content": "Single message text",
-                        "ts": 1729501000000_i64,
-                        "uidFrom": "u1"
-                    }
-                }
-            ]
-        });
-
-        merge_previews(&mut threads, &resp);
-        assert_eq!(threads[0].messages.len(), 1);
-        assert_eq!(threads[0].messages[0].id, "m_single");
-        assert_eq!(threads[0].messages[0].text, "Single message text");
-        assert_eq!(threads[0].preview, "Single message text");
-    }
-
-    #[test]
-    fn test_merge_previews_last_msg_object() {
-        let mut threads = vec![sample_thread("u2")];
-        let resp = json!({
-            "error_code": 0,
-            "data": [
-                {
-                    "idTo": "u2",
-                    "lastMsg": {
-                        "msgId": "m_last",
-                        "content": "LastMsg text",
-                        "ts": 1729502000000_i64,
-                        "uidFrom": "u2"
-                    }
-                }
-            ]
-        });
-
-        merge_previews(&mut threads, &resp);
-        assert_eq!(threads[0].messages.len(), 1);
-        assert_eq!(threads[0].messages[0].id, "m_last");
-        assert_eq!(threads[0].preview, "LastMsg text");
-    }
-
-    #[test]
-    fn test_merge_previews_messages_array_three_items() {
-        let mut threads = vec![sample_thread("u3")];
-        // Provide items out of order to verify timestamp ascending sort
-        let resp = json!({
-            "error_code": 0,
-            "data": [
-                {
-                    "idTo": "u3",
-                    "messages": [
-                        {
-                            "msgId": "m_item1",
-                            "content": "First message",
-                            "ts": 1000_i64,
-                            "uidFrom": "u3"
-                        },
-                        {
-                            "msgId": "m_item3",
-                            "content": "Third message",
-                            "ts": 3000_i64,
-                            "uidFrom": "u3"
-                        },
-                        {
-                            "msgId": "m_item2",
-                            "content": "Second message",
-                            "ts": 2000_i64,
-                            "uidFrom": "0"
-                        }
-                    ]
-                }
-            ]
-        });
-
-        merge_previews(&mut threads, &resp);
-        assert_eq!(threads[0].messages.len(), 3);
-        assert_eq!(threads[0].messages[0].id, "m_item1");
-        assert_eq!(threads[0].messages[0].text, "First message");
-        assert_eq!(threads[0].messages[1].id, "m_item2");
-        assert_eq!(threads[0].messages[1].text, "Second message");
-        assert!(threads[0].messages[1].is_outgoing);
-        assert_eq!(threads[0].messages[2].id, "m_item3");
-        assert_eq!(threads[0].messages[2].text, "Third message");
-        // Preview must be from the newest message (m_item3)
-        assert_eq!(threads[0].preview, "Third message");
-    }
-
-    #[test]
-    fn test_merge_previews_entry_with_no_message() {
-        let mut threads = vec![sample_thread("u4")];
-        threads[0].preview = "Existing preview".into();
-        let resp = json!({
-            "error_code": 0,
-            "data": [
-                {
-                    "idTo": "u4"
-                },
-                {
-                    "idTo": "u4",
-                    "messages": []
-                }
-            ]
-        });
-
-        merge_previews(&mut threads, &resp);
-        assert!(threads[0].messages.is_empty());
-        assert_eq!(threads[0].preview, "Existing preview");
-    }
-
-    #[test]
-    fn test_merge_group_history_fixture() {
-        let mut thread = sample_thread("grp_123");
-        thread.is_group = true;
-
-        let resp = json!({
-            "error_code": 0,
-            "data": {
-                "groupMsgs": [
-                    {
-                        "msgId": "gm_2",
-                        "content": "Second group message",
-                        "ts": 2000_i64,
-                        "uidFrom": "member_2"
-                    },
-                    {
-                        "msgId": "gm_1",
-                        "content": "First group message",
-                        "ts": 1000_i64,
-                        "uidFrom": "member_1"
-                    },
-                    {
-                        "msgId": "gm_2",
-                        "content": "Duplicate second message",
-                        "ts": 2000_i64,
-                        "uidFrom": "member_2"
-                    }
-                ]
-            }
-        });
-
-        merge_group_history(&mut thread, &resp);
-        assert_eq!(thread.messages.len(), 2);
-        assert_eq!(thread.messages[0].id, "gm_1");
-        assert_eq!(thread.messages[1].id, "gm_2");
-        assert_eq!(thread.preview, "Second group message");
-    }
-
-    #[test]
-    fn test_merge_previews_incoming_1_1_and_group_and_cloud() {
-        let mut cloud = sample_thread("9000000000000000001");
-        cloud.name = "Cloud của tôi (Lưu trữ)".into();
-        let friend = sample_thread("1000000000000000001");
-        let mut group = sample_thread("888999000");
-        group.is_group = true;
-        let mut threads = vec![cloud, friend, group];
-
-        let resp = json!({
-            "error_code": 0,
-            "data": {
-                "msgs": [
-                    {
-                        "msgId": "in_1",
-                        "content": "Tin nhan den tu ban be",
-                        "idTo": "0",
-                        "uidFrom": "1000000000000000001",
-                        "ts": "1729505000000"
-                    },
-                    {
-                        "msgId": "cloud_1",
-                        "content": "Tin nhan tu gui vao Cloud",
-                        "idTo": "0",
-                        "uidFrom": "0",
-                        "ts": "1729506000000"
-                    }
-                ],
-                "groupMsgs": [
-                    {
-                        "msgId": "grp_msg_1",
-                        "content": "Tin nhan trong nhom",
-                        "idTo": "888999000",
-                        "uidFrom": "111222333",
-                        "dName": "Nguyen Van B",
-                        "ts": "1729507000000"
-                    }
-                ]
-            }
-        });
-
-        merge_previews(&mut threads, &resp);
-        // Cloud message routed to `9000000000000000001`
-        assert_eq!(threads[0].messages.len(), 1);
-        assert_eq!(threads[0].messages[0].text, "Tin nhan tu gui vao Cloud");
-        assert!(threads[0].messages[0].is_outgoing);
-
-        // Incoming 1-1 routed to `1000000000000000001`
-        assert_eq!(threads[1].messages.len(), 1);
-        assert_eq!(threads[1].messages[0].text, "Tin nhan den tu ban be");
-        assert!(!threads[1].messages[0].is_outgoing);
-
-        // Group message routed to `888999000` (not `111222333`)
-        assert_eq!(threads[2].messages.len(), 1);
-        assert_eq!(threads[2].messages[0].text, "Tin nhan trong nhom");
-        assert_eq!(threads[2].messages[0].sender, "Nguyen Van B");
-        assert!(!threads[2].messages[0].is_outgoing);
-    }
-
-    #[test]
-    fn test_poll_state_encode_and_update() {
-        let mut ps = PollState::default();
-        let encoded = ps.encode_params();
-        assert!(encoded.starts_with("1,1,"));
-        assert!(encoded.ends_with("%2C1"));
-
-        let resp = json!({
-            "data": {
-                "lastActionId": "8399086511016",
-                "lastActionIdOther": "8399036593265",
-                "queueStatus": {
-                    "1": {
-                        "lastId": "8399086511016",
-                        "ids": ["8399086511016"]
-                    },
-                    "15": {
-                        "lastId": "8399036593265",
-                        "ids": ["8399036593265"]
-                    }
-                }
-            }
-        });
-        ps.update_from_response(&resp);
-        assert_eq!(ps.last_action_id, "8399086511016");
-        assert_eq!(ps.last_action_id_other, "8399036593265");
-        assert_eq!(ps.queues.get("1").unwrap().last_id, "8399086511016");
-        assert_eq!(
-            ps.queues.get("1").unwrap().ids,
-            vec!["8399086511016".to_string()]
-        );
-        // Socket-only queue "15" must NOT be added to HTTP polling queues
-        assert!(!ps.queues.contains_key("15"));
-    }
-
-    #[test]
-    fn test_parse_chat_message_sticker_json_string() {
-        let msg_val = json!({
-            "msgId": "stk_1",
-            "msgType": "chat.sticker",
-            "content": "{\"catId\":1002,\"id\":2005,\"type\":1}",
-            "uidFrom": "user_a",
-            "ts": 1729508000000_i64
-        });
-        let parsed = parse_chat_message(&msg_val).expect("must parse sticker");
-        assert_eq!(parsed.text, "[Nhãn dán]");
-        assert_eq!(parsed.id, "stk_1");
-        assert_eq!(parsed.sticker_id, Some(2005));
-        assert_eq!(parsed.sticker_cate_id, Some(1002));
-        assert_eq!(parsed.sticker_type, Some(1));
-        assert_eq!(
-            parsed.sticker_image_url().as_deref(),
-            Some("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid=2005&size=130")
-        );
-    }
-
-    #[test]
-    fn test_parse_chat_message_integer_msg_types() {
-        // Integer msgType = 5 (sticker) with empty content
-        let stk = json!({
-            "msgId": "stk_int",
-            "msgType": 5,
-            "content": "",
-            "uidFrom": "user_b",
-            "ts": 1000_i64
-        });
-        assert_eq!(parse_chat_message(&stk).unwrap().text, "[Nhãn dán]");
-
-        // Integer msgType = 2 (photo)
-        let photo = json!({
-            "msgId": "photo_int",
-            "msgType": 2,
-            "content": "",
-            "uidFrom": "user_b",
-            "ts": 2000_i64
-        });
-        assert_eq!(parse_chat_message(&photo).unwrap().text, "[Hình ảnh]");
-
-        // Integer msgType = 3 (voice)
-        let voice = json!({
-            "msgId": "voice_int",
-            "msgType": 3,
-            "content": "",
-            "uidFrom": "user_b",
-            "ts": 3000_i64
-        });
-        assert_eq!(parse_chat_message(&voice).unwrap().text, "[Tin nhắn thoại]");
-
-        // Integer msgType = 19 (file)
-        let file = json!({
-            "msgId": "file_int",
-            "msgType": 19,
-            "content": "",
-            "uidFrom": "user_b",
-            "ts": 4000_i64
-        });
-        assert_eq!(parse_chat_message(&file).unwrap().text, "[Tập tin]");
-
-        // Integer msgType = 31 (undo)
-        let undo = json!({
-            "msgId": "undo_int",
-            "msgType": 31,
-            "content": "",
-            "uidFrom": "user_b",
-            "ts": 5000_i64
-        });
-        assert_eq!(
-            parse_chat_message(&undo).unwrap().text,
-            "[Tin nhắn đã thu hồi]"
-        );
-    }
-
-    #[test]
-    fn test_parse_chat_message_with_plain_message_string() {
-        let msg = json!({
-            "msgId": "msg_str",
-            "message": "Xin chao buoi sang",
-            "uidFrom": "user_c",
-            "dName": "Charlie",
-            "ts": 1000_i64
-        });
-        let parsed = parse_chat_message(&msg).unwrap();
-        assert_eq!(parsed.text, "Xin chao buoi sang");
-        assert_eq!(parsed.sender, "Charlie");
-    }
-
-    #[test]
-    fn reaction_targets_server_and_client_ids_not_timestamp() {
-        let mut msg = ChatMessage {
-            id: "1700000000123".into(),
-            client_message_id: "1700000000123".into(),
-            ts: 1_700_000_000_000,
-            ..Default::default()
-        };
-        msg.wire_ref.server_id = Some(json!("7012345678901"));
-        msg.wire_ref.client_id = Some(json!("1700000000123"));
-        let (g, c) = reaction_target_ids(&msg, 1);
-        assert_eq!(g, json!("7012345678901"));
-        assert_eq!(c, 1_700_000_000_123);
-
-        // Optimistic local row without server identity: empty gMsgID, client id kept.
-        let local = ChatMessage {
-            id: "out_42".into(),
-            client_message_id: "1700000000999".into(),
-            ts: 1_700_000_000_500,
-            ..Default::default()
-        };
-        let (g, c) = reaction_target_ids(&local, 1);
-        assert_eq!(g, json!(""));
-        assert_eq!(c, 1_700_000_000_999);
-
-        // Merged row: `id` is the bare client id and only a wire server id is known.
-        let mut merged = ChatMessage {
-            id: "1700000000777".into(),
-            client_message_id: "1700000000777".into(),
-            ..Default::default()
-        };
-        merged.wire_ref.server_id = Some(json!("7012345670000"));
-        let (g, c) = reaction_target_ids(&merged, 1);
-        assert_eq!(g, json!("7012345670000"));
-        assert_eq!(c, 1_700_000_000_777);
-    }
-
-    #[test]
-    fn test_parse_thread_boolean_is_group_and_string_time() {
-        let val = json!({
-            "userId": "grp_test",
-            "displayName": "Nhom Chem Gio",
-            "isGroup": true,
-            "lastActionTime": "1729505000000"
-        });
-        let thread = parse_thread(&val).unwrap();
-        assert!(thread.is_group);
-        assert_eq!(thread.name, "Nhom Chem Gio");
-        assert!(!thread.time.is_empty());
-    }
-
-    #[test]
-    fn test_deduplicate_threads_migrates_session_scoped_ids() {
-        let old_peer = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000005".into(),
-            name: "Bình".into(),
-            preview: "Hi".into(),
-            time: "10:21".into(),
-            avatar: Some("https://s120-26-ava-talk.zadn.vn/5/00000000000000000000000000000001.jpg?key=abc&time=1797763127".into()),
-            is_group: false,
-            messages: vec![ChatMessage {
-                id: "m1".into(),
-                sender: "Bình".into(),
-                text: "Hi".into(),
-                time: "10:21".into(),
-                is_outgoing: false,
-                ts: 1792578088952,
-                ..Default::default()
-            }],
-            vanish: None,
-        };
-        let new_peer = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000006".into(),
-            name: "Bình".into(),
-            preview: "".into(),
-            time: "16:48".into(),
-            avatar: Some("https://s160-26-ava-talk.zadn.vn/5/00000000000000000000000000000001.jpg?key=xyz&time=1797876325".into()),
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let mut threads = vec![old_peer, new_peer];
-        deduplicate_threads(&mut threads, None);
-        assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].id, "1000000000000000006");
-        assert_eq!(threads[0].messages.len(), 1);
-        assert_eq!(threads[0].preview, "Hi");
-    }
-
-    #[test]
-    fn test_merge_group_history_parses_stringified_cloud_data() {
-        let mut cloud_thread = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "9000000000000000002".into(),
-            name: "Cloud của tôi (Lưu trữ)".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let raw_cloud_resp = json!({
-            "error_code": 0,
-            "data": r#"{"error":0,"groupMsgs":[{"msgId":"1000000000001","cliMsgId":"1700000000001","msgType":"chat.recommended","uidFrom":"0","idTo":"9000000000000000002","dName":"User Test","ts":"1700000000001","content":{"title":"","description":"Ghi chú đám mây","href":"https://zalo.me/test","action":"recommened.link"}}]}"#
-        });
-        merge_group_history(&mut cloud_thread, &raw_cloud_resp);
-        assert_eq!(cloud_thread.messages.len(), 1);
-        assert!(cloud_thread.messages[0].text.contains("Ghi chú đám mây"));
-        assert_eq!(
-            cloud_thread.messages[0].link_url.as_deref(),
-            Some("https://zalo.me/test")
-        );
-    }
-
-    #[test]
-    fn test_strip_vn_for_sticker_kw() {
-        assert_eq!(strip_vn_for_sticker_kw("Xin chào"), "xin chao");
-        assert_eq!(strip_vn_for_sticker_kw("Cảm ơn nhiều"), "cam on nhieu");
-        assert_eq!(strip_vn_for_sticker_kw("Ngủ ngon nhé"), "ngu ngon nhe");
-        assert_eq!(strip_vn_for_sticker_kw("Nguyễn Văn An"), "nguyen van an");
-        assert_eq!(
-            normalize_sticker_keyword("  iu\u{a0}that\u{a0}  "),
-            "iu that"
-        );
-
-        let q1 = canonical_vn_sticker_queries("Mệt quá");
-        assert!(q1.contains(&"mệt quá".to_string()));
-        assert!(q1.contains(&"met qua".to_string()));
-
-        let q2 = canonical_vn_sticker_queries("khoc");
-        assert!(q2.contains(&"khoc".to_string()));
-        assert!(q2.contains(&"khóc".to_string()));
-    }
-
-    #[test]
-    fn test_parse_friendship_status_response() {
-        let r_friend = json!({"error_code": 0, "data": {"is_friend": 1, "is_requested": 0, "is_requesting": 0}});
-        assert_eq!(
-            parse_friendship_status_response(&r_friend),
-            FriendshipStatus::Friend
-        );
-
-        let r_inc = json!({"error_code": 0, "data": {"is_friend": 0, "is_requested": 0, "is_requesting": 1}});
-        assert_eq!(
-            parse_friendship_status_response(&r_inc),
-            FriendshipStatus::IncomingPending
-        );
-
-        let r_out = json!({"error_code": 0, "data": {"is_friend": 0, "is_requested": 1, "is_requesting": 0}});
-        assert_eq!(
-            parse_friendship_status_response(&r_out),
-            FriendshipStatus::OutgoingPending
-        );
-
-        let r_stranger = json!({"error_code": 0, "data": {"is_friend": 0, "is_requested": 0, "is_requesting": 0}});
-        assert_eq!(
-            parse_friendship_status_response(&r_stranger),
-            FriendshipStatus::Stranger
-        );
-    }
-
-    #[test]
-    fn test_prevent_cloud_message_pollution_across_threads() {
-        let mut contact = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000009".into(),
-            name: "Người dùng Test".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let raw_cloud_resp = json!({
-            "error_code": 0,
-            "data": {
-                "groupMsgs": [{
-                    "msgId": "1000000000002",
-                    "msgType": "webchat",
-                    "uidFrom": "0",
-                    "idTo": "9000000000000000001",
-                    "dName": "User Test",
-                    "ts": "1700000000002",
-                    "content": "Ghi chú Cloud của tôi"
-                }]
-            }
-        });
-        merge_group_history(&mut contact, &raw_cloud_resp);
-        assert!(contact.messages.is_empty());
-
-        let cloud = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "9000000000000000001".into(),
-            name: "Cloud của tôi (Lưu trữ)".into(),
-            preview: "Ghi chú Cloud của tôi".into(),
-            time: "12:00".into(),
-            avatar: None,
-            is_group: false,
-            messages: vec![ChatMessage {
-                id: "1000000000002".into(),
-                sender: "Tôi".into(),
-                text: "Ghi chú Cloud của tôi".into(),
-                time: "12:00".into(),
-                is_outgoing: true,
-                ts: 1700000000002,
-                ..Default::default()
-            }],
-            vanish: None,
-        };
-        let polluted_contact = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000009".into(),
-            name: "Người dùng Test".into(),
-            preview: "Ghi chú Cloud của tôi".into(),
-            time: "12:00".into(),
-            avatar: None,
-            is_group: false,
-            messages: vec![ChatMessage {
-                id: "1000000000002".into(),
-                sender: "Tôi".into(),
-                text: "Ghi chú Cloud của tôi".into(),
-                time: "12:00".into(),
-                is_outgoing: true,
-                ts: 1700000000002,
-                ..Default::default()
-            }],
-            vanish: None,
-        };
-        let mut list = vec![cloud, polluted_contact];
-        deduplicate_threads(&mut list, None);
-        assert_eq!(list[0].messages.len(), 1);
-        assert!(list[1].messages.is_empty());
-        assert!(list[1].preview.is_empty());
-    }
-
-    #[test]
-    fn test_duplicate_display_names_with_different_ids_stay_distinct() {
-        let contact_a = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000111".into(),
-            name: "Nguyễn Văn A".into(),
-            preview: "Xin chào từ người 1".into(),
-            time: "09:00".into(),
-            avatar: Some(
-                "https://s120-ava-talk.zadn.vn/1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg".into(),
-            ),
-            is_group: false,
-            messages: vec![ChatMessage {
-                id: "m_a".into(),
-                sender: "Nguyễn Văn A".into(),
-                text: "Xin chào từ người 1".into(),
-                time: "09:00".into(),
-                is_outgoing: false,
-                ts: 1700000001000,
-                ..Default::default()
-            }],
-            vanish: None,
-        };
-        // Second contact has the exact same Zalo display name and no avatar URL yet (e.g., from incoming poll)
-        let contact_b = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "1000000000000000222".into(),
-            name: "Nguyễn Văn A".into(),
-            preview: "Tin nhắn mới từ người 2".into(),
-            time: "10:30".into(),
-            avatar: None,
-            is_group: false,
-            messages: vec![ChatMessage {
-                id: "m_b".into(),
-                sender: "Nguyễn Văn A".into(),
-                text: "Tin nhắn mới từ người 2".into(),
-                time: "10:30".into(),
-                is_outgoing: false,
-                ts: 1700000002000,
-                ..Default::default()
-            }],
-            vanish: None,
-        };
-        assert!(!threads_represent_same_contact(&contact_a, &contact_b));
-        let mut threads = vec![contact_a, contact_b];
-        deduplicate_threads(&mut threads, None);
-        assert_eq!(threads.len(), 2);
-        assert_eq!(threads[0].id, "1000000000000000111");
-        assert_eq!(threads[1].id, "1000000000000000222");
-        assert_eq!(threads[0].messages[0].text, "Xin chào từ người 1");
-        assert_eq!(threads[1].messages[0].text, "Tin nhắn mới từ người 2");
+/// Drain `rx` sequentially so queued mutations execute strictly in FIFO submission order.
+pub async fn process_fifo_channel<T, F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+    mut handler: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(item) = rx.recv().await {
+        handler(item).await;
     }
 }
 
-#[cfg(test)]
-mod message_state_defaults_tests {
-    use super::*;
+/// Effect returned when reconciling a `split_priority_inbox` server update or sync event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitPriorityUpdateEffect {
+    NoUiChange,
+    Apply(bool),
+}
 
-    #[test]
-    fn legacy_message_when_metadata_is_absent_uses_conservative_defaults() {
-        let message: ChatMessage = serde_json::from_value(json!({
-            "id": "msg-0001", "sender": "user-1", "text": "Hello",
-            "time": "", "is_outgoing": false, "ts": 1
-        }))
-        .unwrap();
-        assert_eq!(message.kind, crate::message_model::MessageKind::Unknown);
-        assert_eq!(
-            message.delivery,
-            crate::message_model::DeliveryState::default()
-        );
-        assert!(message.wire_ref.fields.is_empty());
-        assert!(message.reaction_summaries.is_empty());
-        assert!(message.resolved_mention_uids.is_empty());
+/// Tracks optimistic `split_priority_inbox` toggles separately from the last server-confirmed value.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SplitPriorityOptimisticState {
+    op_seq: u64,
+    confirmed_seq: u64,
+    confirmed_baseline: Option<bool>,
+}
+
+impl SplitPriorityOptimisticState {
+    pub fn has_in_flight(&self) -> bool {
+        self.confirmed_baseline.is_some()
     }
 
-    #[test]
-    fn legacy_thread_when_sidebar_and_unread_are_absent_roundtrips() {
-        let thread: Thread = serde_json::from_value(json!({
-            "id": "thread-1", "name": "Example", "preview": "", "time": "",
-            "avatar": null, "is_group": false, "messages": []
-        }))
-        .unwrap();
-        assert_eq!(thread.presentation, SidebarPresentation::default());
-        assert_eq!(thread.unread, crate::unread::UnreadState::default());
-        let restored: Thread =
-            serde_json::from_value(serde_json::to_value(&thread).unwrap()).unwrap();
-        assert_eq!(restored.presentation, thread.presentation);
-        assert_eq!(restored.unread, thread.unread);
+    /// Record a new optimistic toggle from `previous`, returning `(rollback_target, op_seq)`.
+    pub fn begin_toggle(&mut self, previous: bool) -> (bool, u64) {
+        let rollback_target = *self.confirmed_baseline.get_or_insert(previous);
+        self.op_seq = self.op_seq.wrapping_add(1);
+        (rollback_target, self.op_seq)
+    }
+
+    /// Reconcile a write completion while advancing confirmed state on earlier successes.
+    pub fn on_update_result(
+        &mut self,
+        op_seq: u64,
+        enabled: bool,
+        previous: bool,
+        is_ok: bool,
+    ) -> SplitPriorityUpdateEffect {
+        if !is_ok {
+            if self.op_seq == op_seq {
+                let rollback = self.confirmed_baseline.take().unwrap_or(previous);
+                self.confirmed_seq = op_seq;
+                return SplitPriorityUpdateEffect::Apply(rollback);
+            }
+            return SplitPriorityUpdateEffect::NoUiChange;
+        }
+        if op_seq > self.confirmed_seq {
+            self.confirmed_seq = op_seq;
+            if self.op_seq == op_seq {
+                self.confirmed_baseline = None;
+                return SplitPriorityUpdateEffect::Apply(enabled);
+            }
+            if self.confirmed_baseline.is_some() {
+                self.confirmed_baseline = Some(enabled);
+            }
+        }
+        SplitPriorityUpdateEffect::NoUiChange
+    }
+
+    /// Reconcile an authoritative server status sync without overwriting a pending toggle.
+    pub fn on_synced(&mut self, enabled: bool) -> SplitPriorityUpdateEffect {
+        if self.confirmed_baseline.is_some() {
+            self.confirmed_baseline = Some(enabled);
+            SplitPriorityUpdateEffect::NoUiChange
+        } else {
+            SplitPriorityUpdateEffect::Apply(enabled)
+        }
+    }
+
+    /// Clear pending optimistic state across account switches or sign-out.
+    pub fn reset(&mut self) {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        self.confirmed_seq = self.op_seq;
+        self.confirmed_baseline = None;
     }
 }
 
-#[cfg(test)]
-mod send_identity_tests {
-    use super::*;
+/// Tracks local archived ("Khác") thread membership, server version, and per-thread
+/// confirmed rollback baselines for optimistic move reconciliation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArchivedMembershipState {
+    pub archived_threads: std::collections::HashSet<String>,
+    pub version: i64,
+    op_seq: std::collections::HashMap<String, u64>,
+    confirmed_seq: std::collections::HashMap<String, u64>,
+    rollback_baseline: std::collections::HashMap<String, bool>,
+}
 
-    #[test]
-    fn request_ids_are_unique_when_sends_share_a_clock_tick() {
-        let ids: Vec<_> = (0..10_000).map(|_| next_client_message_id()).collect();
-        assert!(ids.windows(2).all(|ids| ids[0] < ids[1]));
+impl ArchivedMembershipState {
+    pub fn is_archived(&self, tid: &str, is_group: bool) -> bool {
+        is_thread_archived_in_set(tid, is_group, &self.archived_threads)
     }
 
-    #[tokio::test]
-    async fn request_client_id_survives_send_variants_and_fallbacks() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::time::Duration;
-
-        // Only loopback fixture traffic is used; all keys and identifiers are synthetic.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = format!("http://{}", listener.local_addr().unwrap());
-        let fixture = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for _ in 0..9 {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    headers.push(byte[0]);
-                    assert!(headers.len() < 16_384);
-                }
-                let headers = String::from_utf8(headers).unwrap();
-                let size: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                assert!(size < 16_384);
-                let mut body = vec![0; size];
-                stream.read_exact(&mut body).unwrap();
-                let query = reqwest::Url::parse(&format!(
-                    "http://fixture.invalid/?{}",
-                    String::from_utf8(body).unwrap()
-                ))
-                .unwrap();
-                let encrypted = query
-                    .query_pairs()
-                    .find(|(key, _)| key == "params")
-                    .unwrap()
-                    .1
-                    .into_owned();
-                let body: Value =
-                    serde_json::from_str(&crate::crypto::decode_aes(&[7; 32], &encrypted).unwrap())
-                        .unwrap();
-                let path = headers
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .to_string();
-                let fail = path.contains("/link?") || path.contains("/quote?");
-                requests.push((path, body));
-                let response = if fail {
-                    r#"{"error_code":114}"#
-                } else {
-                    r#"{"error_code":0,"data":{"msgId":"server-a"}}"#
-                };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", response.len(), response).unwrap();
-            }
-            requests
-        });
-        let mut session = Session::new(false, false, false).unwrap();
-        session.login = Some(crate::session::LoginInfo::default());
-        session.secret_key = Some(vec![7; 32]);
-        session.domains.chat = host.clone();
-        session.domains.group = host;
-        let client_id = 1_793_425_680_123;
-        send_message_with_client_id(&session, "contact-1", "Text", client_id)
-            .await
-            .unwrap();
-        send_group_message_with_client_id(&session, "group-1", "Text", client_id)
-            .await
-            .unwrap();
-        send_link_message_with_client_id(
-            &session,
-            "contact-1",
-            "Text",
-            &LinkMetadata {
-                url: "https://example.invalid/link".into(),
-                title: "Title".into(),
-                desc: String::new(),
-                thumb: String::new(),
-                src: String::new(),
-            },
-            false,
-            client_id,
-        )
-        .await
-        .unwrap();
-        send_sticker_with_client_id(&session, "contact-1", 1, 2, 7, false, client_id)
-            .await
-            .unwrap();
-        send_quote_message_with_client_id(
-            &session,
-            "contact-1",
-            "Text",
-            &ChatMessage {
-                // A numeric server id, so the quote request is attempted (and fails over).
-                id: "8506658781118".into(),
-                ..Default::default()
-            },
-            false,
-            client_id,
-        )
-        .await
-        .unwrap();
-        forward_message_with_client_id(
-            &session,
-            "contact-1",
-            false,
-            &ChatMessage {
-                text: "Forward".into(),
-                ..Default::default()
-            },
-            client_id,
-        )
-        .await
-        .unwrap();
-        forward_message_with_client_id(
-            &session,
-            "contact-1",
-            false,
-            &ChatMessage {
-                sticker_id: Some(1),
-                ..Default::default()
-            },
-            client_id,
-        )
-        .await
-        .unwrap();
-        let requests = fixture.join().unwrap();
-        assert_eq!(requests.len(), 9);
-        for (_, body) in requests {
-            assert_eq!(body["clientId"], json!(client_id));
+    /// Update local membership directly and return `true` when `tid` normalized to a valid key.
+    pub fn set_local(&mut self, tid: &str, is_group: bool, archive: bool) -> bool {
+        let canonical = canonical_archived_thread_id(tid, is_group);
+        if canonical.is_empty() {
+            return false;
         }
-    }
-
-    #[test]
-    fn extract_mute_controls_parses_set_and_unset_events_for_peers_and_groups() {
-        let now = 1700000000_i64;
-        let payload = json!({
-            "controls": [
-                {
-                    "content": {
-                        "act_type": "mute",
-                        "act": "set",
-                        "data": {
-                            "toId": "123456789",
-                            "muteType": 1,
-                            "duration": -1,
-                            "startTime": now,
-                            "muteMode": 1
-                        }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "mute",
-                        "act": "set",
-                        "data": "{\"toId\":\"987654321\",\"muteType\":2,\"duration\":3600,\"startTime\":1700000000,\"muteMode\":1}"
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "mute",
-                        "act": "unset",
-                        "data": {
-                            "toId": "123456789",
-                            "muteType": 1,
-                            "duration": 0,
-                            "muteMode": 0
-                        }
-                    }
-                }
-            ]
-        });
-
-        let events = extract_mute_controls(&payload, now);
-        assert_eq!(events.len(), 3);
-        assert_eq!(
-            events[0],
-            MuteControlEvent {
-                thread_id: "123456789".into(),
-                is_group: false,
-                muted: true,
-                muted_until: None,
-                settings_until: Some(-1),
-            }
-        );
-        assert_eq!(
-            events[1],
-            MuteControlEvent {
-                thread_id: "g987654321".into(),
-                is_group: true,
-                muted: true,
-                muted_until: Some(now + 3600),
-                settings_until: Some(now + 3600),
-            }
-        );
-        assert_eq!(
-            events[2],
-            MuteControlEvent {
-                thread_id: "123456789".into(),
-                is_group: false,
-                muted: false,
-                muted_until: None,
-                settings_until: None,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_photo_message_hides_raw_cdn_url_and_sets_photo_source() {
-        let raw_photo = json!({
-            "msgId": "photo_72",
-            "msgType": "chat.photo",
-            "uidFrom": "1000001",
-            "ts": 1700000000000_i64,
-            "content": {
-                "title": "",
-                "description": "",
-                "href": "https://photo-stal-zmp.zdn.vn/jpg/55022364c4202d7e7431/999888777.jpg",
-                "thumb": "https://photo-stal-zmp.zdn.vn/jpg/55022364c4202d7e7431/999888777_thumb.jpg",
-                "params": "{\"width\":1280,\"height\":960}"
-            }
-        });
-        let msg = parse_chat_message(&raw_photo).expect("must parse photo message");
-        assert_eq!(msg.link_src.as_deref(), Some("Hình ảnh Zalo"));
-        assert_eq!(msg.text, "[Hình ảnh]");
-        assert!(is_zalo_photo_cdn_url(msg.link_url.as_deref().unwrap()));
-    }
-
-    #[test]
-    fn parse_share_file_preserves_sender_doc_filename_instead_of_renew_media() {
-        let raw_file = json!({
-            "msgId": "file_74",
-            "msgType": "share.file",
-            "uidFrom": "1000002",
-            "ts": 1700000001000_i64,
-            "content": {
-                "title": "Bao_cao_do_an.doc",
-                "description": "",
-                "href": "https://f16-zpc.zdn.vn/renewMedia?p=abc123xyz",
-                "thumb": "",
-                "params": "{\"fileSize\":\"54272\",\"checksum\":\"deadbeef\",\"fileExt\":\"doc\"}"
-            }
-        });
-        let msg = parse_chat_message(&raw_file).expect("must parse file message");
-        assert_eq!(msg.link_src.as_deref(), Some("Tập tin Zalo"));
-        assert_eq!(msg.link_title.as_deref(), Some("Bao_cao_do_an.doc"));
-        assert_eq!(msg.text, "[Tập tin] Bao_cao_do_an.doc");
-        let resolved = resolve_attachment_file_name(
-            msg.link_title.as_deref(),
-            &msg.text,
-            msg.link_url.as_deref().unwrap_or_default(),
-        );
-        assert_eq!(resolved, "Bao_cao_do_an.doc");
-
-        // Also verify when `title` omits `.doc` but `params.fileExt` has `"doc"`
-        let raw_file_no_ext = json!({
-            "msgId": "file_74_b",
-            "msgType": "share.file",
-            "uidFrom": "1000002",
-            "ts": 1700000002000_i64,
-            "content": {
-                "title": "De_cuong_mon_hoc",
-                "description": "",
-                "href": "https://f16-zpc.zdn.vn/renewMedia?p=def456",
-                "params": "{\"fileSize\":\"12345\",\"fileExt\":\"doc\"}"
-            }
-        });
-        let msg_b = parse_chat_message(&raw_file_no_ext).expect("must parse file message");
-        assert_eq!(msg_b.link_src.as_deref(), Some("Tập tin Zalo"));
-        assert_eq!(msg_b.link_title.as_deref(), Some("De_cuong_mon_hoc.doc"));
-    }
-
-    #[test]
-    fn parse_share_file_preserves_file_ext_for_opaque_mp3_url() {
-        let raw_file = json!({
-            "msgId": "file_mp3_opaque",
-            "msgType": "share.file",
-            "uidFrom": "1000002",
-            "ts": 1700000003000_i64,
-            "content": {
-                "href": "https://files.example/download/opaque-token",
-                "params": "{\"fileSize\":\"12345\",\"fileExt\":\"mp3\",\"duration\":\"120\"}"
-            }
-        });
-
-        let msg = parse_chat_message(&raw_file).expect("must parse MP3 file message");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::File);
-        assert_eq!(msg.link_src.as_deref(), Some("Tập tin Zalo"));
-        assert_eq!(msg.link_title.as_deref(), Some("opaque-token.mp3"));
-        assert_eq!(msg.text, "[Tập tin] opaque-token.mp3");
-    }
-
-    #[test]
-    fn parse_share_file_with_mp3_filename_and_duration_stays_a_file() {
-        let raw_file = json!({
-            "msgId": "file_mp3_named",
-            "msgType": "share.file",
-            "uidFrom": "1000002",
-            "ts": 1700000004000_i64,
-            "content": {
-                "title": "meeting.mp3",
-                "href": "https://files.example/download/opaque-token",
-                "params": "{\"duration\":\"120\"}"
-            }
-        });
-
-        let msg = parse_chat_message(&raw_file).expect("must parse named MP3 message");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::File);
-        assert_eq!(msg.link_src.as_deref(), Some("Tập tin Zalo"));
-        assert_eq!(msg.link_title.as_deref(), Some("meeting.mp3"));
-    }
-
-    #[test]
-    fn parse_regular_file_with_duration_stays_a_file() {
-        let raw_file = json!({
-            "msgId": "file_pdf_duration",
-            "msgType": "share.file",
-            "uidFrom": "1000002",
-            "ts": 1700000004500_i64,
-            "content": {
-                "title": "report.pdf",
-                "href": "https://files.example/download/opaque-token",
-                "params": "{\"duration\":\"120\"}"
-            }
-        });
-
-        let msg = parse_chat_message(&raw_file).expect("must parse PDF message");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::File);
-        assert_eq!(msg.link_src.as_deref(), Some("Tập tin Zalo"));
-    }
-
-    #[test]
-    fn parse_dotted_display_title_uses_duration_video_fallback() {
-        let raw_video = json!({
-            "msgId": "video_dotted_title",
-            "msgType": "chat.recommended",
-            "uidFrom": "1000002",
-            "ts": 1700000004700_i64,
-            "content": {
-                "title": "v1.2 notes",
-                "href": "https://media.example/download/opaque-token",
-                "params": "{\"duration\":\"45\"}"
-            }
-        });
-
-        let msg = parse_chat_message(&raw_video).expect("must parse duration-based video message");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::Video);
-        assert_eq!(msg.link_src.as_deref(), Some("Video Zalo"));
-    }
-
-    #[test]
-    fn parse_video_with_duration_and_opaque_url_stays_a_video() {
-        let raw_video = json!({
-            "msgId": "video_opaque_duration",
-            "msgType": "chat.recommended",
-            "uidFrom": "1000002",
-            "ts": 1700000005000_i64,
-            "content": {
-                "href": "https://media.example/download/opaque-token",
-                "params": "{\"duration\":\"45\"}"
-            }
-        });
-
-        let msg = parse_chat_message(&raw_video).expect("must parse video message");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::Video);
-        assert_eq!(msg.link_src.as_deref(), Some("Video Zalo"));
-        assert_eq!(msg.text, "[Video]");
-
-        let named_video = json!({
-            "msgId": "video_named_duration",
-            "msgType": "chat.recommended",
-            "uidFrom": "1000002",
-            "ts": 1700000006000_i64,
-            "content": {
-                "title": "clip.mp4",
-                "href": "https://media.example/download/opaque-token",
-                "params": "{\"duration\":\"45\"}"
-            }
-        });
-        let named_msg = parse_chat_message(&named_video).expect("must parse named video message");
-        assert_eq!(named_msg.kind, crate::message_model::MessageKind::Video);
-    }
-
-    #[test]
-    fn test_is_zalo_photo_cdn_url_comprehensive() {
-        // Direct images and Zalo CDNs
-        assert!(is_zalo_photo_cdn_url("https://photo-stal-6.zdn.vn/gr/jpg/beab7091ea123f4c6603/1WUpuktR2ex7c7iAAbWSyDORFc86tI59Rxwuy31ukJWzM6h8D9hN5HA66gJ2eFCzUBU.jpg"));
-        assert!(is_zalo_photo_cdn_url(
-            "https://f16-zpcloud.zdn.vn/4755838023238443440/415f16b28c720c2c5563.jpg"
-        ));
-        assert!(is_zalo_photo_cdn_url(
-            "https://b-f65-zpg-r.zdn.vn/1913892508530765023/24acd63939f9b9a7e0e8.jpg"
-        ));
-        assert!(is_zalo_photo_cdn_url(
-            "https://res-zalo.zadn.vn/upload/media/2020/2/7/2x_ecardsn_1581058405234_716426.png"
-        ));
-        assert!(is_zalo_photo_cdn_url(
-            "https://example.com/banner.webp?w=500"
-        ));
-        assert!(is_zalo_photo_cdn_url("local:///Users/mac/test.png"));
-        // #118: định dạng/host mới Zalo dùng
-        assert!(is_zalo_photo_cdn_url(
-            "https://zpsocial2-f9-org.zadn.vn/abc123.jxl"
-        ));
-        assert!(is_zalo_photo_cdn_url("https://example.com/photo.heic"));
-        assert!(is_zalo_photo_cdn_url("https://example.com/photo.avif"));
-        assert!(is_zalo_photo_cdn_url("https://example.com/scan.tif"));
-        assert!(is_zalo_photo_cdn_url("https://example.com/tex.tga"));
-        assert!(is_zalo_photo_cdn_url("https://example.com/icon.qoi"));
-        assert!(is_zalo_photo_cdn_url(
-            "https://f16-zpcloud.zdn.vn/123/jxl/abc"
-        ));
-
-        // Non-images
-        assert!(!is_zalo_photo_cdn_url(
-            "https://file-stal-10.dlfl.vn/gr/1d5605655a9c8fc2d68d/document.pdf"
-        ));
-        assert!(!is_zalo_photo_cdn_url(
-            "https://www.youtube.com/watch?v=F1c8-nNze3U"
-        ));
-        assert!(!is_zalo_photo_cdn_url(
-            "https://docs.google.com/spreadsheets/d/123/edit"
-        ));
-        assert!(!is_zalo_photo_cdn_url(
-            "https://f16-zpc.zdn.vn/renewMedia?p=abc"
-        ));
-    }
-
-    #[test]
-    fn test_image_crate_decodes_extended_preview_formats() {
-        let mut rgba = image::RgbaImage::new(2, 2);
-        for p in rgba.pixels_mut() {
-            *p = image::Rgba([20, 140, 240, 255]);
+        if archive {
+            self.archived_threads.insert(canonical);
+        } else {
+            self.archived_threads.remove(&canonical);
         }
-        let dyn_img = image::DynamicImage::ImageRgba8(rgba);
-        for fmt in [
-            image::ImageFormat::Png,
-            image::ImageFormat::Jpeg,
-            image::ImageFormat::Gif,
-            image::ImageFormat::WebP,
-            image::ImageFormat::Bmp,
-            image::ImageFormat::Ico,
-            image::ImageFormat::Tiff,
-            image::ImageFormat::Tga,
-            image::ImageFormat::Qoi,
-        ] {
-            let mut buf = std::io::Cursor::new(Vec::new());
-            let src = if matches!(fmt, image::ImageFormat::Jpeg | image::ImageFormat::Tga) {
-                image::DynamicImage::ImageRgb8(dyn_img.to_rgb8())
-            } else {
-                dyn_img.clone()
-            };
-            src.write_to(&mut buf, fmt)
-                .unwrap_or_else(|e| panic!("encode {fmt:?} failed: {e}"));
-            let decoded = if fmt == image::ImageFormat::Tga {
-                image::load_from_memory_with_format(buf.get_ref(), fmt)
-            } else {
-                image::load_from_memory(buf.get_ref())
-            }
-            .unwrap_or_else(|e| panic!("decode {fmt:?} failed: {e}"));
-            assert_eq!(decoded.width(), 2);
-            assert_eq!(decoded.height(), 2);
+        true
+    }
+
+    /// Begin an optimistic move for `tid`, returning `(rollback_target, op_seq)`.
+    pub fn begin_toggle(&mut self, tid: &str, is_group: bool, archive: bool) -> (bool, u64) {
+        let canonical = canonical_archived_thread_id(tid, is_group);
+        let current = self.is_archived(tid, is_group);
+        let rollback_target = if canonical.is_empty() {
+            current
+        } else {
+            *self
+                .rollback_baseline
+                .entry(canonical.clone())
+                .or_insert(current)
+        };
+        let next = self
+            .op_seq
+            .get(&canonical)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        if !canonical.is_empty() {
+            self.op_seq.insert(canonical, next);
         }
+        self.set_local(tid, is_group, archive);
+        (rollback_target, next)
     }
 
-    #[test]
-    fn test_is_safe_external_image_url() {
-        assert!(is_safe_external_image_url(
-            "https://photo-stal-6.zdn.vn/gr/jpg/test.jpg"
-        ));
-        assert!(is_safe_external_image_url(
-            "https://example.com/banner.webp"
-        ));
-        assert!(!is_safe_external_image_url(
-            "http://localhost:8080/test.png"
-        ));
-        assert!(!is_safe_external_image_url("http://127.0.0.1/admin.png"));
-        assert!(!is_safe_external_image_url("https://10.0.0.1/secret.jpg"));
-        assert!(!is_safe_external_image_url("http://192.168.1.1/router.png"));
-        assert!(!is_safe_external_image_url(
-            "http://169.254.169.254/latest/meta-data.png"
-        ));
-        assert!(!is_safe_external_image_url("local:///Users/mac/test.png"));
-    }
-
-    #[test]
-    fn test_parse_pinned_conversations_various_formats() {
-        // Format 1: Direct array of string IDs
-        let v1 = json!({
-            "error_code": 0,
-            "data": ["u10001", "g20002", "30003"]
-        });
-        assert_eq!(
-            parse_pinned_conversations(&v1),
-            vec![
-                "u10001".to_string(),
-                "g20002".to_string(),
-                "30003".to_string()
-            ]
-        );
-
-        // Format 2: Object with "conversations" or "pins" key
-        let v2 = json!({
-            "error_code": 0,
-            "data": {
-                "conversations": ["u10001", "g20002"]
-            }
-        });
-        assert_eq!(
-            parse_pinned_conversations(&v2),
-            vec!["u10001".to_string(), "g20002".to_string()]
-        );
-
-        // Format 3: Array of objects with convId / id
-        let v3 = json!({
-            "error_code": 0,
-            "data": [
-                {"convId": "u10001", "pinned": true},
-                {"id": "g20002", "pinned": true}
-            ]
-        });
-        assert_eq!(
-            parse_pinned_conversations(&v3),
-            vec!["u10001".to_string(), "g20002".to_string()]
-        );
-
-        // Format 4: Stringified JSON in data
-        let v4 = json!({
-            "error_code": 0,
-            "data": "[\"u999\", \"g888\"]"
-        });
-        assert_eq!(
-            parse_pinned_conversations(&v4),
-            vec!["u999".to_string(), "g888".to_string()]
-        );
-    }
-
-    #[test]
-    fn parse_board_topics_reads_ids_and_message_keys_from_object_and_string_data() {
-        // `data` as an object with a `topics` array; `params` as a JSON string (server shape).
-        let v1 = json!({
-            "error_code": 0,
-            "data": { "topics": [
-                { "id": 111, "type": 2, "params": "{\"global_msg_id\":\"m-1\",\"client_msg_id\":\"c-1\"}" }
-            ]}
-        });
-        let got = parse_board_topics(&v1);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].id, "111");
-        assert_eq!(got[0].msg_ids, vec!["m-1".to_string(), "c-1".to_string()]);
-
-        // `data` as a JSON string, single topic object, numeric ids.
-        let v2 = json!({
-            "error_code": 0,
-            "data": "{\"topic\":{\"topicId\":\"222\",\"params\":{\"global_msg_id\":777}}}"
-        });
-        let got = parse_board_topics(&v2);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].id, "222");
-        assert_eq!(got[0].msg_ids, vec!["777".to_string()]);
-
-        // Empty board.
-        assert!(parse_board_topics(&json!({ "error_code": 0, "data": {} })).is_empty());
-    }
-
-    #[test]
-    fn test_is_pinned_in_list_handles_prefixes_and_types() {
-        let pinned = vec![
-            "u10001".to_string(),
-            "g20002".to_string(),
-            "30003".to_string(),
-        ];
-
-        // 1-1 user thread (is_group = false)
-        assert!(is_pinned_in_list("10001", false, &pinned));
-        assert!(is_pinned_in_list("u10001", false, &pinned));
-        assert!(!is_pinned_in_list("20002", false, &pinned)); // g20002 should not match user 20002
-
-        // Group thread (is_group = true)
-        assert!(is_pinned_in_list("20002", true, &pinned));
-        assert!(is_pinned_in_list("g20002", true, &pinned));
-        assert!(is_pinned_in_list("group_20002", true, &pinned));
-        assert!(!is_pinned_in_list("10001", true, &pinned)); // u10001 should not match group 10001
-
-        // Plain ID matches both if unadorned
-        assert!(is_pinned_in_list("30003", false, &pinned));
-        assert!(is_pinned_in_list("30003", true, &pinned));
-    }
-
-    #[test]
-    fn test_apply_pinned_threads_and_merge() {
-        let t1 = Thread {
-            id: "10001".into(),
-            is_group: false,
-            ..Default::default()
-        };
-        let t2 = Thread {
-            id: "20002".into(),
-            is_group: true,
-            ..Default::default()
-        };
-        let t3 = Thread {
-            id: "40004".into(),
-            is_group: false,
-            ..Default::default()
-        };
-        let mut threads = vec![t1, t2, t3];
-        let pinned = vec!["u10001".to_string(), "g20002".to_string()];
-
-        apply_pinned_threads(&mut threads, &pinned);
-        assert!(threads[0].presentation.pinned);
-        assert!(threads[1].presentation.pinned);
-        assert!(!threads[2].presentation.pinned);
-
-        // Verify merge_thread_into preserves pinned status
-        let incoming_pinned = Thread {
-            id: "40004".into(),
-            presentation: SidebarPresentation {
-                pinned: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        merge_thread_into(&mut threads[2], incoming_pinned, true);
-        assert!(threads[2].presentation.pinned);
-    }
-
-    #[test]
-    fn extract_mobile_sync_controls_parses_transfer_confirm_and_backup_ready() {
-        let payload = json!({
-            "controls": [
-                {
-                    "content": {
-                        "act_type": "transfer_msg",
-                        "act": "transfer_after_login",
-                        "data": "{\"temp_key\":\"tk_login_999\"}"
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "syncmsgmb",
-                        "act": "user_confirm",
-                        "data": { "user_action": 1, "pc_name": "DESKTOP" }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "syncmsgmb",
-                        "act": "syncmsg_info",
-                        "data": {
-                            "url": "https://f1-zpc.zdn.vn/backup.zdb",
-                            "file_name": "backup.zdb",
-                            "encrypted_key": "enc_key_b64",
-                            "checksum_code": "md5_123"
-                        }
-                    }
-                }
-            ]
-        });
-        let evs = extract_mobile_sync_controls(&payload);
-        assert_eq!(evs.len(), 3);
-        assert_eq!(
-            evs[0],
-            MobileSyncControlEvent::TransferAfterLogin {
-                temp_key: "tk_login_999".into()
-            }
-        );
-        assert_eq!(
-            evs[1],
-            MobileSyncControlEvent::UserConfirmed {
-                sync_id: String::new()
-            }
-        );
-        assert_eq!(
-            evs[2],
-            MobileSyncControlEvent::BackupReady {
-                url: "https://f1-zpc.zdn.vn/backup.zdb".into(),
-                file_name: "backup.zdb".into(),
-                encrypted_key: "enc_key_b64".into(),
-                checksum: "md5_123".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn extract_mobile_sync_controls_handles_v2_idle_errors_and_empty_last() {
-        let payload = json!({
-            "controls": [
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "transfer_status",
-                        "data": "{\"syncId\":\"s1\",\"status\":2}"
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "upload_batch",
-                        "data": { "syncId": "s1", "err": 1120, "errorMessage": "partition missing" }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "upload_batch",
-                        "data": { "syncId": "s1", "err": 0, "msgUrl": "", "batchType": 1, "isLast": 1 }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "upload_batch",
-                        "data": { "syncId": "s1", "err": 0, "msgUrl": "https://cdn/b1", "batchType": "1", "isLast": "1" }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "transfer_error",
-                        "data": { "syncId": "s1", "errorCode": 1031, "errorMessage": "timeout", "isLast": 1 }
-                    }
-                }
-            ]
-        });
-        let evs = extract_mobile_sync_controls(&payload);
-        assert_eq!(evs.len(), 5);
-        assert_eq!(
-            evs[0],
-            MobileSyncControlEvent::SyncV2MobileIdle {
-                sync_id: "s1".into()
-            }
-        );
-        assert_eq!(
-            evs[1],
-            MobileSyncControlEvent::SyncV2Error {
-                sync_id: "s1".into(),
-                err: 1120,
-                message: "partition missing".into(),
-                is_last: false,
-            }
-        );
-        assert_eq!(
-            evs[2],
-            MobileSyncControlEvent::SyncV2EmptyDone {
-                sync_id: "s1".into()
-            }
-        );
-        assert_eq!(
-            evs[3],
-            MobileSyncControlEvent::SyncV2Batch {
-                url: "https://cdn/b1".into(),
-                sync_id: "s1".into(),
-                batch_type: 1,
-                is_last: true
-            }
-        );
-        assert_eq!(
-            evs[4],
-            MobileSyncControlEvent::SyncV2Error {
-                sync_id: "s1".into(),
-                err: 1031,
-                message: "timeout".into(),
-                is_last: true,
-            }
-        );
-    }
-
-    #[test]
-    fn build_sync_v2_payload_uses_conversations_partition_and_caps_queries() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.login = Some(crate::session::LoginInfo {
-            uin: "1001".into(),
-            ..Default::default()
-        });
-        // ZprotoHost::load() may not exist on CI/Linux without Zalo PC WASM; inject dummy keys if needed.
-        if crate::history_sync::current_v2_keys().is_err() {
-            crate::history_sync::set_test_v2_keys_for_unit_tests();
+    /// Apply a fresh snapshot while keeping pending UI choices and advancing their confirmed baselines.
+    pub fn apply_snapshot_preserving_in_flight(
+        &mut self,
+        items: Vec<ArchivedChatItem>,
+        snapshot_version: i64,
+    ) -> bool {
+        if !should_apply_archived_list_snapshot(self.version, snapshot_version) {
+            return false;
         }
-        let empty = build_sync_v2_payload_with_temp_key(&s, "sync123", &[], "tk1").unwrap();
-        assert_eq!(empty["req"]["type"], "conversation");
-        assert_eq!(empty["req"]["queries"][0]["partition"], "conversations");
-        assert_eq!(empty["tempKey"], "tk1");
-
-        let many: Vec<String> = (0..80).map(|i| format!("oneone/u{i}")).collect();
-        let capped = build_sync_v2_payload_with_temp_key(&s, "sync123", &many, "").unwrap();
-        assert_eq!(capped["req"]["type"], "message");
-        assert_eq!(
-            capped["req"]["queries"].as_array().unwrap().len(),
-            MAX_SYNC_V2_QUERIES
-        );
-    }
-
-    #[test]
-    fn extract_mobile_sync_controls_preserves_sync_id_on_confirm_reject_busy() {
-        let payload = json!({
-            "controls": [
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "transfer_status",
-                        "data": { "syncId": "sid_a", "status": 4 }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "transfer_status",
-                        "data": { "syncId": "sid_b", "status": 6 }
-                    }
-                },
-                {
-                    "content": {
-                        "act_type": "transfer_sync2",
-                        "act": "transfer_status",
-                        "data": { "syncId": "sid_c", "status": 8 }
-                    }
-                }
-            ]
-        });
-        let evs = extract_mobile_sync_controls(&payload);
-        assert_eq!(
-            evs,
-            vec![
-                MobileSyncControlEvent::UserConfirmed {
-                    sync_id: "sid_a".into()
-                },
-                MobileSyncControlEvent::UserRejected {
-                    sync_id: "sid_b".into()
-                },
-                MobileSyncControlEvent::MobileBusyRestoring {
-                    sync_id: "sid_c".into()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_sync_v2_cmd_ack_detects_server_rejection() {
-        let ok = json!({ "error_code": 0, "data": {} });
-        assert_eq!(parse_sync_v2_cmd_ack(590, &ok), Some((0, String::new())));
-        let err = json!({ "error_code": -1, "error_message": "bad sync payload" });
-        assert_eq!(
-            parse_sync_v2_cmd_ack(590, &err),
-            Some((-1, "bad sync payload".into()))
-        );
-        assert_eq!(parse_sync_v2_cmd_ack(501, &err), None);
-    }
-
-    #[test]
-    fn check_cloud_messages_response_surfaces_session_error_and_stop_retry() {
-        let ok = check_cloud_messages_response(json!({ "error_code": 0, "data": {} }));
-        assert!(ok.is_ok());
-
-        let stop = check_cloud_messages_response(json!({ "error_code": -69, "error_message": "stop" }))
-            .unwrap_err();
-        assert!(is_cloud_stop_retry(&stop));
-
-        let fail = check_cloud_messages_response(json!({ "error_code": 500, "error_message": "srv" }))
-            .unwrap_err();
-        assert!(!is_cloud_stop_retry(&fail));
-        assert_eq!(
-            fail.downcast_ref::<crate::session::SessionError>()
-                .map(|e| e.code),
-            Some(500)
-        );
-    }
-
-    #[test]
-    fn merge_previews_with_group_hint_routes_cmd_521_group_payload() {
-        let mut threads = Vec::new();
-        let cmd_521 = json!({
-            "data": {
-                "msgId": "9001",
-                "uidFrom": "2002",
-                "idTo": "778899",
-                "ts": "1760000001000",
-                "msgType": "webchat",
-                "content": "Tin nhóm realtime"
-            }
-        });
-        merge_previews_with_group_hint(&mut threads, &cmd_521, true);
-        assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].id, "778899");
-        assert!(threads[0].is_group);
-        assert_eq!(threads[0].messages.len(), 1);
-        assert_eq!(threads[0].messages[0].text, "Tin nhóm realtime");
-    }
-
-    #[test]
-    fn sweep_thread_vanish_expires_only_covered_messages() {
-        let m = |id: &str, text: &str, ts: i64| ChatMessage {
-            id: id.into(),
-            text: text.into(),
-            ts,
-            ..Default::default()
-        };
-        // Bật vanish 1 giờ; dùng epoch thật để normalize_ts_ms không nhân 1000 lần nữa.
-        let start_sec = 1_760_000_000;
-        let mut t = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "van".into(),
-            name: "Van".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        assert!(set_thread_vanish(&mut t, 3600, start_sec));
-        t.messages = vec![
-            m("old", "tin cũ", (start_sec - 10) * 1000),
-            m("fresh", "tin mới", (start_sec + 10) * 1000),
-            m("edge", "vừa hết hạn", (start_sec + 10) * 1000),
-        ];
-        // Chưa tới giờ: không tin nào lật.
-        let now_ms = (start_sec + 100) * 1000;
-        assert!(sweep_thread_vanish(&mut t, now_ms).is_empty());
-        assert_eq!(t.messages[1].text, "tin mới");
-        // Quá 1 giờ từ lúc gửi: 2 tin sau mốc bật lật, tin cũ giữ nguyên.
-        let now_ms = (start_sec + 10 + 3600) * 1000;
-        let expired = sweep_thread_vanish(&mut t, now_ms);
-        assert_eq!(expired, vec!["fresh".to_string(), "edge".to_string()]);
-        assert!(is_vanished_message(&t.messages[1]));
-        assert!(is_vanished_message(&t.messages[2]));
-        assert_eq!(t.messages[0].text, "tin cũ");
-        // Sweep lại: không lật trùng.
-        assert!(sweep_thread_vanish(&mut t, now_ms).is_empty());
-        // Tắt vanish: sweep không làm gì.
-        assert!(set_thread_vanish(&mut t, 0, now_ms / 1000));
-        t.messages.push(m("after", "sau khi tắt", now_ms));
-        assert!(sweep_thread_vanish(&mut t, now_ms + 10_000_000).is_empty());
-    }
-
-    #[test]
-    fn guess_translate_source_detects_script() {
-        assert_eq!(
-            guess_translate_source("Hello world, how are you"),
-            Some("en")
-        );
-        assert_eq!(guess_translate_source("你好世界"), Some("zh"));
-        assert_eq!(guess_translate_source("こんにちは"), Some("ja"));
-        assert_eq!(guess_translate_source("안녕하세요"), Some("ko"));
-        assert_eq!(guess_translate_source("Привет мир"), Some("ru"));
-        // Đã Việt / quá ngắn / số → không dịch.
-        assert_eq!(guess_translate_source("Xin chào bạn"), None);
-        assert_eq!(guess_translate_source("CHÀO BẠN"), None);
-        assert_eq!(guess_translate_source("XIN CHÀO BẠN"), None);
-        // Dấu lẻ tẻ kiểu "café" chưa đủ kết luận Việt → dịch bình thường.
-        assert_eq!(guess_translate_source("Let's meet at the café"), Some("en"));
-        assert_eq!(guess_translate_source("ok"), None);
-        assert_eq!(guess_translate_source("12345"), None);
-        assert_eq!(guess_translate_source(""), None);
-        // Phân biệt "đã đúng target" vs "quá ngắn": tin Việt + target en vẫn dịch.
-        assert_eq!(
-            translate_source_for_target("Xin chào bạn", "en"),
-            Some("vi")
-        );
-        assert_eq!(translate_source_for_target("Xin chào bạn", "vi"), None);
-        assert_eq!(translate_source_for_target("Hello world", "en"), None);
-        assert_eq!(translate_source_for_target("Hello world", "vi"), Some("en"));
-    }
-
-    #[test]
-    fn parse_mymemory_response_offline() {
-        use serde_json::json;
-        let ok = json!({"responseStatus": 200, "responseData": {"translatedText": "Xin chào"}});
-        assert_eq!(parse_mymemory_response(&ok, "Hello").unwrap(), "Xin chào");
-        let ok_str =
-            json!({"responseStatus": "200", "responseData": {"translatedText": "Xin chào"}});
-        assert_eq!(
-            parse_mymemory_response(&ok_str, "Hello").unwrap(),
-            "Xin chào"
-        );
-        let quota = json!({"responseStatus": 200, "quotaFinished": true, "responseData": {"translatedText": "x"}});
-        assert_eq!(
-            parse_mymemory_response(&quota, "Hello").unwrap_err(),
-            TranslateError::Quota
-        );
-        for status in [json!(429), json!("429")] {
-            let r = json!({"responseStatus": status, "responseData": {"translatedText": "x"}});
-            assert_eq!(
-                parse_mymemory_response(&r, "Hello").unwrap_err(),
-                TranslateError::Quota
-            );
-        }
-        let diag = json!({"responseStatus": 200, "responseData": {"translatedText": "PLEASE SELECT TWO DISTINCT LANGUAGES"}});
-        assert_eq!(
-            parse_mymemory_response(&diag, "Hello").unwrap_err(),
-            TranslateError::Empty
-        );
-        let echo = json!({"responseStatus": 200, "responseData": {"translatedText": "Hello"}});
-        assert_eq!(
-            parse_mymemory_response(&echo, "Hello").unwrap_err(),
-            TranslateError::Empty
-        );
-        let bad = json!({"responseStatus": 403, "responseDetails": "INVALID EMAIL", "responseData": {"translatedText": "INVALID EMAIL"}});
-        assert!(matches!(
-            parse_mymemory_response(&bad, "Hello").unwrap_err(),
-            TranslateError::Rejected(_)
-        ));
-    }
-
-    #[test]
-    fn voice_response_fixture_keeps_url_and_rejects_envelope_errors() {
-        use serde_json::json;
-        // Success giữ voice URL + msgId.
-        let ok = json!({
-            "error_code": 0,
-            "data": {"fileUrl": "https://fdl.zaloapp.com/voice.m4a", "msgId": "m-voice-1"}
-        });
-        let cm = parse_voice_send_response(&ok, 77, 65).unwrap();
-        assert_eq!(
-            cm.link_url.as_deref(),
-            Some("https://fdl.zaloapp.com/voice.m4a")
-        );
-        assert_eq!(cm.id, "m-voice-1");
-        assert_eq!(cm.link_title.as_deref(), Some("Tin nhắn thoại (01:05)"));
-        // error_code tài liệu hoá → Err.
-        for code in [-101, -111, -112, 201, 202] {
-            let err = json!({"error_code": code, "error_message": "fail", "data": {}});
-            assert!(
-                parse_voice_send_response(&err, 77, 65).is_err(),
-                "code {code}"
-            );
-        }
-    }
-
-    #[test]
-    fn pr125_and_issue126_contact_name_and_placeholder_distinction() {
-        use serde_json::json;
-
-        assert!(is_placeholder_thread_name("", "987654"));
-        assert!(is_placeholder_thread_name("987654", "987654"));
-        assert!(is_placeholder_thread_name("Người dùng 987654", "987654"));
-        assert!(is_placeholder_thread_name("Nhóm 987654", "987654"));
-
-        // Genuine contact aliases ("123") and group prefix names ("Nhóm học") are NOT placeholders.
-        assert!(!is_placeholder_thread_name("123", "987654"));
-        assert!(!is_placeholder_thread_name("Nhóm học", "987654"));
-
-        // parse_thread marks displayName as contact_name = true.
-        let friend_json = json!({
-            "userId": "987654",
-            "displayName": "123",
-            "zaloName": "Nguyen Van A"
-        });
-        let mut t = parse_thread(&friend_json).expect("parse_thread");
-        assert_eq!(t.name, "123");
-        assert!(t.presentation.contact_name);
-
-        // Non-contact name or placeholder cannot overwrite a contact_name alias.
-        adopt_thread_name(&mut t, "Nguyen Van A".into(), false);
-        assert_eq!(t.name, "123");
-        assert!(t.presentation.contact_name);
-
-        adopt_thread_name(&mut t, "Người dùng 987654".into(), false);
-        assert_eq!(t.name, "123");
-
-        // Updated contact_name can update it.
-        adopt_thread_name(&mut t, "456".into(), true);
-        assert_eq!(t.name, "456");
-        assert!(t.presentation.contact_name);
-
-        // Group prefix "Nhóm học" is preserved over "Nhóm {id}" placeholder.
-        let group_json = json!({
-            "groupId": "777888",
-            "name": "Nhóm học"
-        });
-        let mut g = parse_thread(&group_json).expect("parse_thread group");
-        assert_eq!(g.name, "Nhóm học");
-        adopt_thread_name(&mut g, "Nhóm 777888".into(), false);
-        assert_eq!(g.name, "Nhóm học");
-    }
-
-    #[test]
-    fn issue128_my_cloud_text_extraction_and_routing() {
-        use serde_json::json;
-
-        let self_uid = "10001";
-        let cloud_id = "20002";
-
-        // 1. Plain string content sent to send2me_id routes to cloud_id and extracts text.
-        let msg_str = json!({
-            "msgId": "mc-1",
-            "cliMsgId": "cli-mc-1",
-            "uidFrom": self_uid,
-            "idTo": cloud_id,
-            "msgType": "webchat",
-            "content": "Ghi chú đám mây 1",
-            "ts": "1700000001000"
-        });
-        let (tid1, is_group1) =
-            extract_message_thread_id_ext(&msg_str, &msg_str, false, Some(cloud_id)).unwrap();
-        assert_eq!(tid1, cloud_id);
-        assert!(!is_group1);
-        let cm1 = parse_chat_message(&msg_str).unwrap();
-        assert_eq!(cm1.text, "Ghi chú đám mây 1");
-
-        // 2. Structured object content in My Cloud extracts nested text/title/description.
-        let msg_obj = json!({
-            "msgId": "mc-2",
-            "cliMsgId": "cli-mc-2",
-            "uidFrom": "0",
-            "idTo": cloud_id,
-            "msgType": "webchat",
-            "content": {
-                "data": {
-                    "text": "Ghi chú có cấu trúc"
-                }
-            },
-            "ts": "1700000002000"
-        });
-        let (tid2, is_group2) =
-            extract_message_thread_id_ext(&msg_obj, &msg_obj, false, Some(cloud_id)).unwrap();
-        assert_eq!(tid2, cloud_id);
-        assert!(!is_group2);
-        let cm2 = parse_chat_message(&msg_obj).unwrap();
-        assert_eq!(cm2.text, "Ghi chú có cấu trúc");
-        assert!(cm2.is_outgoing);
-        assert_eq!(
-            cm2.delivery,
-            crate::message_model::DeliveryState::ServerAccepted
-        );
-    }
-
-    #[test]
-    fn issue128_recall_deduplication_and_issue81_initial_sent_status() {
-        use serde_json::json;
-
-        let peer_uid = "30003";
-
-        let orig = json!({
-            "msgId": "msg-500",
-            "cliMsgId": "cli-500",
-            "uidFrom": "0",
-            "idTo": peer_uid,
-            "msgType": "webchat",
-            "content": "Tin nhắn gốc",
-            "ts": "1700000010000"
-        });
-        let cm_orig = parse_chat_message(&orig).unwrap();
-        assert_eq!(
-            cm_orig.delivery,
-            crate::message_model::DeliveryState::ServerAccepted
-        );
-
-        // Recall event where globalMsgId is "0" on outer envelope and real target ID is in content.
-        let undo1 = json!({
-            "msgId": "undo-notif-1",
-            "cliMsgId": "cli-500",
-            "globalMsgId": "0",
-            "uidFrom": "0",
-            "idTo": peer_uid,
-            "msgType": "chat.undo",
-            "content": {
-                "globalMsgId": "msg-500",
-                "cliMsgId": "cli-500",
-                "deleteMsg": 1
-            },
-            "ts": "1700000020000"
-        });
-        let undo2 = json!({
-            "msgId": "undo-notif-2",
-            "cliMsgId": "cli-500",
-            "globalMsgId": "0",
-            "uidFrom": "0",
-            "idTo": peer_uid,
-            "msgType": "chat.undo",
-            "content": {
-                "globalMsgId": "msg-500",
-                "cliMsgId": "cli-500",
-                "deleteMsg": 1
-            },
-            "ts": "1700000025000"
-        });
-
-        let cm_undo1 = parse_chat_message(&undo1).unwrap();
-        let _cm_undo2 = parse_chat_message(&undo2).unwrap();
-        assert_eq!(cm_undo1.id, "msg-500");
-        assert_eq!(cm_undo1.text, "[Tin nhắn đã thu hồi]");
-
-        let mut threads = vec![Thread {
-            id: peer_uid.into(),
-            name: "Bạn bè".into(),
-            messages: vec![cm_orig],
-            ..Default::default()
-        }];
-
-        let resp = json!({
-            "data": [undo1, undo2]
-        });
-        merge_previews(&mut threads, &resp);
-
-        assert_eq!(
-            threads[0].messages.len(),
-            1,
-            "recall must update in place without inserting duplicate rows"
-        );
-        assert_eq!(threads[0].messages[0].text, "[Tin nhắn đã thu hồi]");
-        assert_eq!(threads[0].messages[0].ts, 1700000010000);
-    }
-
-    #[tokio::test]
-    async fn leave_group_requires_login_and_validates_grid() {
-        let s = Session::new(false, false, false).unwrap();
-        let res = leave_group(&s, "g_123456", false).await;
-        assert!(res.is_err());
-        assert_eq!(res.unwrap_err().to_string(), "chưa đăng nhập");
-    }
-
-    #[test]
-    fn test_parse_video_message_with_raw_token() {
-        let video_raw = json!({
-            "msgId": "vid-1",
-            "msgType": 18,
-            "content": "2aOboRCNJyrsnJG0K5FnqP4zCs9HLAKnoazCx0iG",
-            "uidFrom": "user_vid",
-            "ts": 1700000000000_i64
-        });
-        let parsed = parse_chat_message(&video_raw).expect("parse video message");
-        assert_eq!(parsed.text, "[Video]");
-        assert_eq!(parsed.link_src.as_deref(), Some("Video Zalo"));
-        assert_eq!(parsed.link_title.as_deref(), Some("Video"));
-    }
-
-    /// A `group.poll` vote as it arrives on the wire (shape from a real group; ids and names are made up).
-    fn poll_vote_payload() -> Value {
-        json!({
-            "msgId": "9000000000001",
-            "cliMsgId": "1700000000001",
-            "msgType": "group.poll",
-            "uidFrom": "1000000000000000001",
-            "idTo": "2000000000000000002",
-            "dName": "Lan",
-            "ts": "1700000000001",
-            "content": {
-                "action": "vote",
-                "childnumber": 0,
-                "description": "",
-                "href": "",
-                "thumb": "",
-                "title": "",
-                "type": "",
-                "params": "{\"msg\":{\"vi\":\"%1$s tham gia cuộc bình chọn: %2$s\",\"en\":\"%1$s voted in the poll: %2$s\"},\"isAnonymous\":false,\"question\":\"Họp lớp tối nay?\",\"pollId\":42,\"dName\":\"Lan\"}"
-            }
-        })
-    }
-
-    #[test]
-    fn poll_vote_is_a_system_notice_not_a_photo() {
-        let cm = parse_chat_message(&poll_vote_payload()).expect("poll vote parses");
-        assert_eq!(cm.text, "Lan tham gia cuộc bình chọn: Họp lớp tối nay?");
-        assert_eq!(cm.kind, crate::message_model::MessageKind::System);
-        assert!(cm.link_src.is_none());
-    }
-
-    #[test]
-    fn poll_notice_falls_back_without_a_template() {
-        let content = json!({ "params": "{\"question\":\"Đi đâu?\"}" });
-        assert_eq!(
-            poll_notice_text(&content, "An").as_deref(),
-            Some("An đã cập nhật cuộc bình chọn: Đi đâu?")
-        );
-        assert_eq!(poll_notice_text(&json!({ "href": "" }), "An"), None);
-    }
-
-    #[test]
-    fn cached_poll_votes_labelled_as_photos_are_repaired() {
-        let raw = poll_vote_payload();
-        let mut stale = parse_chat_message(&raw).expect("poll vote parses");
-        // What older builds stored: the photo label on a plain text row.
-        stale.text = "[Hình ảnh]".into();
-        stale.kind = crate::message_model::MessageKind::Text;
-        let mut threads = vec![Thread {
-            id: "2000000000000000002".into(),
-            messages: vec![stale],
-            ..Default::default()
-        }];
-        repair_poll_notices(&mut threads);
-        let msg = &threads[0].messages[0];
-        assert_eq!(msg.text, "Lan tham gia cuộc bình chọn: Họp lớp tối nay?");
-        assert_eq!(msg.kind, crate::message_model::MessageKind::System);
-    }
-
-    #[test]
-    fn merging_a_parsed_poll_notice_replaces_the_stale_photo_label() {
-        let fresh = parse_chat_message(&poll_vote_payload()).expect("poll vote parses");
-        let mut stale = fresh.clone();
-        stale.text = "[Hình ảnh]".into();
-        stale.kind = crate::message_model::MessageKind::Text;
-        assert!(stale.merge_reaction_metadata(&fresh));
-        assert_eq!(stale.text, fresh.text);
-        assert_eq!(stale.kind, crate::message_model::MessageKind::System);
-        // Already repaired rows are also rebuilt from wire content on load.
-        let mut threads = vec![Thread {
-            messages: vec![ChatMessage {
-                text: "[Hình ảnh]".into(),
-                ..fresh.clone()
-            }],
-            ..Default::default()
-        }];
-        repair_poll_notices(&mut threads);
-        assert_eq!(threads[0].messages[0].text, fresh.text);
-    }
-
-    #[test]
-    fn empty_href_and_thumb_do_not_make_a_photo_label() {
-        let msg = json!({
-            "msgId": "1",
-            "msgType": "group.unknownevent",
-            "uidFrom": "u1",
-            "ts": "1700000000000",
-            "content": { "href": "", "thumb": "", "title": "" }
-        });
-        let cm = parse_chat_message(&msg).expect("parses");
-        assert_ne!(cm.text, "[Hình ảnh]");
-    }
-
-    #[test]
-    fn test_parse_chat_message_recommended_card_with_image_href_classified_as_link() {
-        let msg = json!({
-            "msgId": "rec-msg-1",
-            "cliMsgId": "cli-rec-1",
-            "msgType": "chat.recommended",
-            "content": {
-                "href": "https://example.com/banner.jpg",
-                "title": "Khám phá công nghệ mới",
-                "desc": "Bài viết chi tiết về công nghệ AI"
-            },
-            "uidFrom": "user123",
-            "ts": "1700000030000"
-        });
-        let cm = parse_chat_message(&msg).expect("Failed to parse recommended message");
-        assert_eq!(cm.kind, crate::message_model::MessageKind::Link);
-        assert_eq!(
-            cm.link_url.as_deref(),
-            Some("https://example.com/banner.jpg")
-        );
-        assert_eq!(cm.link_title.as_deref(), Some("Khám phá công nghệ mới"));
-    }
-
-    #[test]
-    fn merge_thread_into_advances_read_point_and_preserves_recall_kind() {
-        let mut target = Thread {
-            id: "t1".into(),
-            unread: crate::unread::UnreadState {
-                last_seen_id: Some("100".into()),
-                ..Default::default()
-            },
-            messages: vec![ChatMessage {
-                id: "50".into(),
-                text: "[Tin nhắn đã thu hồi]".into(),
-                kind: crate::message_model::MessageKind::Text,
-                ts: 1000,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let incoming = Thread {
-            id: "t1".into(),
-            unread: crate::unread::UnreadState {
-                last_seen_id: Some("250".into()),
-                fresh: true,
-                ..Default::default()
-            },
-            messages: vec![ChatMessage {
-                id: "50".into(),
-                text: "[Video]".into(),
-                kind: crate::message_model::MessageKind::Video,
-                ts: 1000,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        merge_thread_into(&mut target, incoming, true);
-        assert_eq!(target.unread.last_seen_id.as_deref(), Some("250"));
-        assert_eq!(target.messages[0].text, "[Đã thu hồi] [Video]");
-        assert_eq!(
-            target.messages[0].kind,
-            crate::message_model::MessageKind::Video
-        );
-
-        // Older read-point never moves cursor backward.
-        let older = Thread {
-            id: "t1".into(),
-            unread: crate::unread::UnreadState {
-                last_seen_id: Some("150".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        merge_thread_into(&mut target, older, false);
-        assert_eq!(target.unread.last_seen_id.as_deref(), Some("250"));
-    }
-
-    #[test]
-    fn parse_cloud_page_meta_and_stop_retry_handle_nested_and_top_level_shapes() {
-        let nested = json!({
-            "error_code": 0,
-            "data": {
-                "data": {
-                    "hasMore": 1,
-                    "isOld": 1,
-                    "lastMsgId": "8398973008356"
-                }
-            }
-        });
-        assert_eq!(
-            parse_cloud_page_meta(&nested),
-            (true, true, Some("8398973008356".into()))
-        );
-
-        let done = json!({
-            "data": {
-                "hasMore": 0,
-                "isOld": 0,
-                "lastMsgId": "0"
-            }
-        });
-        assert_eq!(parse_cloud_page_meta(&done), (false, false, None));
-
-        let err_stop: anyhow::Error = crate::session::SessionError::new(-69, "Stop retry").into();
-        assert!(is_cloud_stop_retry(&err_stop));
-
-        let err_other: anyhow::Error = crate::session::SessionError::new(114, "Other").into();
-        assert!(!is_cloud_stop_retry(&err_other));
-    }
-
-    #[test]
-    fn is_system_or_oa_thread_identifies_bots_without_false_positives() {
-        assert!(is_system_or_oa_thread("378702083183087169", "Trợ lý Kiki"));
-        assert!(is_system_or_oa_thread("995144610173421775", "Zalo"));
-        assert!(is_system_or_oa_thread("174368941280994155", "Thời Tiết"));
-        assert!(is_system_or_oa_thread(
-            "6091808854554923872",
-            "zStyle – Phong cách Zalo"
-        ));
-        assert!(is_system_or_oa_thread("2864797716192570561", "CloudOTP"));
-        assert!(is_system_or_oa_thread("oa_12345", "Shop ABC"));
-
-        assert!(!is_system_or_oa_thread("5758525960230414336", "Nguyễn An"));
-        assert!(!is_system_or_oa_thread("123456", "Nguyễn Zalo"));
-        assert!(!is_system_or_oa_thread("123456", "Hoang"));
-    }
-
-    #[test]
-    fn parse_chat_message_oa_list_action_extracts_banner_and_sub_articles() {
-        let msg = json!({
-            "msgId": "1794571926938",
-            "msgType": "chat.list.action",
-            "uidFrom": "6091808854554923872",
-            "dName": "zStyle – Phong cách Zalo",
-            "ts": "1794571926938",
-            "content": [
-                {
-                    "type": "l.a.header.full",
-                    "title": "⚡Siêu Ưu Đãi: Mua 1 Tặng 1",
-                    "description": "Áp dụng cho gói zStyle tháng 11",
-                    "thumb": "https://res-zalo.zadn.vn/upload/media/zstyle_banner.jpg",
-                    "action": "action.open.inapp",
-                    "href": "https://zstyle.zalo.me/promo"
-                },
-                {
-                    "type": "l.a.child.full",
-                    "title": "Khám phá bộ hình nền mới",
-                    "description": "Hơn 50 chủ đề mùa đông",
-                    "thumb": "https://res-zalo.zadn.vn/upload/media/zstyle_sub1.jpg",
-                    "action": "action.open.inapp",
-                    "href": "https://zstyle.zalo.me/themes"
-                },
-                {
-                    "type": "l.a.child.full",
-                    "title": "Nhạc chờ Zalo hot tuần này",
-                    "thumb": "https://res-zalo.zadn.vn/upload/media/zstyle_sub2.jpg",
-                    "action": "action.open.inapp",
-                    "href": "https://zstyle.zalo.me/music"
-                }
-            ]
-        });
-        let cm = parse_chat_message(&msg).expect("should parse OA list message");
-        assert_eq!(cm.kind, crate::message_model::MessageKind::Action);
-        assert_eq!(cm.text, "⚡Siêu Ưu Đãi: Mua 1 Tặng 1");
-        let card = cm.effective_oa_card().expect("should have OA rich card");
-        assert_eq!(card.card_type, "oa_list");
-        assert_eq!(
-            card.banner_thumb.as_deref(),
-            Some("https://res-zalo.zadn.vn/upload/media/zstyle_banner.jpg")
-        );
-        assert_eq!(card.title.as_deref(), Some("⚡Siêu Ưu Đãi: Mua 1 Tặng 1"));
-        assert_eq!(
-            card.description.as_deref(),
-            Some("Áp dụng cho gói zStyle tháng 11")
-        );
-        assert_eq!(card.url.as_deref(), Some("https://zstyle.zalo.me/promo"));
-        assert_eq!(card.items.len(), 2);
-        assert_eq!(card.items[0].title, "Khám phá bộ hình nền mới");
-        assert_eq!(
-            card.items[0].url.as_deref(),
-            Some("https://zstyle.zalo.me/themes")
-        );
-        assert_eq!(card.items[1].title, "Nhạc chờ Zalo hot tuần này");
-    }
-
-    #[test]
-    fn parse_chat_message_webcontent_zinstant_extracts_banner_articles_and_buttons() {
-        let params_str = json!({
-            "customMsg": {
-                "msg": {
-                    "vi": "Chúc một ngày tốt lành, thời tiết TP. Hà Nội hôm nay 22/11: Nhiều mây."
-                },
-                "actions": [
-                    {
-                        "title": "Xem dự báo 7 ngày",
-                        "href": "https://thoitiet.zalo.me/hanoi"
-                    },
-                    {
-                        "name": "Mở Mini App",
-                        "actionId": "open.miniapp",
-                        "data": { "url": "zalo://miniapp/weather" }
-                    }
-                ]
-            },
-            "elements": [
-                {
-                    "title": "Chất lượng không khí: Trung bình",
-                    "description": "AQI 68",
-                    "thumb": "https://res-zalo.zadn.vn/weather/aqi.png",
-                    "href": "https://thoitiet.zalo.me/aqi"
-                }
-            ]
-        })
-        .to_string();
-        let msg = json!({
-            "msgId": "1795306210316",
-            "msgType": "chat.webcontent",
-            "uidFrom": "5128600805588494022",
-            "dName": "Thời Tiết",
-            "ts": "1795306210316",
-            "content": {
-                "title": "Thời tiết TP. Hà Nội 22/11",
-                "thumb": "https://res-zalo.zadn.vn/weather/banner_hanoi.png",
-                "params": params_str
-            }
-        });
-        let cm = parse_chat_message(&msg).expect("should parse webcontent message");
-        assert_eq!(cm.kind, crate::message_model::MessageKind::WebContent);
-        let card = cm.effective_oa_card().expect("should have webcontent card");
-        assert_eq!(card.card_type, "webcontent");
-        assert_eq!(
-            card.banner_thumb.as_deref(),
-            Some("https://res-zalo.zadn.vn/weather/banner_hanoi.png")
-        );
-        assert_eq!(card.title.as_deref(), Some("Thời tiết TP. Hà Nội 22/11"));
-        assert_eq!(
-            card.description.as_deref(),
-            Some("Chúc một ngày tốt lành, thời tiết TP. Hà Nội hôm nay 22/11: Nhiều mây.")
-        );
-        assert_eq!(card.items.len(), 1);
-        assert_eq!(card.items[0].title, "Chất lượng không khí: Trung bình");
-        assert_eq!(card.buttons.len(), 2);
-        assert_eq!(card.buttons[0].label, "Xem dự báo 7 ngày");
-        assert_eq!(
-            card.buttons[0].url.as_deref(),
-            Some("https://thoitiet.zalo.me/hanoi")
-        );
-        assert_eq!(card.buttons[1].label, "Mở Mini App");
-        assert_eq!(
-            card.buttons[1].url.as_deref(),
-            Some("zalo://miniapp/weather")
-        );
-    }
-
-    #[test]
-    fn parse_chat_message_ecard_and_malformed_params_behave_safely() {
-        let ecard_msg = json!({
-            "msgId": "2001",
-            "msgType": "chat.ecard",
-            "uidFrom": "5226566053441588578",
-            "dName": "Zalo",
-            "ts": "1795312339143",
-            "content": {
-                "title": "Chúc mừng sinh nhật",
-                "description": "Gửi lời chúc ngay hôm nay",
-                "href": "https://res-zalo.zadn.vn/ecard/bday.png",
-                "params": "{\"actions\":[{\"name\":\"Gửi lời chúc\",\"actionId\":\"greet\",\"data\":{\"url\":\"https://zalo.me/bday\"}}]}"
-            }
-        });
-        let cm = parse_chat_message(&ecard_msg).expect("should parse ecard");
-        assert_eq!(cm.kind, crate::message_model::MessageKind::WebContent);
-        let card = cm.effective_oa_card().expect("ecard should produce oa_card");
-        assert_eq!(card.card_type, "ecard");
-        assert_eq!(card.buttons.len(), 1);
-        assert_eq!(card.buttons[0].label, "Gửi lời chúc");
-
-        let malformed_msg = json!({
-            "msgId": "2002",
-            "msgType": "chat.webcontent.v2",
-            "uidFrom": "5128600805588494022",
-            "dName": "Thời Tiết",
-            "ts": "1795312339999",
-            "content": {
-                "title": "Bản tin thời tiết",
-                "zinstant_msg": "{not valid json"
-            }
-        });
-        let malformed = parse_chat_message(&malformed_msg).expect("should not panic on bad json");
-        assert_eq!(malformed.kind, crate::message_model::MessageKind::WebContent);
-        assert_eq!(
-            malformed.effective_oa_card().and_then(|c| c.title).as_deref(),
-            Some("Bản tin thời tiết")
-        );
-    }
-
-    #[test]
-    fn effective_oa_card_synthesizes_cached_zalo_banner_and_skips_empty_or_calls() {
-        let cached_zalo_login = ChatMessage {
-            id: "1795312339143".into(),
-            sender: "Zalo".into(),
-            text: "Đăng nhập Zalo trên máy tính thành công".into(),
-            kind: crate::message_model::MessageKind::Text,
-            link_title: Some("Đăng nhập Zalo trên máy tính thành công".into()),
-            link_desc: Some("Bạn đã đăng nhập Zalo PC trên ADMIN-PC".into()),
-            link_thumb: Some(
-                "https://res-zalo.zadn.vn/upload/media/2019/2/20/banner_loginPC_Success_1550651290804_16793.png".into(),
-            ),
-            ..Default::default()
-        };
-        let card = cached_zalo_login
-            .effective_oa_card()
-            .expect("cached Zalo banner should synthesize card");
-        assert_eq!(card.card_type, "banner");
-        assert_eq!(
-            card.title.as_deref(),
-            Some("Đăng nhập Zalo trên máy tính thành công")
-        );
-
-        let empty_card_msg = ChatMessage {
-            id: "empty1".into(),
-            text: "hello".into(),
-            oa_card: Some(OaRichCard::default()),
-            ..Default::default()
-        };
-        assert!(empty_card_msg.effective_oa_card().is_none());
-
-        let legacy_call = ChatMessage {
-            id: "call1".into(),
-            text: "Cuộc gọi".into(),
-            link_title: Some("sendBubbleMessage".into()),
-            link_thumb: Some("https://res-zalo.zadn.vn/call.png".into()),
-            ..Default::default()
-        };
-        assert!(legacy_call.effective_oa_card().is_none());
-    }
-
-    #[test]
-    fn quote_preview_labels_captionless_and_captioned_media() {
-        // Captionless image quote via cliMsgType=32
-        assert_eq!(
-            format_quote_preview(Some(""), Some(32), None, None).as_deref(),
-            Some("[Hình ảnh]")
-        );
-        // Captioned image quote via cliMsgType=32
-        assert_eq!(
-            format_quote_preview(Some("Báo cáo hôm nay"), Some(32), None, None).as_deref(),
-            Some("[Hình ảnh] Báo cáo hôm nay")
-        );
-        // Video quote via cliMsgType=44
-        assert_eq!(
-            format_quote_preview(None, Some(44), None, None).as_deref(),
-            Some("[Video]")
-        );
-        // Captionless image quote via attach JSON thumb
-        let attach = json!({"thumb": "https://f16-zpcloud.zdn.vn/thumb.jpg", "href": "https://f16-zpcloud.zdn.vn/photo.jpg"});
-        assert_eq!(
-            format_quote_preview(None, None, None, Some(&attach)).as_deref(),
-            Some("[Hình ảnh]")
-        );
-        // Realtime JSON parse_chat_message with captionless quoted photo
-        let wire = json!({
-            "msgId": "9001",
-            "cliMsgId": "1700000001",
-            "uidFrom": "1001",
-            "dName": "Anh Khoa",
-            "msgType": "webchat",
-            "ts": "1700000001000",
-            "content": "@All mọi người hoàn thành trong hnay nha",
-            "quote": {
-                "cliMsgId": "1700000000",
-                "fromD": "Anh Khoa",
-                "cliMsgType": 32,
-                "msg": "",
-                "attach": "{\"thumb\":\"https://cdn.zalo.me/t.jpg\"}"
-            }
-        });
-        let parsed = parse_chat_message(&wire).expect("should parse quoted photo reply");
-        assert_eq!(parsed.reply_to_sender.as_deref(), Some("Anh Khoa"));
-        assert_eq!(parsed.reply_to_text.as_deref(), Some("[Hình ảnh]"));
-    }
-
-    #[test]
-    fn hz05_file_done_stringified_json_and_asyncfile_payload_validation() {
-        let ctrl = json!({
-            "controls": [
-                {
-                    "content": "{\"act_type\":\"file_done\",\"fileId\":998877,\"data\":\"{\\\"url\\\":\\\"https://f16-zpc.zdn.vn/files/report.pdf\\\"}\"}"
-                }
-            ]
-        });
-        let parsed = extract_file_done_controls(&ctrl);
-        assert_eq!(
-            parsed,
-            vec![(
-                "998877".to_string(),
-                "https://f16-zpc.zdn.vn/files/report.pdf".to_string()
-            )]
-        );
-
-        // Reject empty fileUrl and placeholder fileId "-1"
-        assert!(build_asyncfile_msg_payload(
-            "123456",
-            true,
-            "998877",
-            "",
-            "report.pdf",
-            "pdf",
-            1024,
-            json!(555),
-            "md5hex",
-            "sha256hex",
-            false,
-            "pc-imei",
-        )
-        .is_err());
-        assert!(build_asyncfile_msg_payload(
-            "123456",
-            false,
-            "-1",
-            "https://f16-zpc.zdn.vn/files/report.pdf",
-            "report.pdf",
-            "pdf",
-            1024,
-            json!(555),
-            "md5hex",
-            "sha256hex",
-            false,
-            "pc-imei",
-        )
-        .is_err());
-
-        let ok_group = build_asyncfile_msg_payload(
-            "123456",
-            true,
-            "998877",
-            "https://f16-zpc.zdn.vn/files/report.pdf",
-            "report.pdf",
-            "pdf",
-            2048,
-            json!(555),
-            "md5hex",
-            "sha256hex",
-            false,
-            "pc-imei",
-        )
-        .expect("valid group asyncfile payload");
-        assert_eq!(ok_group["grid"], "123456");
-        assert_eq!(ok_group["visibility"], 0);
-        assert_eq!(ok_group["extension"], "pdf");
-        assert!(ok_group.get("extention").is_none());
-        assert_eq!(ok_group["checksum"], "md5hex");
-        assert_eq!(ok_group["checksumSha"], "sha256hex");
-        assert_eq!(ok_group["imei"], "pc-imei");
-        assert_eq!(ok_group["fileUrl"], "https://f16-zpc.zdn.vn/files/report.pdf");
-
-        let file_msg = ChatMessage {
-            kind: crate::message_model::MessageKind::File,
-            link_url: Some("https://f16-zpc.zdn.vn/renewMedia?p=abc".into()),
-            link_src: Some("Tập tin Zalo".into()),
-            ..Default::default()
-        };
-        assert!(is_forwardable_file_message(&file_msg));
-
-        let photo_msg = ChatMessage {
-            kind: crate::message_model::MessageKind::Photo,
-            link_url: Some("https://photo-stal-zmp.zdn.vn/jpg/1/2.jpg".into()),
-            link_src: Some("Hình ảnh Zalo".into()),
-            ..Default::default()
-        };
-        assert!(!is_forwardable_file_message(&photo_msg));
-    }
-
-    #[test]
-    fn hz11_build_wire_mentions_utf16_offsets_and_group_payload() {
-        // Surrogate-pair emoji "😊" takes 2 UTF-16 code units.
-        let text = "Chào 😊 @Phạm Đức Hiếu và @All nhé";
-        let pending = vec![
-            OutgoingMention {
-                uid: "1001".into(),
-                display_name: "Phạm Đức Hiếu".into(),
-                is_all: false,
-            },
-            OutgoingMention {
-                uid: "-1".into(),
-                display_name: "All".into(),
-                is_all: true,
-            },
-            OutgoingMention {
-                uid: "9999".into(),
-                display_name: "Đã Xoá".into(),
-                is_all: false,
-            },
-        ];
-        let mentions = build_wire_mentions(text, &pending, &[]);
-        assert_eq!(mentions.len(), 2);
-        assert_eq!(
-            mentions[0],
-            WireMention {
-                uid: "1001".into(),
-                pos: "Chào 😊 ".encode_utf16().count(),
-                len: "@Phạm Đức Hiếu".encode_utf16().count(),
-                r#type: 0,
-            }
-        );
-        assert_eq!(
-            mentions[1],
-            WireMention {
-                uid: "-1".into(),
-                pos: "Chào 😊 @Phạm Đức Hiếu và ".encode_utf16().count(),
-                len: "@All".encode_utf16().count(),
-                r#type: 1,
-            }
-        );
-
-        // Fallback member scan when pending is empty
-        let members = vec![("2002".to_string(), "Nguyễn văn an".to_string())];
-        let scanned = build_wire_mentions("Nhờ @Nguyễn văn an kiểm tra", &[], &members);
-        assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].uid, "2002");
-        assert_eq!(scanned[0].pos, 4);
-        assert_eq!(scanned[0].len, "@Nguyễn văn an".encode_utf16().count());
-
-        let (body, ep) =
-            build_group_mention_payload("group_777", text, &mentions, 12345, "pc-imei");
-        assert_eq!(ep, "/api/group/mention");
-        assert_eq!(body["grid"], "777");
-        let parsed_info: Vec<WireMention> =
-            serde_json::from_str(body["mentionInfo"].as_str().unwrap()).unwrap();
-        assert_eq!(parsed_info, mentions);
-
-        let (_plain_body, plain_ep) =
-            build_group_mention_payload("g777", "Hello", &[], 12345, "pc-imei");
-        assert_eq!(plain_ep, "/api/group/sendmsg");
-
-        // Extract wire mention spans back into UTF-8 byte indices
-        let mut msg = ChatMessage {
-            text: "Nhờ @Nguyễn văn an kiểm tra".into(),
-            ..Default::default()
-        };
-        msg.wire_ref
-            .fields
-            .insert("mentions".into(), serde_json::to_value(&scanned).unwrap());
-        let spans = extract_wire_mention_spans(&msg);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(&msg.text[spans[0].0..spans[0].1], "@Nguyễn văn an");
-    }
-
-    #[test]
-    fn hz12_message_topic_params_and_ws_pin_controls() {
-        let mut msg = ChatMessage {
-            id: "1700000001".into(),
-            client_message_id: "1700000001".into(),
-            sender: "Tôi".into(),
-            text: "".into(),
-            kind: crate::message_model::MessageKind::Photo,
-            is_outgoing: true,
-            ts: 1700000001000,
-            ..Default::default()
-        };
-        msg.wire_ref.server_id = Some(json!("888899990001"));
-        msg.wire_ref.client_id = Some(json!("1700000001"));
-        let params = message_topic_params(&msg, "group_42", "555000111");
-        assert_eq!(params["global_msg_id"], "888899990001");
-        assert_eq!(params["client_msg_id"], "1700000001");
-        assert_eq!(params["senderUid"], "555000111");
-        assert_eq!(params["msg_type"], "chat.photo");
-        assert_eq!(params["title"], "[Hình ảnh]");
-
-        let ws_pin = json!({
-            "controls": [
-                {
-                    "content": "{\"act_type\":\"pin_message\",\"data\":{\"groupId\":\"42\",\"topicId\":\"t_99\",\"params\":\"{\\\"global_msg_id\\\":\\\"888899990001\\\"}\"}}"
-                },
-                {
-                    "content": {
-                        "act_type": "unpin_topic",
-                        "data": { "uid": "1002", "topicId": "t_100" }
-                    }
-                }
-            ]
-        });
-        let evs = extract_board_pin_controls(&ws_pin);
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[0].thread_id, "group_42");
-        assert!(evs[0].is_group);
-        assert!(evs[0].pinned);
-        assert_eq!(evs[0].topic_id, "t_99");
-        assert_eq!(evs[0].msg_ids, vec!["888899990001".to_string()]);
-        assert_eq!(evs[1].thread_id, "1002");
-        assert!(!evs[1].is_group);
-        assert!(!evs[1].pinned);
-        assert_eq!(evs[1].topic_id, "t_100");
-    }
-
-    #[test]
-    fn hz10_recall_resolves_wire_server_id_and_enforces_24h_limit() {
-        let mut msg = ChatMessage {
-            id: "1795000001".into(),
-            client_message_id: "1795000001".into(),
-            is_outgoing: true,
-            ts: 1_795_000_001_000,
-            ..Default::default()
-        };
-        msg.wire_ref.server_id = Some(json!("8518773499999"));
-        msg.wire_ref.client_id = Some(json!("1795000001"));
-        let payload = build_recall_payload("g324715395", true, &msg, 1_795_000_100_000, "pc-imei")
-            .expect("should resolve server id from wire_ref");
-        assert_eq!(payload["msgId"], "8518773499999");
-        assert_eq!(payload["cliMsgIdUndo"], "1795000001");
-        assert_eq!(payload["grid"], "324715395");
-
-        assert!(can_recall_message(&msg, 1_795_000_001_000 + 3_600_000));
-        assert!(!can_recall_message(
-            &msg,
-            1_795_000_001_000 + 25 * 3_600_000
-        ));
-    }
-
-    #[test]
-    fn hz13_group_id_normalization_disperse_leave_and_delete_conver_payloads() {
-        assert_eq!(clean_group_id("group_12345"), "12345");
-        assert_eq!(clean_group_id("g_12345"), "12345");
-        assert_eq!(clean_group_id("g12345"), "12345");
-        assert_eq!(clean_group_id("G12345"), "12345");
-
-        let disp = build_disperse_group_payload("g987654", "pc-imei").unwrap();
-        assert_eq!(disp["grid"], "987654");
-        assert_eq!(disp["imei"], "pc-imei");
-
-        let leave = build_leave_group_payload("g987654", true, "pc-imei").unwrap();
-        assert_eq!(leave["grids"], json!(["987654"]));
-        assert_eq!(leave["silent"], 1);
-
-        let del = build_delete_conversation_payload(
-            "group_987654",
-            true,
-            "owner_1",
-            "1700001",
-            "8500001",
-            "pc-imei",
-        )
-        .unwrap();
-        assert_eq!(del["grid"], "987654");
-        assert_eq!(del["cliMsgId"], "1700001");
-        assert_eq!(del["conver"]["ownerId"], "owner_1");
-        assert_eq!(del["conver"]["cliMsgId"], "1700001");
-        assert_eq!(del["conver"]["globalMsgId"], "8500001");
-    }
-
-    #[test]
-    fn parse_group_roster_metadata_extracts_all_members_and_flags_without_truncation() {
-        let mut mem_ver_list: Vec<Value> = (1000..1605)
-            .map(|uid| json!(format!("{uid}_0")))
+        let in_flight_ui: Vec<(String, bool)> = self
+            .rollback_baseline
+            .keys()
+            .map(|k| (k.clone(), self.archived_threads.contains(k)))
             .collect();
-        // Inject duplicate and creator/admin entries
-        mem_ver_list.push(json!("1005_0"));
-        let info = json!({
-            "totalMember": 605,
-            "creatorId": "1200",
-            "adminIds": ["1050", 1300],
-            "memVerList": mem_ver_list,
-            "setting": "{\"lockViewMember\":1,\"lockSendMsg\":0}",
-            "hasMoreMember": 0
-        });
-
-        let roster = parse_group_roster_metadata(&info);
-        assert_eq!(roster.total_member, Some(605));
-        assert!(roster.members_restricted);
-        assert!(!roster.has_more_member);
-        assert_eq!(roster.member_uids.len(), 605);
-        assert_eq!(roster.member_uids[0], "1200");
-        assert_eq!(roster.member_uids[1], "1050");
-        assert_eq!(roster.member_uids[2], "1300");
-        assert_eq!(
-            roster.versioned_uids.get("1005").map(String::as_str),
-            Some("1005_0")
-        );
-
-        let info_obj_setting = json!({
-            "totalMember": "602",
-            "setting": { "lockViewMember": 0 }
-        });
-        let roster2 = parse_group_roster_metadata(&info_obj_setting);
-        assert_eq!(roster2.total_member, Some(602));
-        assert!(!roster2.members_restricted);
+        let server_set: std::collections::HashSet<String> = items
+            .into_iter()
+            .map(|it| it.to_canonical_thread_id())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for (k, baseline) in &mut self.rollback_baseline {
+            *baseline = server_set.contains(k);
+        }
+        self.archived_threads = server_set;
+        for (k, want_archived) in in_flight_ui {
+            if want_archived {
+                self.archived_threads.insert(k);
+            } else {
+                self.archived_threads.remove(&k);
+            }
+        }
+        self.version = self.version.max(snapshot_version.max(0));
+        true
     }
 
-    #[tokio::test]
-    async fn resolve_member_profiles_in_chunks_streams_progress_and_survives_chunk_error() {
-        let mut mem_ver_list = Vec::with_capacity(130);
-        for i in 1..=130 {
-            mem_ver_list.push(json!(format!("{i}_0")));
+    /// Apply an `ArchivedChatListSynced` event (`items: None` only advances `version`).
+    pub fn apply_synced_list(
+        &mut self,
+        items: Option<Vec<ArchivedChatItem>>,
+        version: i64,
+    ) -> bool {
+        if !should_apply_archived_list_snapshot(self.version, version) {
+            return false;
         }
-        let info = json!({
-            "totalMember": 130,
-            "creatorId": "1",
-            "adminIds": ["2"],
-            "memVerList": mem_ver_list
-        });
-        let roster = parse_group_roster_metadata(&info);
-        assert_eq!(roster.member_uids.len(), 130);
+        if let Some(list) = items {
+            self.apply_snapshot_preserving_in_flight(list, version)
+        } else {
+            if version > self.version {
+                self.version = version;
+            }
+            false
+        }
+    }
 
-        let mut chunk_sizes = Vec::new();
-        let mut progress_steps = Vec::new();
-        let mut chunk_idx = 0usize;
-
-        let profiles = resolve_member_profiles_in_chunks(
-            &roster.member_uids,
-            &roster.versioned_uids,
-            GROUP_MEMBER_PROFILE_CHUNK_SIZE,
-            |batch| {
-                chunk_sizes.push(batch.len());
-                let cur = chunk_idx;
-                chunk_idx += 1;
-                async move {
-                    if cur == 1 {
-                        anyhow::bail!("simulated rate limit on chunk 2");
-                    }
-                    let mut map = serde_json::Map::new();
-                    for ver_id in batch {
-                        let uid = ver_id.split('_').next().unwrap_or(&ver_id);
-                        map.insert(
-                            format!("{uid}_0"),
-                            json!({
-                                "displayName": format!("Thành viên {uid}"),
-                                "avatar": format!("//ava.test/{uid}.jpg")
-                            }),
-                        );
-                    }
-                    Ok(map)
+    /// Reconcile an `ArchivedThreadUpdated` completion, keeping `ack_version` separate from
+    /// `synced_snapshot`'s own `(items, snapshot_version)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_thread_updated(
+        &mut self,
+        thread_id: &str,
+        is_group: bool,
+        archived: bool,
+        previous_archived: bool,
+        op_seq: u64,
+        ack_version: i64,
+        synced_snapshot: Option<(Vec<ArchivedChatItem>, i64)>,
+        is_ok: bool,
+    ) -> bool {
+        let canonical = canonical_archived_thread_id(thread_id, is_group);
+        let is_latest = self.op_seq.get(&canonical).copied() == Some(op_seq);
+        if !is_ok {
+            if is_latest {
+                let rollback = self
+                    .rollback_baseline
+                    .remove(&canonical)
+                    .unwrap_or(previous_archived);
+                if !canonical.is_empty() {
+                    self.confirmed_seq.insert(canonical, op_seq);
                 }
-            },
-            |processed, total, accumulated| {
-                let resolved_so_far =
-                    build_sidebar_members_from_profiles(&roster, accumulated, false).len();
-                progress_steps.push((processed, total, resolved_so_far));
-            },
-        )
-        .await;
+                return self.set_local(thread_id, is_group, rollback);
+            }
+            return false;
+        }
+        if ack_version > self.version {
+            self.version = ack_version;
+        }
+        let prev_confirmed = self.confirmed_seq.get(&canonical).copied().unwrap_or(0);
+        if is_latest {
+            self.rollback_baseline.remove(&canonical);
+            if !canonical.is_empty() && op_seq > prev_confirmed {
+                self.confirmed_seq.insert(canonical, op_seq);
+            }
+            if let Some((list, snap_ver)) = synced_snapshot {
+                if self.apply_snapshot_preserving_in_flight(list, snap_ver) {
+                    return true;
+                }
+            }
+            self.set_local(thread_id, is_group, archived)
+        } else {
+            if !canonical.is_empty() && op_seq > prev_confirmed {
+                self.confirmed_seq.insert(canonical.clone(), op_seq);
+                if let Some(baseline) = self.rollback_baseline.get_mut(&canonical) {
+                    *baseline = archived;
+                }
+            }
+            if let Some((list, snap_ver)) = synced_snapshot {
+                return self.apply_snapshot_preserving_in_flight(list, snap_ver);
+            }
+            false
+        }
+    }
 
-        assert_eq!(chunk_sizes, vec![50, 50, 30]);
-        assert_eq!(
-            progress_steps,
-            vec![(50, 130, 50), (100, 130, 50), (130, 130, 80)]
-        );
-        assert_eq!(profiles.len(), 80);
+    /// Remove a group after leaving it and clear any pending rollback state for that group.
+    pub fn on_group_left(&mut self, group_id: &str) -> bool {
+        let canonical = canonical_archived_thread_id(group_id, true);
+        if !canonical.is_empty() {
+            self.rollback_baseline.remove(&canonical);
+            self.op_seq.remove(&canonical);
+            self.confirmed_seq.remove(&canonical);
+        }
+        self.set_local(group_id, true, false)
+    }
 
-        let final_members = build_sidebar_members_from_profiles(&roster, &profiles, true);
-        assert_eq!(final_members.len(), 130);
-        assert_eq!(final_members[0].id, "1");
-        assert_eq!(final_members[0].role, "creator");
-        assert_eq!(final_members[0].name, "Thành viên 1");
-        assert_eq!(
-            final_members[0].avatar.as_deref(),
-            Some("https://ava.test/1.jpg")
+    /// Reset all per-account archived membership state across account switches or sign-out.
+    pub fn reset(&mut self) {
+        self.archived_threads.clear();
+        self.version = 0;
+        self.op_seq.clear();
+        self.confirmed_seq.clear();
+        self.rollback_baseline.clear();
+    }
+}
+
+/// Outcome of validating a resync snapshot fetched after `needSync`/`needResync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchivedResyncEval {
+    Apply {
+        items: Vec<ArchivedChatItem>,
+        snapshot_version: i64,
+    },
+    StillPending,
+}
+
+/// Validate a resync snapshot against `required_version` using the snapshot's own version.
+pub fn evaluate_archived_resync_snapshot(
+    required_version: i64,
+    snap: ArchivedChatListSnapshot,
+) -> ArchivedResyncEval {
+    match snap.items {
+        Some(items) if should_apply_archived_list_snapshot(required_version, snap.version) => {
+            ArchivedResyncEval::Apply {
+                items,
+                snapshot_version: snap.version,
+            }
+        }
+        _ => ArchivedResyncEval::StillPending,
+    }
+}
+
+/// Return whether a background archived-list sync response should advance state and notify GUI.
+///
+/// Suppresses itemless responses while a resync is pending so GUI's snapshot version cannot
+/// advance ahead of the worker's `ARCHIVED_CHAT_VERSION` and reject a subsequent item-bearing
+/// resync snapshot that satisfies `pending_resync_version`.
+pub fn should_emit_archived_list_sync(
+    current_version: i64,
+    pending_resync_version: Option<i64>,
+    incoming_version: i64,
+    has_items: bool,
+) -> bool {
+    if !has_items && pending_resync_version.is_some() {
+        return false;
+    }
+    let min_ver = current_version.max(pending_resync_version.unwrap_or(0));
+    should_apply_archived_list_snapshot(min_ver, incoming_version)
+}
+
+/// Tracks an unfinished server-requested archived-list resync across coalesced retries
+/// and account activation changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArchivedResyncState {
+    pending_min_version: Option<i64>,
+    activation_gen: u64,
+    active_retry_id: Option<u64>,
+    next_retry_id: u64,
+}
+
+impl ArchivedResyncState {
+    pub const fn new() -> Self {
+        Self {
+            pending_min_version: None,
+            activation_gen: 0,
+            active_retry_id: None,
+            next_retry_id: 0,
+        }
+    }
+
+    /// Record a pending resync requirement for `activation_gen` without spawning a retry loop.
+    pub fn record_pending(&mut self, required_version: i64, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
+        if self.activation_gen != activation_gen {
+            self.pending_min_version = None;
+            self.active_retry_id = None;
+            self.activation_gen = activation_gen;
+        }
+        let req = required_version.max(0);
+        self.pending_min_version = Some(
+            self.pending_min_version
+                .map_or(req, |existing| existing.max(req)),
         );
-        assert_eq!(final_members[1].id, "2");
-        assert_eq!(final_members[1].role, "admin");
-        // Chunk 2 UIDs were skipped on error, so final list preserves them with fallback label
-        assert!(final_members.iter().any(|m| m.name == "Thành viên"));
+    }
+
+    /// Mark a resync as pending for `activation_gen` at `required_version`.
+    ///
+    /// Returns `Some(retry_id)` when the caller should spawn a coalesced retry loop, or `None`
+    /// when an active retry loop is already running for this activation or `activation_gen` is stale.
+    pub fn mark_pending(&mut self, required_version: i64, activation_gen: u64) -> Option<u64> {
+        if activation_gen < self.activation_gen {
+            return None;
+        }
+        self.record_pending(required_version, activation_gen);
+        if self.active_retry_id.is_none() {
+            self.next_retry_id = self.next_retry_id.wrapping_add(1).max(1);
+            let retry_id = self.next_retry_id;
+            self.active_retry_id = Some(retry_id);
+            Some(retry_id)
+        } else {
+            None
+        }
+    }
+
+    /// Return the required minimum snapshot version if a resync is pending for `activation_gen`.
+    pub fn pending_version(&self, activation_gen: u64) -> Option<i64> {
+        (self.activation_gen == activation_gen)
+            .then_some(self.pending_min_version)
+            .flatten()
+    }
+
+    /// Return the active retry loop token if one is running for `activation_gen`.
+    pub fn active_retry_id(&self, activation_gen: u64) -> Option<u64> {
+        (self.activation_gen == activation_gen)
+            .then_some(self.active_retry_id)
+            .flatten()
+    }
+
+    /// Clear the pending resync when an item-bearing snapshot satisfies the pending version.
+    ///
+    /// Preserves `active_retry_id` ownership so an uncancelled sleeping loop cannot collide
+    /// with a newly spawned retry; callers that abort the active task should also call
+    /// [`Self::cancel_active_retry`].
+    pub fn complete_with_snapshot(
+        &mut self,
+        activation_gen: u64,
+        snapshot_version: i64,
+        has_items: bool,
+    ) -> bool {
+        if self.activation_gen != activation_gen {
+            return false;
+        }
+        match self.pending_min_version {
+            Some(required) => {
+                if has_items && should_apply_archived_list_snapshot(required, snapshot_version) {
+                    self.pending_min_version = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+
+    /// Release the active retry slot after the caller has cancelled the running retry task.
+    pub fn cancel_active_retry(&mut self, activation_gen: u64) {
+        if self.activation_gen == activation_gen {
+            self.active_retry_id = None;
+        }
+    }
+
+    /// Mark the coalesced retry loop `retry_id` as stopped while preserving any unsatisfied
+    /// pending version. Ignores stale completions from superseded retry loops.
+    pub fn finish_retry_loop(&mut self, activation_gen: u64, retry_id: u64) -> bool {
+        if self.activation_gen == activation_gen && self.active_retry_id == Some(retry_id) {
+            self.active_retry_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel any pending resync and retry loop when the active account activation changes.
+    pub fn reset_for_activation(&mut self, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
+        self.pending_min_version = None;
+        self.active_retry_id = None;
+        self.activation_gen = activation_gen;
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_attachment_file_name_strips_trailing_size_suffix() {
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"),
+                "[Tập tin] Flight Booking CTA Preference Test Report.pdf",
+                "https://cdn.example.com/renewMedia?foo=1",
+            ),
+            "Flight Booking CTA Preference Test Report.pdf"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("4B-Trees2.ppt (1.4 MB)"),
+                "[Tập tin] 4B-Trees2.ppt",
+                "https://cdn.example.com/file.ppt",
+            ),
+            "4B-Trees2.ppt"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                None,
+                "[Tập tin] tiny.txt (512 B)",
+                "https://cdn.example.com/renewMedia",
+            ),
+            "tiny.txt"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("archive.tar.gz (2.0 GB)"),
+                "",
+                "",
+            ),
+            "archive.tar.gz"
+        );
+    }
+
+    #[test]
+    fn resolve_attachment_file_name_keeps_legitimate_parentheses() {
+        assert_eq!(
+            resolve_attachment_file_name(Some("report (final).pdf"), "", ""),
+            "report (final).pdf"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("photo (2).jpg"), "", ""),
+            "photo (2).jpg"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("report.pdf (copy)"), "", ""),
+            "report.pdf (copy)"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("Tin nhắn thoại (00:15)"), "", ""),
+            "Tin nhắn thoại (00_15)"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("Hình ảnh (1200×800 · 1.2 MB)"), "", ""),
+            "Hình ảnh (1200×800 · 1.2 MB)"
+        );
+    }
+
+    #[test]
+    fn attachment_file_extension_handles_size_suffix_and_edge_cases() {
+        assert_eq!(
+            attachment_file_extension("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"),
+            "pdf"
+        );
+        assert_eq!(attachment_file_extension("4B-Trees2.ppt (1.4 MB)"), "ppt");
+        assert_eq!(attachment_file_extension("tiny.TXT (512 B)"), "txt");
+        assert_eq!(attachment_file_extension("report (final).pdf"), "pdf");
+        assert_eq!(attachment_file_extension("pdf"), "");
+        assert_eq!(attachment_file_extension("README"), "");
+        assert_eq!(attachment_file_extension(".gitignore"), "");
+        assert_eq!(attachment_file_extension("file."), "");
     }
 }

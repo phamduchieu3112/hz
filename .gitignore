@@ -14,6 +14,7 @@ accounts/*_threads.json
 threads_cache.json
 threads_cache*.json
 app_settings.json
+app_lock.json
 theme.json
 custom_stickers.json
 autoreply_rules.json
@@ -38,6 +39,8 @@ sync_identity.json
 # Phone dumps, private UI screenshots & screen captures
 phone_*.png
 *.xml
+dtc_*.png
+dtc_*.json
 phone_ui.xml
 
 # Test lab artifacts, dumps & extracted databases
@@ -51,6 +54,9 @@ test_lab/*.bin
 test_lab/*.html
 
 # Media and packet capture caches
+/cache/
+/media/
+/hz.lock
 stickers_cache/
 dump/
 qr.png
@@ -63,6 +69,7 @@ call_trace.log
 graphify-out/
 /book/
 book/
+docs/superpowers/
 
 # Local agent tooling & skill kit (machine-specific, symlinked paths)
 .claude/
@@ -82,9 +89,6 @@ skills-lock.json
 src.bak*
 *.zip
 .env
-.tmp_issues/
-MASTER_BUG_ANALYSIS_PROMPT.md
-bug_analysis_report.md
 
 # Python bytecode
 __pycache__/

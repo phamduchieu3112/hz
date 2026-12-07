@@ -120,9 +120,7 @@ fn write_res_header(buf: &mut Vec<u8>, data_size: u32, res_type: u16, res_name: 
 
 #[cfg(target_os = "windows")]
 fn align4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
+    buf.resize(buf.len().next_multiple_of(4), 0);
 }
 
 #[cfg(target_os = "windows")]
@@ -194,12 +192,12 @@ fn build_vs_version_info(pkg_ver: &str) -> Vec<u8> {
     let ver_quad = format!("{major}.{minor}.{patch}.{build}");
     let string_pairs = [
         ("CompanyName", "pdhieuuu"),
-        ("FileDescription", "Hz (Hiếu's Zalo) - Native Rust Zalo Desktop Client"),
+        ("FileDescription", "Gia Lô - Native Rust Zalo Desktop Client"),
         ("FileVersion", ver_quad.as_str()),
         ("InternalName", "hz.exe"),
         ("LegalCopyright", "Copyright (c) 2026 Phạm Đức Hiếu"),
         ("OriginalFilename", "hz.exe"),
-        ("ProductName", "Hz (Hiếu's Zalo)"),
+        ("ProductName", "Gia Lô"),
         ("ProductVersion", pkg_ver),
     ];
 
@@ -234,11 +232,16 @@ fn build_windows_manifest(pkg_ver: &str) -> String {
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
+    let architecture = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "amd64",
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="hieu.hz" version="{major}.{minor}.{patch}.0" processorArchitecture="amd64"/>
-  <description>Hz (Hiếu's Zalo) - Native Rust Zalo Desktop Client</description>
+  <assemblyIdentity type="win32" name="hieu.hz" version="{major}.{minor}.{patch}.0" processorArchitecture="{architecture}"/>
+  <description>Gia Lô - Native Rust Zalo Desktop Client</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -1,207 +1,124 @@
-<div align="center">
+# Gia Lô
 
-# ⚡ Hz (Hiếu's Zalo)
+**[Tiếng Việt](README.vi.md)** · **[English](docs/i18n/README_EN.md)** · **[한국어](docs/i18n/README_KO.md)** · **[日本語](docs/i18n/README_JA.md)** · **[简体中文](docs/i18n/README_ZH.md)**
 
-🌐 **English** | [Tiếng Việt](./README.vi.md)
+[![Release](https://img.shields.io/github/v/release/phamduchieu3112/hz?label=release)](https://github.com/phamduchieu3112/hz/releases)
+[![CI & Release](https://github.com/phamduchieu3112/hz/actions/workflows/ci-release.yml/badge.svg)](https://github.com/phamduchieu3112/hz/actions/workflows/ci-release.yml)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)](https://github.com/phamduchieu3112/hz/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-[![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![egui](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-4F46E5?style=flat-square&logo=rust&logoColor=white)](https://github.com/emilk/egui)
-[![ratatui](https://img.shields.io/badge/TUI-ratatui-059669?style=flat-square&logo=gnubash&logoColor=white)](https://ratatui.rs/)
-[![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Version](https://img.shields.io/badge/Version-0.1.3-2563EB?style=flat-square)](https://github.com/phamduchieu3112/hz)
-[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-64748B?style=flat-square)](#license)
+Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối trực tiếp API & WebSocket của Zalo Web/PC — **không Electron, không Chromium, không Node.js**.
 
-</div>
+- **Tải nhanh:** [Website](https://phamduchieu.site/) · [GitHub Releases](https://github.com/phamduchieu3112/hz/releases) · [Hướng dẫn cài đặt](docs/CAI_DAT.md)
+- **Tra cứu trước khi mở Issue:** [Tính năng & giới hạn](docs/TINH_NANG.md) · [Lỗi đã biết](docs/DA_BIET.md) · [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md)
 
-> Native Rust Zalo desktop & terminal client (`egui` GUI & `ratatui` TUI) with local SQLite message storage, REST/MCP automation, and zero Electron or Node.js overhead.
+![Cảnh báo miễn trừ trách nhiệm & sở hữu trí tuệ](docs/assets/warning-vi.svg)
 
-<!-- Add screenshot here -->
-<!-- ![Hz Desktop GUI](./docs/screenshot.png) -->
+> [!CAUTION]
+> **Miễn trừ trách nhiệm:** Dự án chỉ phục vụ học tập & nghiên cứu tương thích giao thức (*Educational & Interoperability Research Only*), **hoàn toàn phi thương mại** (không thu phí, không quảng cáo, không thu thập dữ liệu) và **không liên kết với VNG / Zalo**. Xem [thông tin liên hệ](#liên-hệ).
+
+![Gia Lô](docs/assets/app_icon_512.png)
 
 ---
 
-## 📌 Overview
+## Có gì mới trong v0.1.5
 
-| Field | Details |
+v0.1.5 tái cấu trúc phần lớn ứng dụng, từ giao diện desktop và terminal đến đồng bộ lịch sử, quản lý tài khoản, lưu trữ và cập nhật. Bản này giảm công việc lặp khi đồng bộ và bắt buộc xác minh SHA-256 trước khi cài bản cập nhật.
+
+Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.5](CHANGELOG.md#015---2026-12-01).
+
+## ⚡ Hiệu năng thực tế (`v0.1.4`)
+
+| Chỉ số (Windows 11, `--release`) | Zalo PC (Electron) | Gia Lô (Rust Native) |
+| :--- | :--- | :--- |
+| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~156 MB** *(Private: ~62 – 80 MB, tiết kiệm >91%)* |
+| **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
+| **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
+| **Khởi động cửa sổ** | 2,5 – 4,0 giây | **~0,04 – 0,15 giây** |
+| **Phụ thuộc runtime** | Chromium + Node.js | **Thuần native** (`ffmpeg` tùy chọn khi gọi video) |
+
+---
+
+## ✨ Tính năng nổi bật
+
+- **Nhắn tin & Media thời gian thực:** Chat 1-1, Nhóm, Cloud của tôi, trả lời trích dẫn, chuyển tiếp, thả cảm xúc (`❤️` hover nhanh), ghim, thu hồi, bình chọn nhóm (Polls), `@mention` chuẩn UTF-16, dán ảnh `Ctrl+V`, gợi ý sticker tiếng Việt và xem trực tiếp PDF/Word/Excel/PPT/CSV.
+- **Đồng bộ lịch sử Dual Sync:** Tự động thử iOS Sync V2 (Wasmtime `libzproto_wasm`) và chuyển sang Android Sync V1 (RSA-2048 + AES-256 + LZMA2) nếu cần.
+- **Quản lý dữ liệu 3 tầng & Đa tài khoản:** Lưu trữ SQLite WAL tách biệt theo từng tài khoản (`accounts/<uin>_history.db`), phân tách dung lượng **Media / Bộ nhớ đệm / Hệ thống**, dọn dẹp nhanh và đổi thư mục lưu trữ.
+- **Khóa PIN 4 số & Khay hệ thống:** Đặt PIN khóa nhanh (`Ctrl+L`), tự khóa khi máy rảnh/ngủ, ẩn nội dung thông báo; hỗ trợ System Tray trên Windows & Linux.
+- **Gọi thoại & Video 1-1 thuần Rust:** Báo hiệu cuộc gọi, bắt tay ZRTP, âm thanh `cpal` + `opus` và video H.264 RTP/RTCP không cần `ZaloCall.exe`.
+- **GUI + TUI + Tự động hóa:** Giao diện desktop `egui` (Dark/Light) hoặc terminal `ratatui`, tích hợp Local REST/MCP Server, kịch bản Rhai, hẹn giờ gửi tin và cầu nối 2 chiều Telegram ↔ Zalo.
+
+---
+
+## 📥 Cài đặt & Sử dụng nhanh
+
+Tải gói dựng sẵn mới nhất tại **[GitHub Releases](https://github.com/phamduchieu3112/hz/releases)** (xem kiểm tra SHA-256 chi tiết ở [`docs/CAI_DAT.md`](docs/CAI_DAT.md)):
+
+| Hệ điều hành | Gói phát hành | Cách dùng |
+| :--- | :--- | :--- |
+| **Windows** | Bộ cài `.exe` / Portable `.exe` | Chạy bộ cài hoặc mở trực tiếp `hz.exe` |
+| **macOS** | `.dmg` (`arm64`, `x86_64`, Universal) | Mở `.dmg`, kéo `Gia Lô.app` vào `/Applications` |
+| **Linux** | `.deb` (chuẩn & glibc 2.31), `.rpm`, `.AppImage`, `.tar.gz` | Cài qua `apt`/`dnf` hoặc `chmod +x` rồi chạy `.AppImage` |
+
+### Lệnh CLI thường dùng
+
+| Lệnh | Chức năng |
 | :--- | :--- |
-| **Application** | **Hz** (`Hiếu's Zalo`) `v0.1.3` |
-| **Interfaces** | Native GUI (`eframe` / `egui` `0.29`) · Terminal UI (`ratatui` `0.29`) · Headless CLI / API / MCP |
-| **Storage** | Local per-account SQLite (`rusqlite` `0.32` bundled) · Offline history & full-text search |
-| **Networking** | `tokio` `1` · `reqwest` `0.12` (`rustls-tls`) · `tokio-tungstenite` `0.24` · HTTP/SOCKS proxy support |
-| **Media & Calls** | `cpal` · `opus` · `rusty_mp3` · `image` · Optional `ffmpeg` for H.264 video calls |
-| **Automation** | Local REST API · MCP JSON-RPC 2.0 (`stdio` & HTTP) · Auto-reply · Scheduler · Rhai scripts · Telegram bridge |
-| **License** | Dual-licensed under `MIT` or `Apache-2.0` |
+| `hz --gui` | Mở giao diện đồ họa desktop *(mặc định)* |
+| `hz --tui --qr` | Mở giao diện Terminal (TUI) kèm mã QR đăng nhập |
+| `hz --data-dir <PATH> --gui` | Chỉ định thư mục riêng lưu session, DB, media & cache |
+| `hz --gui --dev` | Bật thêm khay chẩn đoán mạng (Dev Inspector) |
+| `hz --logout` | Đăng xuất và xóa phiên lưu cục bộ |
 
----
+<details>
+<summary><b>🛠️ Tự biên dịch từ mã nguồn (Windows / Linux / macOS) — Nhấn để mở</b></summary>
 
-## ✨ Key Features
+Yêu cầu: **Rust stable**, **CMake 3.15+**, trình biên dịch C/C++ (để biên dịch tĩnh `libopus` & `sqlite3`), và `ffmpeg` trong `PATH` *(tùy chọn cho gọi video)*. Với CMake 4.x, đặt `CMAKE_POLICY_VERSION_MINIMUM=3.5`.
 
-- **Native Performance:** Pure Rust desktop GUI (`egui` + `glow`) and keyboard-driven TUI (`ratatui`) — lightweight memory footprint with no Electron or Node.js runtime.
-- **Session & Multi-Account Support:** QR code and password login, persistent sessions, multi-account snapshots, plus `--profile` and `--data-dir` isolation.
-- **Local History & Sync:** Per-account SQLite storage with Dual Sync V2/V1, offline browsing (`--offline`), fast local search, and conversation export.
-- **Rich Messaging & Media:** Direct & group chats, `@mention` user tagging (autocomplete + UTF-16 `mentionInfo`), message pinning & top banner, 24h message recall, reactions, stickers, polls, document previews (`PDF`, Excel/Office, images, video), safe file upload & forwarding, group leave/disband management, social feed, and voice/video calls.
-- **Documentation:** See [Features (VI)](./docs/TINH_NANG.md) and [Known Issues (VI)](./docs/DA_BIET.md).
-- **Automation & AI Integration:**
-  - **Local REST API & MCP Server** (`--api-port` / `--mcp`) for Claude Desktop, Cursor, or custom scripts.
-  - **Scheduled Messages & Auto-Reply Rules** stored locally.
-  - **LLM & Per-Thread Agent** (`--agent`) supporting OpenAI-compatible endpoints and local Ollama.
-  - **Telegram ↔ Zalo Bridge** (`--tg-bridge`) with quota-managed local transfer buffer.
+```bash
+# Linux (Ubuntu/Debian cài phụ thuộc trước):
+# sudo apt install -y build-essential cmake pkg-config libasound2-dev libxcb-render0-dev \
+#   libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev zenity xclip wl-clipboard ffmpeg
 
----
-
-## 🏗️ Project Structure
-
-```text
-hz/
-├── .cargo/config.toml         # Build env defaults (CMAKE_POLICY_VERSION_MINIMUM)
-├── Cargo.toml                 # Crate manifest, dependencies & binaries
-├── build.rs                   # Platform build script & Windows icon embedding
-├── vendor/egui-winit/         # Patched egui-winit integration
-└── src/
-    ├── main.rs                # Entry point (GUI, TUI, MCP, REST API, Agent, Bridge)
-    ├── lib.rs                 # Core library exports (`zalo_rust`)
-    ├── gui.rs & src/gui/      # Native egui desktop UI (workspace, messages, modals, theme, tray, worker)
-    ├── tui.rs & ui.rs         # Terminal interface (ratatui + crossterm)
-    ├── chat.rs, feed.rs, poll.rs, reactions.rs, unread.rs
-    │                          # Zalo messaging, feed, polls, reactions & read state
-    ├── auth.rs, login.rs, qr.rs, session.rs, crypto.rs, param_cipher.rs, zproto_host.rs
-    │                          # Authentication, session lifecycle & protocol encryption
-    ├── store.rs, history_sync.rs, data_dir.rs, account_manager.rs
-    │                          # SQLite persistence, Dual Sync V2/V1 & multi-account data dirs
-    ├── call.rs, audio.rs, media.rs, doc_preview.rs
-    │                          # VoIP/video calling, audio codecs, media cache & document previews
-    ├── api_mcp.rs, agent.rs, llm.rs, scheduler.rs, thread_script.rs, tg_bridge.rs
-    │                          # Local REST API, MCP server, LLM agent, scheduler, Rhai & Telegram bridge
-    ├── assets/                # App icons, bundled fonts (BeVietnamPro, OpenSans, NotoEmoji, Lucide), stickers
-    └── bin/                   # Diagnostic & probe utilities (`compare`, `probe_media`, `call_probe`, etc.)
+git clone https://github.com/phamduchieu3112/hz.git
+cd hz
+CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin hz
 ```
 
+Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build --release --locked --bin hz` → đầu ra `target\release\hz.exe`.
+</details>
+
 ---
 
-## 🚀 Prerequisites & Build
+## 🔒 Bảo mật & Quyền riêng tư
 
-### Prerequisites
+![Cảnh báo bảo mật dữ liệu & khóa phiên](docs/assets/security-vi.svg)
 
-| Requirement | Details |
+> [!CAUTION]
+> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` chứa `zpw_sek`, `zpw_enk` và IMEI cho phép truy cập thẳng tài khoản mà không cần đăng nhập lại. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
+> - **Dữ liệu hoàn toàn cục bộ:** Mặc định ứng dụng chỉ kết nối trực tiếp máy chủ Zalo chính thức (giống `chat.zalo.me`). Nội dung chat chỉ đi tới bên thứ ba khi chính bạn bật **Trợ lý AI** (endpoint LLM tự chọn) hoặc **Cầu nối Telegram ↔ Zalo**.
+
+---
+
+## 📚 Tài liệu dự án
+
+| Tài liệu | Nội dung |
 | :--- | :--- |
-| **Rust Toolchain** | `rustc >= 1.75` and `cargo` |
-| **Windows Build Tools** | Visual Studio C++ Build Tools (MSVC `x86/x64`) & CMake |
-| **Optional** | `ffmpeg` on `PATH` for H.264 video calls |
-
-> **Note:** `.cargo/config.toml` already sets `CMAKE_POLICY_VERSION_MINIMUM = "3.5"` for compatibility with CMake `>= 4.0`.
-
-### Build & Run
-
-```powershell
-# Build release binary (target\release\hz.exe on Windows, target/release/hz on Linux/macOS)
-cargo build --release --bin hz
-
-# Run Native GUI (default)
-.\target\release\hz.exe
-
-# Run Terminal UI (TUI) with QR login
-.\target\release\hz.exe --tui --qr
-
-# Run headless local REST API + MCP HTTP server
-.\target\release\hz.exe --api-port 17890 --api-only
-
-# Run MCP JSON-RPC 2.0 server over stdio
-.\target\release\hz.exe --mcp
-```
+| [Tính năng & giới hạn](docs/TINH_NANG.md) | Trạng thái hoạt động thực tế của từng tính năng |
+| [Hướng dẫn cài đặt](docs/CAI_DAT.md) · [Sử dụng](docs/HUONG_DAN_SU_DUNG.md) | Cài đặt đa nền tảng, kiểm tra SHA-256, phím tắt & cờ CLI |
+| [Kiến trúc hệ thống](docs/KIEN_TRUC_HE_THONG.md) · [Giao thức](docs/GIAO_THUC_ZALO.md) | Thiết kế UI/Worker, SQLite WAL, `ParamCipher v2` & `signkey` |
+| [Xử lý sự cố](docs/KHAC_PHUC_SU_CO.md) · [Cầu nối Telegram](docs/CAU_TELEGRAM_ZALO.md) | Bảng mã lỗi Zalo thường gặp & thiết lập đồng bộ Telegram |
+| [AGENTS.md](AGENTS.md) · [SESSION_SECURITY.md](SESSION_SECURITY.md) | Quy chuẩn bảo mật, đóng góp mã nguồn & cổng kiểm tra tự động |
 
 ---
 
-## ⌨️ CLI Options
+## Liên hệ
 
-| Flag | Description |
-| :--- | :--- |
-| `--gui` / `--tui` | Launch native `egui` GUI (default) or `ratatui` TUI |
-| `--qr` | Sign in via QR code (TUI/CLI mode) |
-| `--phone <NUM> --pass <PW> [--iso VN]` | Sign in via phone number and password |
-| `--offline` | Start with local SQLite history without connecting to Zalo servers |
-| `--logout` | Clear saved `session.json` and `threads_cache.json` |
-| `--data-dir <PATH>` / `--profile <NAME>` | Use a custom data directory or isolated named profile |
-| `--print-data-dir` | Print the resolved data directory path and exit |
-| `--proxy <URL>` | Route session traffic through an HTTP/SOCKS proxy |
-| `--api-port <PORT>` / `--api-only` | Start local REST + MCP HTTP server (default port `17890`) |
-| `--mcp` | Run MCP JSON-RPC 2.0 server over `stdio` (optionally scoped with `--thread <ID>`) |
-| `--agent --thread <ID>` | Run autonomous per-thread LLM agent (`--agent-send` to send, `--agent-poll <SECS>`) |
-| `--auth status\|set <KEY>\|clear` | Inspect or manage the LLM API key in OS keychain |
-| `--tg-bridge --tg-map "<MAP>"` | Bridge Telegram chats/topics to Zalo threads (`--tg-owner`, `--bridge-quota-gb`, `--media`, `--dry-run`) |
-| `--dev` / `-v` | Enable verbose logging and protocol diagnostics |
-| `--check-update` / `--version` | Check GitHub Releases or print current version |
+Gia Lô tương thích với Zalo. Các tài nguyên của bên thứ ba, gồm bộ sticker thử nghiệm, thuộc về chủ sở hữu tương ứng.
 
----
+Phạm Đức Hiếu (pdhieuuu) · [Website](https://phamduchieu.site/) · [Email](mailto:phamduchieu.robotics@gmail.com)
 
-## ⚙️ Environment Variables & Data Storage
+## 📜 Giấy phép
 
-### Environment Variables
-
-| Variable | Purpose |
-| :--- | :--- |
-| `HZ_API_PORT` | Default port for local REST & MCP HTTP server (fallback: `17890`) |
-| `HZ_API_TOKEN` | Optional bearer/header token to protect local REST & MCP HTTP endpoints |
-| `HZ_API_KEY` | LLM API key override (takes precedence over settings & keychain) |
-| `HZ_BASE_URL` | OpenAI-compatible LLM base URL override |
-| `HZ_MODEL` | LLM model ID override |
-| `OLLAMA_MODEL` | Default local Ollama model when using local fallback (default: `llama3.1`) |
-| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token for `--tg-bridge` mode |
-| `HZ_ZPROTO_WASM` | Custom path to `libzproto` WASM module |
-| `HZ_BOARD_TRACE` | Set to `1` to write group board call diagnostics to `board_trace.log` |
-
-### Default Data Locations
-
-| Platform | Default Storage Path |
-| :--- | :--- |
-| **Windows** | Current working directory (or path specified via `--data-dir` / `--profile`) |
-| **macOS** | `~/Library/Application Support/hz` |
-| **Linux** | `$XDG_DATA_HOME/hz` (fallback: `~/.local/share/hz`) |
-
----
-
-## 🔌 Local REST API & MCP
-
-When launched with `--api-port 17890`, Hz exposes a local-only HTTP server on `127.0.0.1`:
-
-| Method & Endpoint | Description |
-| :--- | :--- |
-| `GET /api/v1/status` | Service health and active session status |
-| `GET /api/v1/threads` | List cached conversations |
-| `GET /api/v1/threads/{id}/messages` | Read message history for a thread |
-| `GET /api/v1/search?q=<keyword>` | Search local SQLite message history |
-| `POST /api/v1/messages/send` | Send a message to a conversation |
-| `POST /api/v1/messages/schedule` | Schedule a message for later delivery |
-| `GET /api/v1/scheduled` · `DELETE /api/v1/scheduled/{id}` | List or cancel scheduled messages |
-| `GET /api/v1/autoreply` · `POST /api/v1/autoreply` | View or update auto-reply rules |
-| `GET /api/v1/export` | Export conversation data |
-| `POST /api/v1/mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 endpoint |
-
----
-
-## 🛡️ Security & Privacy
-
-- All session credentials (`session.json`, `accounts/`), local databases (`*.db`), keys (`sync_v2_keys.json`), and user settings (`app_settings.json`, `autoreply_rules.json`) are stored locally and ignored by `.gitignore`.
-- Sensitive fields (`zpw_sek`, `zpw_enk`, `imei`, proxy credentials, API keys) are redacted in logs.
-- Local REST/MCP HTTP binds strictly to `127.0.0.1` and supports token authentication via `HZ_API_TOKEN`.
-
----
-
-## 🔗 Author & Links
-
-| Info | Details |
-| :--- | :--- |
-| **Author** | Phạm Đức Hiếu (`pdhieuuu`) |
-| **Website** | [phamduchieu.site](https://phamduchieu.site/) |
-| **Repository** | [github.com/phamduchieu3112/hz](https://github.com/phamduchieu3112/hz) |
-| **Email** | [phamduchieu.robotics@gmail.com](mailto:phamduchieu.robotics@gmail.com) |
-| **Discord** | `pdhieuuu` |
-
-[![Website](https://img.shields.io/badge/Website-phamduchieu.site-4F46E5?style=flat-square&logo=googlechrome&logoColor=white)](https://phamduchieu.site/)<br>
-[![Email](https://img.shields.io/badge/Email-phamduchieu.robotics%40gmail.com-D14836?style=flat-square&logo=gmail&logoColor=white)](mailto:phamduchieu.robotics@gmail.com)<br>
-[![Discord](https://img.shields.io/badge/Discord-pdhieuuu-5865F2?style=flat-square&logo=discord&logoColor=white)](#)
-
----
-
-## License
-
-Dual-licensed under **MIT** or **Apache-2.0** at your option.
+Phân phối dưới giấy phép kép **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** cho mục đích học tập và nghiên cứu kỹ thuật hệ thống.

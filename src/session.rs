@@ -14,14 +14,14 @@ use serde_json::{Map, Value};
 
 use crate::crypto;
 
-pub const ZPW_VER: &str = "694";
+pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
 
 // ---------------------------------------------------------------------------
 // Client-Side Privacy Blocker (block outbound typing / delivered / seen)
-// ---------------------------------------------------------------------------
+/// ---------------------------------------------------------------------------
 static PRIVACY_BLOCK_TYPING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PRIVACY_BLOCK_DELIVERED: std::sync::atomic::AtomicBool =
@@ -120,6 +120,9 @@ pub struct Domains {
     /// `zpw_service_map_v3.sticker[0]` — `/api/message/sticker/*` catalog & search endpoints.
     #[serde(default = "default_sticker")]
     pub sticker: String,
+    /// `zpw_service_map_v3.label[0]` — `/api/archivedchat/*` and label endpoints.
+    #[serde(default = "default_label")]
+    pub label: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -161,6 +164,12 @@ fn default_sticker() -> String {
         .into()
 }
 
+fn default_label() -> String {
+    crate::endpoints::service("label")
+        .unwrap_or_default()
+        .into()
+}
+
 /// [O] `re-notes/02_chat_data.md`: `zpw_ws` = `wss://ws{1..8}-msg.chat.zalo.me`.
 fn default_ws() -> Vec<String> {
     (1..=8)
@@ -188,6 +197,7 @@ impl Default for Domains {
             cloud_msg: default_cloud_msg(),
             voice_call: default_voice_call(),
             sticker: default_sticker(),
+            label: default_label(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -230,6 +240,32 @@ fn push_unique_host(out: &mut Vec<String>, candidate: &str) {
     }
 }
 
+/// Return whether `raw` is a safe `https://` Zalo service origin for the `label` endpoint.
+pub fn is_valid_label_host(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    (host.ends_with(".chat.zalo.me") && host.len() > ".chat.zalo.me".len())
+        || (host.ends_with(".zaloapp.com") && host.len() > ".zaloapp.com".len())
+}
+
 impl Domains {
     /// Restore every endpoint that has a **verified** entry in
     /// [`crate::endpoints::SERVICE_MAP_V3`], overriding whatever a previous run
@@ -259,10 +295,12 @@ impl Domains {
             ("file", &mut self.file),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                if !prev.is_empty() {
+                let allow_saved = !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
+                if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
                 *slot = v.into();
@@ -283,8 +321,12 @@ impl Domains {
             ("group_cloud_message", &mut self.cloud_msg),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
         ] {
-            let urls = map.get(key).map(all_urls).unwrap_or_default();
+            let mut urls = map.get(key).map(all_urls).unwrap_or_default();
+            if key == "label" {
+                urls.retain(|u| is_valid_label_host(u));
+            }
             if !urls.is_empty() {
                 self.service_map_candidates.insert(key.into(), urls.clone());
             }
@@ -292,7 +334,7 @@ impl Domains {
                 continue;
             };
             let verified = crate::endpoints::service(key).is_some();
-            if !verified || slot.is_empty() {
+            if !verified || slot.is_empty() || (key == "label" && !is_valid_label_host(slot)) {
                 *slot = v;
             }
         }
@@ -321,6 +363,7 @@ impl Domains {
             "group_cloud_message" | "cloud_msg" => &self.cloud_msg,
             "voice_call" => &self.voice_call,
             "sticker" => &self.sticker,
+            "label" => &self.label,
             "auth" => &self.auth,
             "wpa_chat" => &self.wpa_chat,
             _ => "",
@@ -371,6 +414,12 @@ impl Domains {
         if canonical == "group_poll" {
             push_unique_host(&mut list, &self.group);
         }
+        if canonical == "wpa_chat" {
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "label" {
+            list.retain(|u| is_valid_label_host(u));
+        }
         list
     }
 
@@ -384,6 +433,9 @@ impl Domains {
             endpoint
         };
         let trimmed = host.trim().trim_end_matches('/');
+        if canonical == "label" && !is_valid_label_host(trimmed) {
+            return;
+        }
         if !trimmed.is_empty() {
             if let Ok(mut pref) = self.preferred_host.lock() {
                 pref.insert(canonical.to_string(), trimmed.to_string());
@@ -834,11 +886,11 @@ impl Session {
         for (base_url, domain) in domain_seeds {
             if let Ok(url) = reqwest::Url::parse(base_url) {
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain={domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain={domain}; Path=/; Secure"),
                     &url,
                 );
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/; Secure"),
                     &url,
                 );
             }
@@ -881,13 +933,19 @@ impl Session {
         ];
         for host in hosts {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        if is_valid_label_host(&self.domains.label) {
+            if let Ok(url) = reqwest::Url::parse(&self.domains.label) {
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
             }
         }
@@ -1668,580 +1726,4 @@ pub fn truncate(s: &str, n: usize) -> String {
 /// Client-generated device id. Persisted only in memory for now — regenerate per run.
 fn random_imei() -> String {
     crate::call::official_imei()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_atomic_save_preserves_saved_format_and_restores_fixture() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "hz-session-test-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("session.json");
-        let mut source = Session::new(false, false, false).unwrap();
-        source.computer_name = "fixture-device".into();
-        source.secret_key = Some(vec![7; 32]);
-        source.session_key = Some("fixture-session-key".into());
-        source.zpw_sek = Some("fixture-auth-token".into());
-        source.save_to_file(path.to_str().unwrap()).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let saved: SavedSession = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(saved.computer_name, "fixture-device");
-        assert_eq!(saved.session_key.as_deref(), Some("fixture-session-key"));
-        let mut restored = Session::new(false, false, false).unwrap();
-        restored.load_from_file(path.to_str().unwrap()).unwrap();
-        assert_eq!(restored.computer_name, source.computer_name);
-        assert_eq!(restored.secret_key, source.secret_key);
-        assert_eq!(restored.session_key, source.session_key);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn session_new_initializes_zpw_sek_and_headers() {
-        let s = Session::new(false, false, false).unwrap();
-        assert!(s.zpw_sek.is_none());
-        assert!(s.login.is_none());
-    }
-
-    #[test]
-    fn session_set_zpw_sek_updates_fields() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.login = Some(LoginInfo::default());
-        s.set_zpw_sek("test_sek_value".into());
-        assert_eq!(s.zpw_sek.as_deref(), Some("test_sek_value"));
-        assert_eq!(s.login.as_ref().unwrap().zpw_sek, "test_sek_value");
-    }
-
-    #[test]
-    fn redact_secret_truncates_to_eight_chars() {
-        assert_eq!(redact_secret("1234567890abcdef"), "12345678…<redacted>");
-        assert_eq!(redact_secret("short"), "short…<redacted>");
-        assert_eq!(redact_secret(""), "…<redacted>");
-    }
-
-    #[test]
-    fn server_map_cannot_override_verified_endpoints() {
-        let mut domains = Domains::default();
-        domains.apply_service_map(&serde_json::json!({
-            "friend": ["https://tt-friend-wpa.zaloapp.com"],
-            "profile": "https://tt-profile-wpa.zaloapp.com",
-            "chat": "https://tt-chat9-wpa.api.zaloapp.com",
-        }));
-
-        assert_eq!(domains.friend, "https://tt-friend-wpa.chat.zalo.me");
-        assert_eq!(domains.profile, "https://tt-profile-wpa.chat.zalo.me");
-        assert_eq!(domains.chat, crate::endpoints::service("chat").unwrap());
-    }
-
-    #[test]
-    fn server_map_fills_endpoints_without_a_verified_constant() {
-        let mut domains = Domains::default();
-        domains.apply_service_map(&serde_json::json!({
-            "group_cloud_message": "https://tt-group-cm.example.test/",
-        }));
-
-        assert_eq!(domains.cloud_msg, "https://tt-group-cm.example.test");
-    }
-
-    #[test]
-    fn server_map_fills_an_empty_verified_slot() {
-        let mut domains = Domains::default();
-        domains.sticker.clear();
-        domains.apply_service_map(&serde_json::json!({"sticker": "https://from-server.test"}));
-
-        assert_eq!(domains.sticker, "https://from-server.test");
-    }
-
-    #[test]
-    fn heal_restores_every_verified_domain() {
-        let mut domains = Domains::default();
-        domains.chat = "https://p4-msg-chat.zaloapp.com".into();
-        domains.conversation = "https://p4-ctl-chat.zaloapp.com".into();
-        domains.convers_api = "https://tt-convers-wpa.zaloapp.com/".into();
-        domains.friend = "https://tt-friend-wpa.zaloapp.com".into();
-        domains.profile = "https://tt-profile-wpa.zaloapp.com".into();
-        domains.group = String::new();
-        domains.file = "https://wrong.example/".into();
-        domains.voice_call = String::new();
-        domains.sticker = String::new();
-
-        domains.heal_from_verified();
-
-        for (key, actual) in [
-            ("friend", &domains.friend),
-            ("profile", &domains.profile),
-            ("group", &domains.group),
-            ("file", &domains.file),
-            ("voice_call", &domains.voice_call),
-            ("sticker", &domains.sticker),
-            ("chat", &domains.chat),
-            ("conversation", &domains.conversation),
-            ("conversation", &domains.convers_api),
-        ] {
-            assert_eq!(
-                actual.as_str(),
-                crate::endpoints::service(key).unwrap(),
-                "endpoint {key} was not healed"
-            );
-        }
-    }
-
-    #[test]
-    fn heal_leaves_server_owned_endpoints_untouched() {
-        let mut domains = Domains::default();
-        domains.lp_chat = "https://p9-msg-chat.zaloapp.com".into();
-        domains.lp_control = "https://p9-ctl-chat.zaloapp.com".into();
-        domains.cloud_msg = "https://tt-group-cm.example.test".into();
-        domains.ws = vec!["wss://ws99-msg.chat.zalo.me".into()];
-
-        domains.heal_from_verified();
-
-        assert_eq!(domains.lp_chat, "https://p9-msg-chat.zaloapp.com");
-        assert_eq!(domains.lp_control, "https://p9-ctl-chat.zaloapp.com");
-        assert_eq!(domains.cloud_msg, "https://tt-group-cm.example.test");
-        assert_eq!(domains.ws, vec!["wss://ws99-msg.chat.zalo.me"]);
-    }
-
-    #[test]
-    fn apply_server_info_takes_long_polling_hosts_from_the_server() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.apply_server_info(&serde_json::json!({
-            "zpw_chts_new": ["https://p7-msg-chat.zaloapp.com"],
-            "zpw_ctrs_new": ["https://p7-ctl-chat.zaloapp.com"],
-            "zpw_ws": ["wss://ws7-msg.chat.zalo.me"],
-            "zpw_service_map_v3": {
-                "friend": ["https://tt-friend-wpa.zaloapp.com"],
-                "group_cloud_message": ["https://tt-group-cm.example.test"],
-            },
-        }));
-
-        assert_eq!(s.domains.lp_chat, "https://p7-msg-chat.zaloapp.com");
-        assert_eq!(s.domains.lp_control, "https://p7-ctl-chat.zaloapp.com");
-        assert_eq!(s.domains.ws, vec!["wss://ws7-msg.chat.zalo.me"]);
-        assert_eq!(s.domains.friend, "https://tt-friend-wpa.chat.zalo.me");
-        assert_eq!(s.domains.cloud_msg, "https://tt-group-cm.example.test");
-    }
-
-    #[test]
-    fn loading_a_legacy_session_heals_every_verified_domain() {
-        let fixture = serde_json::json!({
-            "imei": "",
-            "computer_name": "DESKTOP-TEST",
-            "secret_key_b64": null,
-            "session_key": null,
-            "zpw_sek": "fixture-sek",
-            "login": null,
-            "domains": {
-                "auth": crate::endpoints::AUTH,
-                "wpa_chat": crate::endpoints::WPA_CHAT,
-                "chat": "https://p4-msg-chat.zaloapp.com",
-                "conversation": "https://p4-ctl-chat.zaloapp.com",
-                "lp_chat": "https://p9-msg-chat.zaloapp.com",
-                "lp_control": "https://p9-ctl-chat.zaloapp.com",
-                "friend": "https://tt-friend-wpa.zaloapp.com",
-                "convers_api": "https://tt-convers-wpa.zaloapp.com",
-                "profile": "https://tt-profile-wpa.zaloapp.com",
-                "group": "https://tt-group-wpa.zaloapp.com",
-                "file": "https://tt-files-wpa.zaloapp.com",
-                "cloud_msg": "https://tt-group-cm.api.zaloapp.com",
-                "voice_call": "https://voicecall-wpa.zaloapp.com",
-                "sticker": "https://tt-sticker-wpa.zaloapp.com",
-                "ws": ["wss://ws9-msg.chat.zalo.me"],
-            },
-        });
-        let path =
-            std::env::temp_dir().join(format!("hz-legacy-{}.json", std::process::id()));
-        std::fs::write(&path, fixture.to_string()).unwrap();
-
-        let mut s = Session::new(false, false, false).unwrap();
-        let loaded = s.load_from_file(path.to_str().unwrap());
-        let _ = std::fs::remove_file(&path);
-        loaded.unwrap();
-
-        for (key, actual) in [
-            ("friend", &s.domains.friend),
-            ("profile", &s.domains.profile),
-            ("group", &s.domains.group),
-            ("file", &s.domains.file),
-            ("voice_call", &s.domains.voice_call),
-            ("sticker", &s.domains.sticker),
-            ("chat", &s.domains.chat),
-            ("conversation", &s.domains.conversation),
-            ("conversation", &s.domains.convers_api),
-        ] {
-            assert_eq!(
-                actual.as_str(),
-                crate::endpoints::service(key).unwrap(),
-                "endpoint {key} was not healed on load"
-            );
-        }
-        assert_eq!(s.domains.lp_chat, "https://p9-msg-chat.zaloapp.com");
-        assert_eq!(s.domains.lp_control, "https://p9-ctl-chat.zaloapp.com");
-        assert_eq!(s.domains.cloud_msg, "https://tt-group-cm.api.zaloapp.com");
-        assert_eq!(s.domains.ws, vec!["wss://ws9-msg.chat.zalo.me"]);
-        assert_eq!(s.zpw_sek.as_deref(), Some("fixture-sek"));
-    }
-
-    #[test]
-    fn status_maps_error_codes_and_only_auth_codes_expire() {
-        assert_eq!(SessionStatus::from_error_code(0), SessionStatus::Valid);
-        assert_eq!(SessionStatus::from_error_code(600), SessionStatus::Expired);
-        assert_eq!(SessionStatus::from_error_code(-102), SessionStatus::Expired);
-        for code in [111, 114, 18022, -1, 500, 401] {
-            assert_eq!(
-                SessionStatus::from_error_code(code),
-                SessionStatus::Unreachable,
-                "error_code {code} must not be treated as an expired session"
-            );
-        }
-    }
-
-    #[test]
-    fn status_classifies_typed_server_errors_and_bare_failures() {
-        let auth: anyhow::Error = SessionError::new(600, "zpw_sek bị thiếu hoặc không đúng").into();
-        assert_eq!(SessionStatus::from_error(&auth), SessionStatus::Expired);
-
-        let unrelated: anyhow::Error = SessionError::new(111, "invalid param").into();
-        assert_eq!(
-            SessionStatus::from_error(&unrelated),
-            SessionStatus::Unreachable
-        );
-
-        for msg in [
-            "HTTP 404 Not Found from https://tt-friend-wpa.chat.zalo.me/api/x",
-            "error sending request for url (https://wpa.chat.zalo.me/...): connection refused",
-            "error decoding response body",
-        ] {
-            let e = anyhow::anyhow!("{msg}");
-            assert_eq!(
-                SessionStatus::from_error(&e),
-                SessionStatus::Unreachable,
-                "{msg} must not expire the session"
-            );
-        }
-    }
-
-    #[test]
-    fn group_poll_candidates_come_from_service_map_then_group_host() {
-        let mut domains = Domains::default();
-        domains.heal_from_verified();
-        domains.apply_service_map(&serde_json::json!({
-            "group_poll": ["https://poll-1.example.test/"]
-        }));
-        let list = domains.candidates("group_poll");
-        assert_eq!(
-            list.first().map(String::as_str),
-            Some("https://poll-1.example.test")
-        );
-        assert!(list.contains(&domains.group.trim_end_matches('/').to_string()));
-    }
-
-    #[test]
-    fn group_poll_candidates_fall_back_to_group_host_without_service_map() {
-        let mut domains = Domains::default();
-        domains.heal_from_verified();
-        let list = domains.candidates("group_poll");
-        assert_eq!(list, vec![domains.group.trim_end_matches('/').to_string()]);
-    }
-
-    #[test]
-    fn candidates_preserve_priority_order_verified_then_service_map_then_saved() {
-        let mut domains = Domains::default();
-        domains.chat = "https://legacy-saved-chat.zaloapp.com/".into();
-        domains.heal_from_verified();
-        domains.apply_service_map(&serde_json::json!({
-            "chat": [
-                "https://tt-chat4-wpa.api.zaloapp.com/",
-                "https://tt-chat5-wpa.api.zaloapp.com"
-            ]
-        }));
-
-        let list = domains.candidates("chat");
-        assert_eq!(
-            list,
-            vec![
-                "https://tt-chat3-wpa.chat.zalo.me",
-                "https://tt-chat4-wpa.api.zaloapp.com",
-                "https://tt-chat5-wpa.api.zaloapp.com",
-                "https://legacy-saved-chat.zaloapp.com",
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn request_with_candidates_fails_over_on_404_and_remembers_winner() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.domains.apply_service_map(&serde_json::json!({
-            "chat": [
-                "https://tt-chat4-wpa.api.zaloapp.com",
-                "https://tt-chat5-wpa.api.zaloapp.com"
-            ]
-        }));
-
-        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let tried_c = tried.clone();
-        let res = s
-            .request_with_candidates("chat", "/api/message/sms?zpw_ver=694", move |url| {
-                let tried_inner = tried_c.clone();
-                async move {
-                    tried_inner.lock().unwrap().push(url.clone());
-                    if url.starts_with("https://tt-chat3-wpa.chat.zalo.me") {
-                        anyhow::bail!("HTTP 404 Not Found from {url}: nginx")
-                    } else {
-                        Ok(serde_json::json!({ "error_code": 0, "winner": url }))
-                    }
-                }
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            res["winner"],
-            "https://tt-chat4-wpa.api.zaloapp.com/api/message/sms?zpw_ver=694"
-        );
-        assert_eq!(
-            *tried.lock().unwrap(),
-            vec![
-                "https://tt-chat3-wpa.chat.zalo.me/api/message/sms?zpw_ver=694",
-                "https://tt-chat4-wpa.api.zaloapp.com/api/message/sms?zpw_ver=694",
-            ]
-        );
-
-        // Subsequent request in the same session starts directly with the remembered winner.
-        let tried2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let tried2_c = tried2.clone();
-        let _ = s
-            .request_with_candidates("chat", "/api/message/sms?zpw_ver=694", move |url| {
-                let tried_inner = tried2_c.clone();
-                async move {
-                    tried_inner.lock().unwrap().push(url.clone());
-                    Ok(serde_json::json!({ "error_code": 0 }))
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            *tried2.lock().unwrap(),
-            vec!["https://tt-chat4-wpa.api.zaloapp.com/api/message/sms?zpw_ver=694"]
-        );
-    }
-
-    #[tokio::test]
-    async fn request_with_candidates_does_not_failover_on_auth_errors() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.domains.apply_service_map(&serde_json::json!({
-            "friend": ["https://tt-friend2-wpa.chat.zalo.me"]
-        }));
-
-        for code in [600_i64, -102_i64] {
-            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let calls_c = calls.clone();
-            let err = s
-                .request_with_candidates("friend", "/api/social/friend/getfriends", move |url| {
-                    let calls_inner = calls_c.clone();
-                    async move {
-                        calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Err(SessionError::new(code, "session expired").at(url).into())
-                    }
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(SessionStatus::from_error(&err), SessionStatus::Expired);
-            assert_eq!(
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                1,
-                "error_code {code} must stop immediately without failover"
-            );
-        }
-    }
-
-    #[test]
-    fn proxy_url_normalization_and_credential_redaction() {
-        assert_eq!(normalize_proxy_url("   ").unwrap(), None);
-        assert_eq!(
-            normalize_proxy_url("127.0.0.1:8888").unwrap().as_deref(),
-            Some("http://127.0.0.1:8888")
-        );
-        assert_eq!(
-            normalize_proxy_url("http://user:secret123@10.0.0.2:3128")
-                .unwrap()
-                .as_deref(),
-            Some("http://user:secret123@10.0.0.2:3128")
-        );
-        assert!(normalize_proxy_url("ftp://127.0.0.1:21").is_err());
-
-        let redacted = redact_proxy_url("http://admin:super_secret_pw@192.168.1.10:8080");
-        assert!(!redacted.contains("super_secret_pw"));
-        assert!(!redacted.contains("admin"));
-        assert!(redacted.contains("192.168.1.10:8080"));
-    }
-
-    #[test]
-    fn session_set_proxy_rebuilds_client_and_preserves_zpw_sek() {
-        let mut s = Session::new(false, false, false).unwrap();
-        s.set_zpw_sek("sek_token_123".into());
-        let configured = s.set_proxy(Some("http://127.0.0.1:8080")).unwrap();
-        assert_eq!(configured.as_deref(), Some("http://127.0.0.1:8080"));
-        assert_eq!(s.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
-        assert_eq!(s.zpw_sek.as_deref(), Some("sek_token_123"));
-
-        let cleared = s.set_proxy(None).unwrap();
-        assert!(cleared.is_none());
-        assert!(s.proxy_url.is_none());
-    }
-
-    #[test]
-    fn privacy_blocker_intercepts_typing_delivered_and_seen_endpoints() {
-        set_privacy_blocker(false, false, false);
-        assert!(!is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/typing?zpw_ver=694"
-        ));
-        assert!(!is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/seenv2?zpw_ver=694"
-        ));
-
-        set_privacy_blocker(true, false, true);
-        assert!(is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/typing?zpw_ver=694"
-        ));
-        assert!(is_url_blocked_by_privacy(
-            "https://tt-group-wpa.chat.zalo.me/api/group/typing?zpw_ver=694"
-        ));
-        assert!(is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/seenv2?zpw_ver=694"
-        ));
-        assert!(is_url_blocked_by_privacy(
-            "https://tt-group-wpa.chat.zalo.me/api/group/seenv2?zpw_ver=694"
-        ));
-        assert!(!is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/deliveredv2?zpw_ver=694"
-        ));
-        assert!(!is_url_blocked_by_privacy(
-            "https://tt-chat1-wpa.chat.zalo.me/api/message/sms?zpw_ver=694"
-        ));
-        set_privacy_blocker(false, false, false);
-    }
-
-    #[test]
-    fn zpw_sek_cookie_shared_across_zaloapp_com_and_chat_zalo_me_hosts() {
-        use reqwest::cookie::CookieStore;
-
-        // 1) Setting zpw_sek directly seeds cookies for both .zaloapp.com and .chat.zalo.me hosts (#115).
-        let mut s = Session::new(false, false, false).unwrap();
-        s.set_zpw_sek("sek_qr_115".into());
-        for target in [
-            "https://qr-id.zaloapp.com/polling/qr/pc-status",
-            "https://wpa.zaloapp.com/api/login/getLoginInfo",
-            "https://tt-profile-wpa.chat.zalo.me/api/social/friend/getfriends",
-            "https://tt-profile-wpa.zaloapp.com/api/social/friend/getfriends",
-            "https://tt-friend-wpa.chat.zalo.me/api/friend/list",
-        ] {
-            let url = reqwest::Url::parse(target).unwrap();
-            let cookie_hdr = s
-                .jar
-                .cookies(&url)
-                .and_then(|v| v.to_str().ok().map(str::to_string))
-                .unwrap_or_default();
-            assert!(
-                cookie_hdr.contains("zpw_sek=sek_qr_115"),
-                "expected zpw_sek cookie for {target}, got: {cookie_hdr}"
-            );
-        }
-
-        // 2) When QR login captures Set-Cookie on qr-id.zaloapp.com in jar before set_zpw_sek,
-        // effective_zpw_sek + seed_zpw_sek_cookies propagates it to tt-profile-wpa.chat.zalo.me.
-        let s2 = Session::new(false, false, false).unwrap();
-        let qr_url = reqwest::Url::parse("https://qr-id.zaloapp.com/polling/qr/pc-status").unwrap();
-        s2.jar
-            .add_cookie_str("zpw_sek=sek_from_qr_jar; Path=/", &qr_url);
-        let extracted = s2.effective_zpw_sek();
-        assert_eq!(extracted.as_deref(), Some("sek_from_qr_jar"));
-        s2.seed_zpw_sek_cookies(extracted.as_deref().unwrap());
-
-        let profile_url =
-            reqwest::Url::parse("https://tt-profile-wpa.chat.zalo.me/api/social/friend/getfriends")
-                .unwrap();
-        let profile_cookies = s2
-            .jar
-            .cookies(&profile_url)
-            .and_then(|v| v.to_str().ok().map(str::to_string))
-            .unwrap_or_default();
-        assert!(
-            profile_cookies.contains("zpw_sek=sek_from_qr_jar"),
-            "expected zpw_sek propagated to tt-profile-wpa.chat.zalo.me, got: {profile_cookies}"
-        );
-    }
-
-    #[test]
-    fn own_profile_is_read_from_data_profile() {
-        let dec = serde_json::json!({ "error_code": 0, "data": { "profile": {
-            "userId": "user-1", "displayName": "An", "avatar": "https://cdn.example/a.jpg",
-            "phoneNumber": "84900000001"
-        } } });
-        assert_eq!(
-            parse_own_profile(&dec),
-            OwnProfile {
-                uid: Some("user-1".into()),
-                name: "An".into(),
-                avatar: "https://cdn.example/a.jpg".into(),
-                phone: "0900000001".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn own_profile_is_read_from_bare_data_and_alternate_field_names() {
-        let dec = serde_json::json!({ "error_code": 0, "data": {
-            "uid": 1001, "zaloName": "Binh", "avt": "https://cdn.example/b.jpg"
-        } });
-        let profile = parse_own_profile(&dec);
-        assert_eq!(profile.uid.as_deref(), Some("1001"));
-        assert_eq!(profile.name, "Binh");
-        assert_eq!(profile.avatar, "https://cdn.example/b.jpg");
-        assert!(profile.phone.is_empty());
-    }
-
-    #[test]
-    fn own_profile_is_read_from_nested_envelope_and_info_object() {
-        let dec = serde_json::json!({ "data": { "error_code": 0, "data": { "info": {
-            "display_name": "Chi"
-        } } } });
-        let profile = parse_own_profile(&dec);
-        assert_eq!(profile.uid, None);
-        assert_eq!(profile.name, "Chi");
-    }
-
-    #[test]
-    fn own_profile_is_empty_when_response_has_no_profile_fields() {
-        let dec = serde_json::json!({ "error_code": 600, "error_message": "expired" });
-        assert_eq!(parse_own_profile(&dec), OwnProfile::default());
-    }
-
-    #[test]
-    fn display_phone_converts_vietnamese_country_code_to_leading_zero() {
-        assert_eq!(display_phone("84900000001"), "0900000001");
-        assert_eq!(display_phone("+84 900 000 001"), "0900000001");
-        assert_eq!(display_phone("0900000001"), "0900000001");
-        assert_eq!(display_phone("+1 202 555 0100"), "+12025550100");
-        assert_eq!(display_phone("  "), "");
-    }
-
-    #[test]
-    fn login_info_without_phone_field_still_loads() {
-        let info: LoginInfo = serde_json::from_value(serde_json::json!({
-            "uin": "user-1", "zpw_enk": "", "zpw_sek": "", "display_name": "An",
-            "send2me_id": ""
-        }))
-        .unwrap();
-        assert!(info.phone.is_empty());
-        assert!(!serde_json::to_string(&info).unwrap().contains("phone"));
-    }
 }

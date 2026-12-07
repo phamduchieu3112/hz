@@ -3,7 +3,7 @@ name = "hz"
 version = "0.1.5"
 edition = "2021"
 authors = ["Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"]
-description = "Hz (Hiếu's Zalo) - Native Rust Zalo Desktop Client"
+description = "Gia Lô - Native Rust Zalo Desktop Client"
 homepage = "https://phamduchieu.site/"
 repository = "https://github.com/phamduchieu3112/hz"
 license = "MIT OR Apache-2.0"
@@ -34,7 +34,7 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.29"
 crossterm = "0.28"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
@@ -50,10 +50,39 @@ pdf-extract = "0.12.1"
 calamine = "0.38.0"
 cfb = "0.16.0"
 rhai = "1"
+tar = "0.4"
+zeroize = "1"
+jxl-oxide = { version = "0.12.6", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Drives the vendored IME translation in tests/ime_commit_integration.rs.
+egui-winit = { version = "0.29", default-features = false }
+raw-window-handle = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+# `flock` for the single-instance GUI lock (already in the tree via other crates).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lib]
 name = "zalo_rust"
@@ -86,6 +115,27 @@ path = "src/bin/call_probe.rs"
 [[bin]]
 name = "view_feed"
 path = "src/bin/view_feed.rs"
+
+[package.metadata.deb]
+name = "hz"
+maintainer = "Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"
+copyright = "2026, Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"
+license-file = ["LICENSE-MIT", "0"]
+depends = "libc6 (>= 2.31), libasound2 | libasound2t64, libx11-6, libxcb1, libxkbcommon0, libgl1"
+recommends = "ffmpeg, zenity, xclip, wl-clipboard, fonts-noto-core"
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/hz", "usr/bin/", "755"],
+    ["packaging/linux/hieu.hz.desktop", "usr/share/applications/", "644"],
+    ["src/assets/app_icon.png", "usr/share/icons/hicolor/256x256/apps/hz.png", "644"],
+    ["README.md", "usr/share/doc/hz/README.md", "644"],
+    ["docs/assets/app_icon_512.png", "usr/share/doc/hz/docs/assets/app_icon_512.png", "644"],
+    ["docs/assets/security-vi.svg", "usr/share/doc/hz/docs/assets/security-vi.svg", "644"],
+    ["docs/assets/warning-vi.svg", "usr/share/doc/hz/docs/assets/warning-vi.svg", "644"],
+    ["LICENSE-MIT", "usr/share/doc/hz/LICENSE-MIT", "644"],
+    ["LICENSE-APACHE", "usr/share/doc/hz/LICENSE-APACHE", "644"],
+]
 
 [profile.release]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and

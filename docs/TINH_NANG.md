@@ -1,36 +1,137 @@
-# Tính năng của Hz (Hiếu's Zalo) `v0.1.3`
+# Tính năng & giới hạn
 
-> Tài liệu tổng hợp các tính năng đang được hỗ trợ trong **Hz (Hiếu's Zalo)** — ứng dụng Zalo Desktop & Terminal viết bằng Rust thuần (`egui` GUI, `ratatui` TUI, SQLite cục bộ, REST API & MCP).
+Trang này cho biết **cái gì đang chạy, cái gì chạy một phần, cái gì chưa có** — để bạn không mất thời gian báo lại những lỗi đã biết.
+
+> **Kiểm chứng trên nhánh `main` (v0.1.4).** Bảng này được cập nhật mỗi lần release.
+> Nếu bạn đang dùng bản build cũ hơn, một số dòng có thể đã khác.
+
+## Cách đọc
+
+| Ký hiệu | Nghĩa |
+|---|---|
+| ✅ | Hoạt động bình thường |
+| 🟡 | Hoạt động một phần — có giới hạn được ghi rõ |
+| 🐞 | Đã biết lỗi — đang có issue theo dõi |
+| ⛔ | Chưa hỗ trợ |
+| 🚫 | Không nằm trong kế hoạch |
+
+Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính năng đã được sửa.
 
 ---
 
-## 1. Giao diện & Đa nền tảng
-- **GUI Native (`--gui`, mặc định):** Xây dựng trên `eframe`/`egui 0.29` với nền sáng/tối, khay hệ thống (Linux), cửa sổ thông báo gọn nhẹ và trình xem ảnh/video/tài liệu tích hợp.
-- **Terminal UI (`--tui`):** Giao diện dòng lệnh `ratatui` tối ưu bàn phím, hỗ trợ đăng nhập QR hoặc mật khẩu.
-- **Đa tài khoản & Cô lập dữ liệu:** Chuyển đổi nhiều tài khoản trong app, hỗ trợ `--profile <NAME>` và `--data-dir <PATH>`.
+## Đăng nhập & phiên làm việc
 
-## 2. Nhắn tin, Gắn thẻ & Đa phương tiện
-- **Chat 1-1 và Nhóm:** Gửi/nhận tin nhắn thời gian thực qua WebSocket (`zpw_ws`) và long-polling dự phòng.
-- **Gắn thẻ `@mention` (Mới cập nhật `#138`):**
-  - Gõ `@` trong ô soạn thảo để gợi ý thành viên nhóm hoặc `@All` kèm avatar và vai trò (`Trưởng nhóm`, `Phó nhóm`).
-  - Tính toán chính xác offset UTF-16 (`pos`, `len`, `type`) gửi qua `/api/group/mention`, `/api/group/quote`, `/api/group/sendlink`, và hiển thị nổi bật đúng thẻ tên tiếng Việt nhiều từ / chữ thường ở cả tin gửi đi và tin nhận về.
-- **Chia sẻ & Chuyển tiếp tập tin (`#138`):**
-  - Tải lên nhiều phần (`asyncfile/upload`), chờ sự kiện `file_done` (`cmd 601`, hỗ trợ cả `content`/`data` JSON chuỗi hoá), kiểm tra chặt `fileId` và `fileUrl`, gửi kèm `checksum` (MD5), `checksumSha` (SHA-256), `extension`, `imei` và `visibility: 0` cho nhóm.
-  - Chuyển tiếp (`"Chia sẻ"`) tập tin và video thông qua tải về có xác thực + tải lên lại sạch sẽ, giúp người nhận mở/tải bình thường thay vì nhận liên kết `/renewMedia` hết hạn dạng văn bản.
-- **Ghim / Bỏ ghim tin nhắn (`#138`):**
-  - Ghim và bỏ ghim tin nhắn 1-1 và nhóm (`message_topic_params` dùng `server_message_id`, `client_message_id`, `senderUid` thật của người gửi, `msg_type`).
-  - Thanh **Tin ghim** cố định đầu hội thoại hỗ trợ xem lần lượt nhiều tin ghim (`+N`), bấm để nhảy tới tin gốc, bấm `"Bỏ ghim"` để đồng bộ lên máy chủ, và lưu bền `board_topic_id` qua SQLite.
-  - Đồng bộ bảng tin nhóm theo thời gian thực qua sự kiện control WebSocket và làm mới bảng tin nhóm (`/api/board/pin/list`, `/api/board/list`).
-- **Thu hồi tin nhắn (`#138`):**
-  - Thu hồi tin nhắn 1-1 và nhóm (`/api/message/undo`, `/api/group/undomsg`), bảo toàn `client_message_id` và `wire_ref` qua SQLite và đồng bộ điện thoại, hiển thị thông báo lỗi rõ ràng nếu máy chủ từ chối, và khóa nút thu hồi sau giới hạn 24 giờ của Zalo.
-- **Quản lý hội thoại & Nhóm (`#138`):**
-  - **Giải tán nhóm** (`/api/group/disperse`) dành riêng cho trưởng nhóm (`creatorId`) kèm kiểm tra quyền và hộp thoại xác nhận rõ ràng.
-  - **Rời nhóm** (`/api/group/leave`) chuẩn hoá ID nhóm và chỉ xoá hội thoại cục bộ sau khi máy chủ xác nhận thành công.
-  - **Xoá hội thoại** (`/api/message/deleteconver`, `/api/group/deleteconver`) gửi đầy đủ metadata `conver` (`ownerId`, `cliMsgId`, `globalMsgId`) và lưu tombstone SQLite tránh nhóm bị đồng bộ lại khi chưa có tin mới.
-- **Các tiện ích khác:** Trả lời trích dẫn (kể cả ảnh không chú thích), cảm xúc, nhãn dán, bình chọn (poll), ghi chú & từ khóa nhóm, hẹn giờ gửi, nhắn tự xoá cục bộ, xem trước PDF/Excel/Office.
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Đăng nhập bằng mã QR | ✅ | Quét bằng app Zalo trên điện thoại | |
+| Đăng nhập bằng số điện thoại + mật khẩu | ✅ | `--phone`, `--pass` | |
+| Tự khôi phục phiên từ `session.json` | ✅ | Giữ nguyên phiên khi gặp lỗi mạng / HTTP 404 tạm thời; tự failover qua nhiều host ứng viên | |
+| Đăng xuất | ✅ | Chỉ xoá phiên xác thực, giữ nguyên lịch sử cục bộ `zalo_history.db` | |
+| Nhiều tài khoản / thư mục dữ liệu riêng | ✅ | Hỗ trợ chuyển đổi đa tài khoản trong GUI, `--data-dir <PATH>`, `--profile <NAME>` hoặc `HZ_DATA_DIR` | |
+| Khóa ứng dụng PIN 4 số (App Lock) | ✅ | Khóa nhanh `Ctrl+L`, modal thiết lập nhanh, tự khóa idle/sleep, ẩn thông báo & cách ly cuộc gọi khi khóa | |
+| Chặn mở trùng cửa sổ (Single-Instance) | ✅ | Đã hỗ trợ theo thư mục dữ liệu trên Linux/macOS (`PR #182`); Windows (khóa file + sự kiện hiển thị cửa sổ) mới bổ sung, ít được kiểm thử thực tế | |
 
-## 3. Lưu trữ cục bộ, Đồng bộ & Tự động hóa
-- **SQLite cục bộ & Tìm kiếm:** Lưu trữ lịch sử chat theo tài khoản, hỗ trợ `--offline`, tìm kiếm nhanh và xuất dữ liệu.
-- **Dual Sync V2/V1:** Đồng bộ lịch sử từ điện thoại (Android/iOS) và đồng bộ tin nhắn nhóm từ Cloud.
-- **Gọi thoại & Gọi video:** Codec Opus VoIP (FEC/PLC, adaptive jitter buffer, anti-aliased Hermite resampling), chuyển mic nóng khi đang gọi, và video H.264 qua `ffmpeg`.
-- **REST API, MCP & AI:** Máy chủ HTTP cục bộ (`--api-port`), MCP JSON-RPC 2.0 (`--mcp`), LLM Agent (`--agent`), script Rhai theo hội thoại và cầu nối Telegram (`--tg-bridge`).
+---
+
+## Nhắn tin & Hẹn giờ
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Gửi/nhận tin nhắn văn bản (1-1 và nhóm) | ✅ | | |
+| Trả lời trích dẫn | ✅ | Chuột phải vào bong bóng tin nhắn | |
+| Chuyển tiếp tin nhắn | ✅ | | |
+| Thả cảm xúc (reaction) | ✅ | Nút thả tim nhanh `❤️` trực tiếp trên thanh hover + bảng emoji đầy đủ | |
+| Nhắc tên (`@mention`) chính xác theo UTF-16 | ✅ | Đọc `pos`/`len` UTF-16 từ metadata + kiểm tra ranh giới từ (`@An` != `@Anh`), giữ fallback 5 từ tiếng Việt | |
+| Bình chọn nhóm (Group Polls) | ✅ | Hiển thị thẻ bình chọn và bầu chọn trực tiếp trong nhóm | |
+| Thu hồi tin nhắn | ✅ | Thu hồi với mọi người & chống thu hồi cục bộ (Anti-Recall) | |
+| Xoá tin nhắn phía tôi & Tin nhắn tự xóa | ✅ | Gia cố `VANISH_TOMBSTONE_JSON` không để lộ lại media/text đã hết hạn | |
+| Ghim / đánh dấu sao | ✅ | Lưu trữ bền vững trong SQLite, sắp xếp mới nhất trước | |
+| Hẹn giờ gửi tin nhắn & Nhắc hẹn | ✅ | Bấm nút `🕒` cạnh ô nhập tin nhắn; hỗ trợ mốc nhanh (`+15m`, `+1h`, `18:00`, `08:00 mai`) và giờ tùy chỉnh | |
+| Gửi nhiều ảnh / Album lưới & Giữ tỷ lệ khi tải | ✅ | Gom album 2–3 cột; lưu `media_size` vào SQLite giữ khung đúng tỷ lệ tránh nhảy cuộn | |
+| Xem trước tài liệu & Lưu media về `Downloads` | ✅ | Xem trực tiếp PDF/DOCX/XLSX/PPTX/CSV (`doc_preview.rs`), duyệt ảnh hội thoại (`ImageViewerModal`) & lưu nhanh vào `Downloads` | |
+| Gửi sticker, Twemoji & Open Sans | ✅ | Có kho sticker + `custom_stickers.json` + emoji màu Twemoji (`twemoji72.pack`) & font Open Sans | |
+| Dán ảnh trực tiếp (`Ctrl+V` / `Cmd+V`) | ✅ | Đã hỗ trợ trên Windows, macOS và Linux (Clipboard DIB / `vendor/egui-winit`) | |
+| Xem trước liên kết (OpenGraph) | ✅ | | |
+| Tin nhắn thoại | ⛔ | Chưa ghi âm và gửi được tin nhắn thoại | |
+| Chỉnh sửa tin nhắn đã gửi | ⛔ | | |
+
+---
+
+## Hội thoại & lịch sử
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Danh sách hội thoại (bạn bè, nhóm, Cloud của tôi) | ✅ | Tự động thử qua danh sách host dự phòng khi một domain trả 404/lỗi mạng | |
+| Tên nhóm và ảnh đại diện nhóm | ✅ | Đồng bộ đầy đủ qua `getAllGroups` + `getGroupInfo` | |
+| Quản lý hội thoại (Ghim / Tắt thông báo / Ẩn / Xoá lịch sử) | ✅ | Chuột phải vào hội thoại ở danh sách bên trái | |
+| Nhận tin nhắn mới theo thời gian thực | ✅ | Polling trong worker + WebSocket | |
+| Tìm kiếm hội thoại & nội dung tin nhắn | ✅ | Tìm không dấu theo tên hội thoại và nội dung tin nhắn trong `zalo_history.db` | |
+| Lưu lịch sử cục bộ (SQLite WAL) & Quản lý bộ nhớ 3 tầng | ✅ | `accounts/<uin>_history.db` + quét/dọn/di chuyển root dữ liệu an toàn (`storage_manager.rs`) | |
+| Đồng bộ lịch sử cũ (Dual Sync V2/V1) | ✅ | Thử iOS Sync V2 (`cmd 590` via Wasmtime `libzproto_wasm`) trước 5,5s, tự động fallback sang Android Sync V1 (`cmd 12000`), hỗ trợ nhập lịch sử từ Zalo PC | |
+| Nút "Làm mới hội thoại" | ✅ | Làm mới danh sách bạn bè, nhóm, tin nhắn mới và hiển thị rõ trạng thái / lỗi nếu có | |
+| Nhập (Migrate) lịch sử từ máy/thư mục khác | ✅ | **Cài đặt → Đồng bộ tin nhắn → Chọn file hoặc thư mục để nhập** (hỗ trợ `.db`/`.sqlite` và `.json`/`.jsonl`) | |
+
+---
+
+## Tự động hoá, REST API & MCP
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Авто-Reply (Tự động trả lời theo từ khóa) | ✅ | Cấu hình trong **Cài đặt → Tiện ích (`autoreply_rules.json`)** | |
+| Local HTTP REST API (`127.0.0.1`) | ✅ | Chạy với `--api-port <PORT>` hoặc `HZ_API_PORT`. Từ v0.1.5, cần đặt `HZ_API_TOKEN` và gửi token Bearer. | |
+| Model Context Protocol (MCP Server) | ✅ | Chạy `--mcp` (stdio JSON-RPC 2.0) hoặc gọi `POST /api/v1/mcp` để tích hợp Claude Desktop / Cursor / AI Agent | |
+| Kịch bản tự động Rhai (`ThreadScript`) & LLM Agent | ✅ | Chạy script Rhai theo từng hội thoại (`src/thread_script.rs`) & TUI LLM Agent loop (`src/agent.rs`, `src/llm.rs`) | |
+| Cầu nối 2 chiều Telegram ↔ Zalo | ✅ | Đồng bộ tin nhắn hai chiều giữa Telegram bot và Zalo kèm LRU echo-guard (`src/tg_bridge.rs`) | |
+
+---
+
+## Bạn bè
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Tìm người dùng bằng số điện thoại | ✅ | | |
+| Gửi lời mời kết bạn | ✅ | | |
+| Chấp nhận / từ chối lời mời | ✅ | | |
+| Huỷ lời mời đã gửi | ✅ | | |
+
+---
+
+## Gọi thoại & video
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Gọi thoại 1-1 | 🟡 | Đã có luồng gọi; chất lượng phụ thuộc mạng | |
+| Gọi video | 🟡 | Cần `ffmpeg` trong `PATH` để thu và giải mã hình | |
+| Gọi nhóm | 🟡 | | |
+
+---
+
+## Giao diện & nền tảng
+
+| Tính năng | Trạng thái | Ghi chú | Issue |
+|---|---|---|---|
+| Giao diện đồ họa (GUI) | ✅ | `--gui`, mặc định; hỗ trợ kéo co giãn xuống `480×360` và Info Overlay `< 880px` | |
+| Giao diện terminal (TUI) | ✅ | `--tui`; tương thích terminal `80×24`, tìm kiếm cho phép nhập `j`/`k`, cuộn Help | |
+| Hiệu ứng chuyển động (Animations) | ✅ | Bật/tắt và chỉnh tốc độ (`0.5x–2.0x`) trong **Cài đặt → Giao diện → Hiệu ứng chuyển động** | |
+| Chủ đề sáng / tối & Theme JSON tùy chỉnh | ✅ | Chuẩn tương phản WCAG 2.1 AA; hỗ trợ ghi đè bảng màu qua `theme.json` (**Cài đặt → Giao diện**) | |
+| Nhập mật khẩu CLI ẩn ký tự (`*`) | ✅ | Ẩn ký tự khi nhập mật khẩu trực tiếp trên terminal (hỗ trợ `--pass-stdin`) | |
+| Hiển thị tiếng Việt và tiếng Trung (CJK) | ✅ | Tự nạp font hệ thống đa ngôn ngữ + fallback Noto Sans CJK | |
+| Khay hệ thống (System Tray & Close-to-Tray) | 🟡 | Đầy đủ trên Windows (`PR #213`) & Linux X11 (`ksni`, Wayland tự thoát khi đóng `PR #207`); macOS chưa có icon menu bar riêng | |
+| Thông báo hệ điều hành & Corner Popup | ✅ | Corner popup tùy chỉnh chỉ bật trên Windows (`PR #208`); Linux/macOS dùng thông báo gốc OS, ẩn nội dung khi khóa PIN4 | |
+| Tự động kiểm tra & cập nhật phiên bản mới | ✅ | Kiểm tra qua GitHub Releases & `latest.json` kèm xác thực SHA-256 trước khi cài đặt | |
+| Đóng gói đa nền tảng Desktop (Windows / macOS / Linux) | ✅ | `.exe` (setup + portable), `.dmg` (Apple Silicon + Intel + Universal), `.deb`/`.rpm`/`.AppImage`/`.tar.gz` + Legacy `glibc 2.31` | |
+| iOS (Sắp có) | 🟡 | Hoạt động dưới dạng phiên phụ (`zpw_type=30`), sẽ phát hành gói `.ipa` trong bản cập nhật tới | |
+
+---
+
+## Báo một lỗi mới
+
+Trước khi mở issue, kiểm tra [trang Đã biết](DA_BIET.md). Nếu chưa có, mở issue kèm:
+
+1. Hệ điều hành và phiên bản (Windows 11, macOS 15, Fedora 41…).
+2. Phiên bản app (góc trên bên trái, `Native v…`).
+3. Chế độ đang chạy: GUI hay TUI.
+4. Bước tái hiện, càng ngắn càng tốt.
+5. Log: chạy lại với `--dev` và dán phần lỗi.
+
+Xem [Hướng dẫn sử dụng](HUONG_DAN_SU_DUNG.md) để biết chi tiết các tham số.

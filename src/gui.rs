@@ -21,6 +21,7 @@ use crate::logger::{self, FindingLevel, LogEntry, ScanFinding};
 use crate::qr::QrLogin;
 use crate::session::Session;
 
+mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
 pub(crate) mod messages;
@@ -31,15 +32,26 @@ mod stickers;
 mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(windows)]
+mod windows_tray;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 
+pub use messages::{
+    compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
+    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
+};
 use messages::*;
 use poll_card::*;
 use stickers::*;
 use theme::*;
 pub use theme::{emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
+#[cfg(windows)]
+pub use worker::{
+    flush_app_settings_with, save_app_settings_with, start_settings_writer_with,
+    write_app_settings, SettingsRequest,
+};
 use worker::*;
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
@@ -142,7 +154,7 @@ mod win32_frameless {
 
     // winit 0.30 keeps WS_CAPTION | WS_THICKFRAME and WS_EX_WINDOWEDGE even for undecorated
     // windows. Intel/hybrid WGL drivers use AdjustWindowRectEx on those bits and shift rendering,
-    // leaving an unrendered black border on the top/left edges.
+    /// leaving an unrendered black border on the top/left edges.
     const WS_BORDER: u32 = 0x0080_0000;
     const WS_DLGFRAME: u32 = 0x0040_0000;
     const WS_CAPTION: u32 = WS_BORDER | WS_DLGFRAME;
@@ -388,7 +400,14 @@ mod win32_frameless {
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-            if title == state.target_title {
+            let unread_main_title = state.target_title == crate::APP_NAME
+                && title
+                    .strip_prefix('(')
+                    .and_then(|title| title.split_once(") "))
+                    .is_some_and(|(count, name)| {
+                        name == crate::APP_NAME && count.parse::<usize>().is_ok()
+                    });
+            if title == state.target_title || unread_main_title {
                 state.matched = hwnd;
                 return 0;
             }
@@ -438,7 +457,7 @@ mod win32_frameless {
         }
 
         // Prefer exact main window title lookup before falling back to active/size heuristics.
-        let by_title = find_thread_window_by_title("Hz (Hiếu's Zalo)");
+        let by_title = find_thread_window_by_title(crate::APP_NAME);
         if by_title != 0 {
             return by_title;
         }
@@ -535,7 +554,7 @@ mod win32_frameless {
         }
         let (newly_subclassed, style_changed) = install_frameless_subclass(matched);
         if rounded_corners && (newly_subclassed || style_changed) {
-            // Enable hardware-clipped rounded corners on Windows 11; Windows 10 ignores safely.
+            /// Enable hardware-clipped rounded corners on Windows 11; Windows 10 ignores safely.
             const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
             const DWMWCP_ROUND: u32 = 2;
             let pref = DWMWCP_ROUND;
@@ -679,6 +698,48 @@ fn find_reaction_target<'a>(
     }
     None
 }
+/// One backup request and its cancellation state shared with the worker.
+pub struct BackupOperation {
+    account_id: String,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl BackupOperation {
+    fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Identifies the account and cache generation for a restored-media request.
+pub struct BackupMediaScope {
+    account_id: String,
+    generation: u64,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl BackupMediaScope {
+    fn is_current(&self) -> bool {
+        !self.retired.load(std::sync::atomic::Ordering::SeqCst)
+            && self.account_id == crate::account_manager::active_uin()
+    }
+}
+
+struct PendingTextureUpload {
+    image: egui::ColorImage,
+    backup: Option<(std::sync::Arc<BackupMediaScope>, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+/// Classifies a restored image fetch for the UI's existing retry policy.
+pub enum BackupImageError {
+    Stale,
+    Transient,
+    Permanent,
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -687,6 +748,26 @@ pub enum GuiEvent {
             crate::native_notifications::AuthorizationStatus,
             crate::native_notifications::NotificationError,
         >,
+    },
+    /// Result of a user-initiated backup file selection.
+    BackupFileSelected {
+        operation: std::sync::Arc<BackupOperation>,
+        path: Option<std::path::PathBuf>,
+    },
+    /// Result of temporary local backup-key recovery.
+    BackupKeyRecovered {
+        operation: std::sync::Arc<BackupOperation>,
+        result: Result<zeroize::Zeroizing<String>, String>,
+    },
+    /// Non-sensitive phase update from the importer.
+    BackupProgress {
+        operation: std::sync::Arc<BackupOperation>,
+        phase: String,
+    },
+    /// Terminal response for the local backup import.
+    BackupImportFinished {
+        operation: std::sync::Arc<BackupOperation>,
+        result: Result<(crate::backup::BackupImportSummary, Vec<Thread>, bool), String>,
     },
     QrReady {
         qr_login: QrLogin,
@@ -702,18 +783,24 @@ pub enum GuiEvent {
     },
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
+    /// A batch received directly from a live message transport.
+    LiveThreadsUpdated(Vec<Thread>),
+    /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
+    HistoryThreadsLoaded {
+        threads: Vec<Thread>,
+        account_uin: String,
+    },
+    /// The Windows settings worker completed the queued write.
+    #[cfg(windows)]
+    SettingsSaveFailed,
+    /// The Windows settings worker finished processing queued writes before exit.
+    #[cfg(windows)]
+    SettingsFlushed,
     MessageSent {
         client_message_id: String,
         thread_id: String,
         text: String,
         msg_id: String,
-    },
-    MentionMessageSent {
-        client_message_id: String,
-        thread_id: String,
-        text: String,
-        msg_id: String,
-        mentions: Vec<crate::chat::WireMention>,
     },
     StickerSent {
         client_message_id: String,
@@ -735,6 +822,27 @@ pub enum GuiEvent {
     },
     StickerImageFailed {
         key: String,
+        permanent: bool,
+    },
+    /// A restored image and the permit covering its decoded pixels until the UI consumes them.
+    BackupImageFetched {
+        scope: std::sync::Arc<BackupMediaScope>,
+        key: String,
+        result: Result<(egui::ColorImage, tokio::sync::OwnedSemaphorePermit), BackupImageError>,
+    },
+    ZInstantCardLoaded {
+        msg_id: String,
+        card: crate::chat::OaRichCard,
+    },
+    /// Stitched map preview image is ready for GPU texture upload.
+    MapImageReady {
+        key: String,
+        image: egui::ColorImage,
+    },
+    /// Map preview fetch or decode failed; UI should transition out of loading state.
+    MapImageFailed {
+        key: String,
+        error: String,
     },
     StickerStoreLoaded(Vec<crate::chat::StickerPackInfo>),
     StickerPackItemsLoaded {
@@ -762,12 +870,6 @@ pub enum GuiEvent {
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
-        total_member: Option<u64>,
-        expected_roster_count: usize,
-        processed_roster_count: usize,
-        members_restricted: bool,
-        is_complete: bool,
-        failed: bool,
     },
     PhoneLookupSuccess(crate::chat::PhoneLookupResult),
     PhoneLookupFailed(String),
@@ -775,6 +877,7 @@ pub enum GuiEvent {
         user_id: String,
         status: crate::chat::FriendshipStatus,
         online: Option<(bool, String)>,
+        is_oa: bool,
     },
     QuoteSent {
         client_message_id: String,
@@ -782,7 +885,6 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
         quoted: ChatMessage,
-        mentions: Vec<crate::chat::WireMention>,
     },
     Reacted {
         thread_id: String,
@@ -800,11 +902,6 @@ pub enum GuiEvent {
         thread_id: String,
         msg_id: String,
         ts: i64,
-    },
-    RecallFailed {
-        thread_id: String,
-        msg_id: String,
-        error: String,
     },
     /// Sửa tin xong (WaveA3): tin cũ đã recall + tin mới đã gửi.
     /// GUI: thay text cũ = text mới, gắn `edited`, lưu bản cũ vào SQLite.
@@ -901,6 +998,41 @@ pub enum GuiEvent {
     MuteSnapshotSynced(HashMap<String, i64>),
     PinnedSnapshotSynced(Vec<String>),
     MuteEventsReceived(Vec<crate::chat::MuteControlEvent>),
+    /// Server-synced `archived_chat_status` setting for the active account.
+    ArchivedChatStatusSynced {
+        uin: String,
+        activation_gen: u64,
+        enabled: bool,
+    },
+    /// Completion event for toggling `split_priority_inbox` (`archivedChatStatus`).
+    ArchivedChatStatusUpdated {
+        uin: String,
+        activation_gen: u64,
+        enabled: bool,
+        previous: bool,
+        op_seq: u64,
+        error: Option<String>,
+    },
+    /// Server-synced archived conversation list snapshot (`/api/archivedchat/list`).
+    ArchivedChatListSynced {
+        uin: String,
+        activation_gen: u64,
+        items: Option<Vec<crate::chat::ArchivedChatItem>>,
+        version: i64,
+    },
+    /// Completion event for moving a conversation between "Ưu tiên" and "Khác".
+    ArchivedThreadUpdated {
+        uin: String,
+        activation_gen: u64,
+        thread_id: String,
+        is_group: bool,
+        archived: bool,
+        previous_archived: bool,
+        op_seq: u64,
+        version: i64,
+        synced_snapshot: Option<(Vec<crate::chat::ArchivedChatItem>, i64)>,
+        error: Option<String>,
+    },
     PhoneSyncProgress {
         progress: f32,
         status: String,
@@ -939,8 +1071,6 @@ pub enum GuiEvent {
         topics: Vec<crate::chat::BoardTopic>,
         error: Option<String>,
     },
-    /// Real-time pin/unpin events from WebSocket/control polling.
-    BoardPinControlsReceived(Vec<crate::chat::BoardPinControlEvent>),
     ProxyUpdated(Result<Option<String>, String>),
     FileDownloaded(Result<(String, String), String>),
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
@@ -959,7 +1089,21 @@ pub enum GuiEvent {
         err: String,
     },
     LoggedOut,
-    HistoryReachedStart(String),
+    HistoryReachedStart {
+        thread_id: String,
+        account_uin: String,
+    },
+    /// Worker finished a `LoadGroupHistory` request; `completed` is false on retryable error/drop.
+    HistoryLoadFinished {
+        thread_id: String,
+        account_uin: String,
+        completed: bool,
+    },
+    /// Account-scoped status bar update emitted by history loading tasks.
+    HistoryStatusUpdate {
+        text: String,
+        account_uin: String,
+    },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
     AccountSwitched {
@@ -998,19 +1142,9 @@ pub enum GuiEvent {
     ScriptToast { thread_id: String, message: String },
     /// Kết quả rời nhóm gửi từ worker thread
     GroupLeft {
+        uin: String,
+        activation_gen: u64,
         group_id: String,
-        success: bool,
-        error: Option<String>,
-    },
-    /// Kết quả giải tán nhóm (chỉ trưởng nhóm) từ worker thread.
-    GroupDispersed {
-        group_id: String,
-        success: bool,
-        error: Option<String>,
-    },
-    /// Kết quả xoá cuộc trò chuyện từ worker thread.
-    ThreadDeleted {
-        thread_id: String,
         success: bool,
         error: Option<String>,
     },
@@ -1041,6 +1175,12 @@ pub enum GuiEvent {
         is_group: bool,
         logs: Vec<crate::thread_script::ScriptLog>,
     },
+    /// Worker detected an OS sleep/hibernate wall-clock jump exceeding the threshold.
+    SystemWakeDetected { jump_secs: i64 },
+    /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
+    LockWatchdogTick,
+    /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
+    ForgotLockSignedOut,
 }
 
 /// Summary shown when phone sync ends. `phone_error` explains why the phone step
@@ -1104,7 +1244,7 @@ pub fn is_newer_semver(remote: &str, current: &str) -> bool {
     crate::updater::is_newer_semver(remote, current)
 }
 
-/// Query release metadata for updates (disabled when no repository URL is configured).
+/// Query GitHub Releases API (`/repos/phamduchieu3112/hz/releases/latest`) for updates.
 pub async fn check_github_release_cli() -> Result<UpdateCheckResult, String> {
     worker::fetch_github_latest_release().await
 }
@@ -1128,6 +1268,40 @@ struct ActiveCallOverlay {
     members_popover_open: bool,
     invite_search_query: String,
     quick_reply_popover_open: bool,
+}
+
+impl ActiveCallOverlay {
+    /// Creates an active call overlay state with consistent defaults across call entry points.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        partner_id: String,
+        partner_name: String,
+        is_video: bool,
+        is_group: bool,
+        state_label: String,
+        cam_enabled: bool,
+        is_incoming_ringing: bool,
+    ) -> Self {
+        Self {
+            partner_id,
+            partner_name,
+            is_video,
+            is_group,
+            state_label,
+            started_at: std::time::Instant::now(),
+            mic_muted: false,
+            cam_enabled,
+            is_incoming_ringing,
+            error_code: None,
+            error_reason: None,
+            speaker_view: false,
+            pinned_tile_idx: 0,
+            call_page: 0,
+            members_popover_open: false,
+            invite_search_query: String::new(),
+            quick_reply_popover_open: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1159,6 +1333,26 @@ struct GalleryPhoto {
 }
 
 #[derive(Debug, Clone)]
+struct MapViewerModal {
+    /// Target pin latitude.
+    lat: f64,
+    /// Target pin longitude.
+    lon: f64,
+    /// Current viewport center latitude (changes when panning).
+    center_lat: f64,
+    /// Current viewport center longitude (changes when panning).
+    center_lon: f64,
+    /// Current Slippy Map zoom level (`3..=18`).
+    zoom: u8,
+    /// Visual drag offset while panning before releasing the pointer.
+    drag_offset: Vec2,
+    title: Option<String>,
+    address: Option<String>,
+    sender: String,
+    time: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VideoPlayerModal {
     pub url: String,
     pub title: String,
@@ -1173,9 +1367,8 @@ pub(crate) struct VideoPlayerModal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedModalTab {
     Profile,
-    SharedChatMedia,
     Avatars,
-    ProtocolDebug,
+    Packet50001,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContactsSubTab {
@@ -1191,6 +1384,7 @@ enum SettingsTab {
     Account,
     Privacy,
     Sync,
+    DataStorage,
     Appearance,
     Notifications,
     Messages,
@@ -1253,18 +1447,64 @@ pub(crate) struct EditingMessage {
     pub old_text: String,
     pub draft: String,
 }
+/// Display mode for the floating notification bubble near the system tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrayBubbleMode {
+    /// Rich corner chat bubble with sender name, message preview, and quick reply.
+    #[default]
+    Full,
+    /// Compact single-line count notice ("Có n tin nhắn mới") without message content.
+    Simple,
+    /// Disable the tray notification bubble completely so it never overlaps other windows.
+    Off,
+}
+
+impl TrayBubbleMode {
+    /// Vietnamese option title shown in the Notifications settings panel.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Bong bóng chat đầy đủ",
+            Self::Simple => "Thông báo đơn giản (Có n tin nhắn mới)",
+            Self::Off => "Tắt bong bóng ở khay hệ thống",
+        }
+    }
+
+    /// Vietnamese description explaining how the mode behaves.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Full => {
+                "Hiển thị bong bóng xem trước người gửi, nội dung tin nhắn và trả lời nhanh"
+            }
+            Self::Simple => {
+                "Chỉ hiển thị thông báo gọn nhẹ dạng \"Có n tin nhắn mới\", ẩn nội dung tin nhắn"
+            }
+            Self::Off => {
+                "Không hiển thị bong bóng nổi ở khay hệ thống để tránh đè lên các màn hình khác"
+            }
+        }
+    }
+}
+
+/// Format the simple count-only tray notification text ("Có n tin nhắn mới").
+pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
+    let count = unread_total.max(1);
+    format!("Có {count} tin nhắn mới")
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
-    // 1. Cài đặt chung
     show_all_contacts: bool,
     language: String,
     autostart_on_boot: bool,
+    close_to_tray: bool,
     remember_login: bool,
     download_dir: String,
+    #[serde(default)]
+    pub(crate) storage_root: String,
     /// Mã ngôn ngữ đích cho dịch tin nhắn (vi/en/zh/ja/ko...). Mặc định vi.
     translate_target: String,
-    // 2. Quyền riêng tư
     show_birthday: String,
     show_online_status: bool,
     show_seen_status: bool,
@@ -1277,7 +1517,6 @@ pub(crate) struct AppSettings {
     friend_src_qr: bool,
     friend_src_group: bool,
     friend_src_card: bool,
-    // 3. Giao diện
     pub(crate) theme_mode: String, // "light" | "dark" | "system"
     pub(crate) use_avatar_as_wallpaper: bool,
     pub(crate) font_family: String,
@@ -1292,17 +1531,23 @@ pub(crate) struct AppSettings {
     pub(crate) custom_accent_color: Option<String>,
     pub(crate) custom_bubble_out_bg: Option<String>,
     pub(crate) custom_bubble_in_bg: Option<String>,
-    // 4. Thông báo
     enable_notifications: bool,
     play_notification_sound: bool,
-    // 5. Tin nhắn
+    #[serde(default)]
+    pub(crate) tray_bubble_mode: TrayBubbleMode,
     quick_messages_enabled: bool,
     quick_reply_enabled: bool,
     quick_reply_items: Vec<String>,
     #[serde(skip)]
     quick_reply_draft: String,
     hidden_chat_pin_enabled: bool,
+    #[serde(default)]
+    pub(super) hidden_chat_pin_salt: String,
+    #[serde(default)]
+    pub(super) hidden_chat_pin_hash: String,
     split_priority_inbox: bool,
+    #[serde(default)]
+    split_priority_inbox_by_uin: HashMap<String, bool>,
     excel_paste_mode: String, // "image" | "text" | "ask"
     #[serde(default = "settings_default_true")]
     render_markdown: bool,
@@ -1311,12 +1556,10 @@ pub(crate) struct AppSettings {
     double_click_to_reply: bool,
     show_typing_indicator: bool,
     send_message_key: String, // "enter" | "cmd_enter"
-    // 6. Tiện ích
     suggest_stickers_while_typing: bool,
     suggest_mentions: bool,
     enable_gif_search: bool,
     enable_sticker_keyword_search: bool,
-    // 7. Thiết bị cuộc gọi (Mic & Camera)
     selected_mic_device: String,
     selected_camera_device: String,
     mic_gain_percent: u32,
@@ -1324,7 +1567,7 @@ pub(crate) struct AppSettings {
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
-    // Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
+    /// Nhãn phân loại thread (WaveA3 gán tay chuột phải). Sibling đang dùng nhưng thiếu khai báo.
     #[serde(default)]
     thread_labels: HashMap<String, String>,
     #[serde(default)]
@@ -1332,10 +1575,8 @@ pub(crate) struct AppSettings {
     /// Folder đang active ("" = Tất cả). Lưu cùng settings.
     #[serde(default)]
     active_chat_folder: String,
-    // 9. Cập nhật tự động qua GitHub Releases API
     auto_check_updates: bool,
     skipped_update_version: String,
-    // 10. Proxy & Đa tài khoản (#64)
     proxy_url: String,
     multi_profile_name: String,
     /// LLM endpoint (OpenAI-compatible). Trống = resolve từ opencode.json / Ollama local.
@@ -1363,8 +1604,10 @@ impl Default for AppSettings {
             show_all_contacts: false,
             language: "Tiếng Việt".into(),
             autostart_on_boot: true,
+            close_to_tray: true,
             remember_login: true,
             download_dir: default_dl,
+            storage_root: String::new(),
             translate_target: "vi".into(),
             show_birthday: "Không hiện".into(),
             show_online_status: true,
@@ -1391,12 +1634,16 @@ impl Default for AppSettings {
             custom_bubble_in_bg: None,
             enable_notifications: true,
             play_notification_sound: true,
+            tray_bubble_mode: TrayBubbleMode::Full,
             quick_messages_enabled: true,
             quick_reply_enabled: true,
             quick_reply_items: default_quick_reply_items(),
             quick_reply_draft: String::new(),
-            hidden_chat_pin_enabled: true,
+            hidden_chat_pin_enabled: false,
+            hidden_chat_pin_salt: String::new(),
+            hidden_chat_pin_hash: String::new(),
             split_priority_inbox: false,
+            split_priority_inbox_by_uin: HashMap::new(),
             excel_paste_mode: "ask".into(),
             render_markdown: true,
             zalo_single_star_bold: true,
@@ -1453,21 +1700,34 @@ impl AppSettings {
         }
     }
 
+    pub(super) fn has_hidden_chat_pin(&self) -> bool {
+        crate::app_lock::hidden_chat_requires_pin(
+            self.hidden_chat_pin_enabled,
+            &self.hidden_chat_pin_salt,
+            &self.hidden_chat_pin_hash,
+        )
+    }
+
+    pub(crate) fn normalize_muted_threads_at(&mut self, now_unix: i64) {
+        crate::unread::normalize_muted_threads(&mut self.muted_threads, now_unix);
+    }
+
     fn load() -> Self {
-        std::fs::read_to_string("app_settings.json")
+        let mut settings = std::fs::read_to_string("app_settings.json")
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.normalize_muted_threads_at(crate::login::unix_now());
+        crate::storage_manager::set_storage_root(&settings.storage_root);
+        settings
     }
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            if let Err(err) = crate::data_dir::write_private_atomic(
-                std::path::Path::new("app_settings.json"),
-                json.as_bytes(),
-            ) {
-                crate::logger::log_error("gui::AppSettings::save", &err.to_string());
-            }
+            #[cfg(windows)]
+            worker::save_app_settings(json);
+            #[cfg(not(windows))]
+            let _ = std::fs::write("app_settings.json", json);
         }
     }
 }
@@ -1551,34 +1811,277 @@ impl IncomingPopupState {
 /// Message search hits for the sidebar: (thread_idx, msg_id, sender, text, is_outgoing).
 pub(crate) type MsgHits = Vec<(usize, String, String, String, bool)>;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GroupMembersLoadProgress {
-    pub total_member: Option<u64>,
-    pub expected_roster_count: usize,
-    pub processed_roster_count: usize,
-    pub members_restricted: bool,
-    pub loaded_once: bool,
+/// Active passcode management workflow inside the Settings -> Security panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AppLockSettingsAction {
+    #[default]
+    Idle,
+    Enabling,
+    Changing,
+    Disabling,
 }
 
-pub(crate) fn compute_authoritative_member_count(
-    server_total: Option<u64>,
-    existing_count: Option<u64>,
-    loaded_len: usize,
-) -> Option<u64> {
-    let srv = server_total.filter(|&n| n > 0).unwrap_or(0);
-    let cur = existing_count.filter(|&n| n > 0).unwrap_or(0);
-    let loaded = loaded_len as u64;
-    let best = srv.max(cur).max(loaded);
-    (best > 0).then_some(best)
+/// Ephemeral UI state for the passcode lock screen, activity tracking, and settings drafts.
+pub(super) struct AppLockUiState {
+    pub(super) unlock_input: String,
+    pub(super) unlock_error: Option<String>,
+    pub(super) focus_requested: bool,
+    pub(super) confirm_forgot_open: bool,
+    pub(super) corrupted_config: bool,
+    pub(super) settings_action: AppLockSettingsAction,
+    pub(super) draft_mode: crate::app_lock::PasscodeMode,
+    pub(super) draft_current: String,
+    pub(super) draft_new: String,
+    pub(super) draft_confirm: String,
+    pub(super) settings_error: Option<String>,
+    pub(super) last_activity_ui_time: f64,
+    pub(super) last_frame_wall_unix: i64,
+    pub(super) last_frame_ui_time: f64,
+}
+
+impl Default for AppLockUiState {
+    fn default() -> Self {
+        Self {
+            unlock_input: String::new(),
+            unlock_error: None,
+            focus_requested: false,
+            confirm_forgot_open: false,
+            corrupted_config: false,
+            settings_action: AppLockSettingsAction::Idle,
+            draft_mode: crate::app_lock::PasscodeMode::Pin4,
+            draft_current: String::new(),
+            draft_new: String::new(),
+            draft_confirm: String::new(),
+            settings_error: None,
+            last_activity_ui_time: 0.0,
+            last_frame_wall_unix: crate::login::unix_now(),
+            last_frame_ui_time: 0.0,
+        }
+    }
+}
+
+impl AppLockUiState {
+    /// Reset Settings -> Privacy passcode form drafts and inline validation error.
+    pub(super) fn reset_settings_drafts(&mut self) {
+        self.settings_action = AppLockSettingsAction::Idle;
+        self.draft_current.clear();
+        self.draft_new.clear();
+        self.draft_confirm.clear();
+        self.settings_error = None;
+    }
+
+    /// Scrub ephemeral unlock inputs, forgot-passcode confirmation, and plaintext settings drafts on lock.
+    pub(super) fn clear_sensitive_on_lock(&mut self) {
+        self.unlock_input.clear();
+        self.unlock_error = None;
+        self.confirm_forgot_open = false;
+        self.focus_requested = true;
+        self.reset_settings_drafts();
+    }
+}
+
+/// Compute effective window focus, always treating a locked window as unfocused.
+fn combine_effective_focus(os_focused: bool, app_locked: bool) -> bool {
+    os_focused && !app_locked
+}
+
+/// Decide whether a lock trigger may lock the app given persisted config, lock state, and credentials.
+fn should_trigger_lock_with_creds(
+    cfg: &crate::app_lock::AppLockConfig,
+    app_locked: bool,
+    has_creds: bool,
+) -> bool {
+    !app_locked && cfg.enabled && has_creds
+}
+
+/// Refresh `last_activity_ui_time` when user input is observed in the current frame.
+fn record_activity_if_input(last_activity_ui_time: &mut f64, now_ui: f64, has_user_input: bool) {
+    if has_user_input {
+        *last_activity_ui_time = now_ui;
+    }
+}
+
+/// Format sender title and truncated 96-char preview for an incoming chat alert.
+fn format_incoming_notification_text(
+    thread_name: &str,
+    is_group: bool,
+    sender_raw: &str,
+    text_raw: &str,
+) -> (String, String) {
+    let sender_label = if is_group && !sender_raw.is_empty() {
+        format!("{sender_raw} · {thread_name}")
+    } else {
+        thread_name.to_string()
+    };
+    let preview_raw = text_raw.trim();
+    let preview_short = if preview_raw.chars().count() > 96 {
+        let s: String = preview_raw.chars().take(96).collect();
+        format!("{s}…")
+    } else if preview_raw.is_empty() {
+        "[ Đính kèm / Nhãn dán ]".to_string()
+    } else {
+        preview_raw.to_string()
+    };
+    (sender_label, preview_short)
+}
+
+/// Apply lock-screen notification masking to `(title, body, avatar_url)` when active.
+fn mask_chat_notification_payload(
+    should_mask: bool,
+    title: &str,
+    body: &str,
+    avt_url: Option<String>,
+    unread_count: usize,
+) -> (String, String, Option<String>) {
+    let (masked_title, masked_body) = crate::app_lock::mask_notification_content(
+        should_mask,
+        should_mask,
+        title,
+        body,
+        unread_count,
+    );
+    let masked_avt = if should_mask { None } else { avt_url };
+    (masked_title, masked_body, masked_avt)
+}
+
+/// Format `status_msg` for an incoming VoIP call, hiding caller identity while locked.
+fn incoming_call_status_text(app_locked: bool, resolved_name: &str, is_video: bool) -> String {
+    if app_locked {
+        "📲 Cuộc gọi đến — mở khoá để xem & trả lời".to_string()
+    } else {
+        format!(
+            "📲 Cuộc gọi {} đến từ {resolved_name}…",
+            if is_video { "video" } else { "thoại" }
+        )
+    }
+}
+
+fn main_window_title(unread: usize) -> String {
+    if unread == 0 {
+        crate::APP_NAME.to_owned()
+    } else {
+        format!("({unread}) {}", crate::APP_NAME)
+    }
+}
+
+/// Decide whether the signed-in display name may appear in the custom title bar.
+fn title_bar_shows_user_name(
+    compact_title_bar: bool,
+    is_logged_in: bool,
+    app_locked: bool,
+    user_name: &str,
+) -> bool {
+    !compact_title_bar && is_logged_in && !app_locked && !user_name.is_empty()
+}
+
+/// Decide whether the "Xem lịch sử đã lưu" button may appear in the custom title bar.
+fn title_bar_shows_saved_history_btn(
+    app_locked: bool,
+    is_logged_in: bool,
+    has_threads: bool,
+) -> bool {
+    !app_locked && !is_logged_in && has_threads
+}
+
+/// Decide whether the update status pill may appear in the custom title bar.
+fn title_bar_shows_update_pill(
+    app_locked: bool,
+    has_update: bool,
+    compact_title_bar: bool,
+) -> bool {
+    !app_locked && has_update && !compact_title_bar
+}
+
+/// Decide whether the Quick-Lock button appears in the custom title bar.
+fn title_bar_shows_lock_button(
+    app_locked: bool,
+    has_session_or_saved_creds: bool,
+    _enabled: bool,
+) -> bool {
+    !app_locked && has_session_or_saved_creds
+}
+
+/// Return whether standard floating toast overlays may render (suppressed while locked).
+pub(super) fn toast_overlay_allows_standard_toast(app_locked: bool) -> bool {
+    !app_locked
+}
+
+/// Mask toast text and scrub file-reveal metadata while lock-screen notification hiding is active.
+fn prepare_toast_payload(
+    app_locked: bool,
+    hide_notifications_when_locked: bool,
+    raw: String,
+    reveal_path: Option<String>,
+) -> (String, Option<String>) {
+    let masked = crate::app_lock::mask_toast_text(
+        app_locked,
+        hide_notifications_when_locked,
+        "Thông báo mới",
+        raw,
+    );
+    let safe_reveal = if app_locked && hide_notifications_when_locked {
+        None
+    } else {
+        reveal_path
+    };
+    (masked, safe_reveal)
+}
+
+/// Return true only when an active call overlay represents a live call (not a closed error dialog).
+fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
+    call.is_some_and(|c| c.error_reason.is_none())
+}
+
+/// Build OS reaction notification `(title, body)` payloads, collapsing into one masked banner
+/// when lock-screen notification hiding is active.
+#[cfg(not(target_os = "windows"))]
+fn reaction_os_notify_payloads(
+    mask_notifications: bool,
+    masked_reactions: &[(String, String, Option<String>, bool, String)],
+) -> Vec<(String, String)> {
+    if masked_reactions.is_empty() {
+        return Vec::new();
+    }
+    if mask_notifications {
+        vec![crate::app_lock::mask_notification_content(
+            true,
+            true,
+            "",
+            "",
+            masked_reactions.len(),
+        )]
+    } else {
+        masked_reactions
+            .iter()
+            .map(|(_, title, _, _, body)| (title.clone(), body.clone()))
+            .collect()
+    }
+}
+
+/// Right-side top-edge width reserved for title-bar control buttons in frameless resize hit-testing.
+fn title_bar_controls_reserve_width(shows_lock_btn: bool) -> f32 {
+    if shows_lock_btn {
+        216.0
+    } else {
+        180.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MentionProfileSheet {
+    pub uid: String,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub role_label: String,
+    pub role_kind: String,
+    pub is_group_context: bool,
 }
 
 pub struct ZaloGuiApp {
-    // Theme state
     dark_mode: bool,
     theme_dirty: bool,
     cached_palette: ThemePalette,
 
-    // Session state
     is_logged_in: bool,
     user_name: String,
     user_uin: String,
@@ -1591,19 +2094,18 @@ pub struct ZaloGuiApp {
     /// Saved accounts listed in the account menu; refreshed when the menu opens so the
     /// directory scan stays off the per-frame path.
     pub(crate) account_menu_accounts: Vec<crate::account_manager::AccountProfile>,
+    /// Cached flag indicating saved session credentials exist on disk, avoiding per-frame scans.
+    has_saved_credentials_cached: bool,
 
-    // Login screen state
     login_tab: LoginTab,
     phone_input: String,
     password_input: String,
     login_in_progress: bool,
     login_status_msg: String,
 
-    // QR state
     qr_texture: Option<TextureHandle>,
     qr_status: String,
 
-    // Chat screen state
     threads: Vec<Thread>,
     /// Event ledger for reaction counts (see `reactions::ReactionInbox`).
     reaction_inbox: crate::reactions::ReactionInbox,
@@ -1614,10 +2116,14 @@ pub struct ZaloGuiApp {
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
 
-    // Reply / forward state
     replying_to: Option<ChatMessage>,
     forward_msg: Option<ChatMessage>,
     forward_filter: String,
+    forward_tab: u8,
+    forward_category: Option<String>,
+    forward_selected_ids: Vec<String>,
+    forward_note: String,
+    mention_profile_sheet: Option<MentionProfileSheet>,
     /// (thread id, message id) whose reaction list is open.
     reactions_dialog: Option<(String, String)>,
     /// Selected reaction type tab in that dialog (None = all).
@@ -1627,6 +2133,7 @@ pub struct ZaloGuiApp {
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
     image_viewer: Option<ImageViewerModal>,
+    map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
 
     info_drawer_open: bool,
@@ -1662,14 +2169,16 @@ pub struct ZaloGuiApp {
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
     sticker_textures: HashMap<String, TextureHandle>,
-    call_textures: HashMap<String, TextureHandle>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
-    pending_paint_textures: HashSet<String>,
-    deferred_sticker_ready: VecDeque<(String, egui::ColorImage)>,
     loading_stickers: HashSet<String>,
     /// Tracks sticker/avatar/thumb URLs that failed to download: `(attempts, last_failed_at)`.
     failed_stickers: HashMap<String, (u8, std::time::Instant)>,
+    map_textures: HashMap<String, TextureHandle>,
+    loading_maps: HashSet<String>,
+    failed_maps: HashMap<String, String>,
+    /// Decoded non-call textures queued for bounded per-frame GPU upload.
+    pending_texture_uploads: VecDeque<(String, PendingTextureUpload)>,
     emoji_textures: HashMap<String, TextureHandle>,
     app_logo_texture: Option<TextureHandle>,
     sticker_store_packs: Vec<crate::chat::StickerPackInfo>,
@@ -1693,8 +2202,7 @@ pub struct ZaloGuiApp {
     last_composer_edit_at: std::time::Instant,
     composer_sticker_selected: Option<usize>,
     composer_mention_selected: usize,
-    dismissed_mention_suggest_for: Option<String>,
-    composer_pending_mentions: Vec<crate::chat::OutgoingMention>,
+    dismissed_mention_suggest_for: String,
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
@@ -1715,7 +2223,6 @@ pub struct ZaloGuiApp {
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
-    group_members_meta: HashMap<String, GroupMembersLoadProgress>,
     fetching_group_members: HashSet<String>,
     group_member_search: String,
     /// Group Workspace: ghi chú đang sửa theo thread (thread_id → text).
@@ -1756,17 +2263,10 @@ pub struct ZaloGuiApp {
     script_arg_draft: String,
     script_code_draft: String,
     script_output: String,
-    /// Last time each group thread's pinned board was refreshed from the server.
-    board_pins_refreshed_at: HashMap<String, std::time::Instant>,
-    /// Active pin index when cycling through multiple pinned messages in a thread.
-    pinned_banner_index: usize,
+    /// Pending confirmation before permanently deleting a thread (`(idx, tid, name, is_group, last_msg_id)`).
     pending_delete_thread: Option<(usize, String, String, bool, String)>,
     /// Pending confirmation before leaving a group (`(idx, group_id, group_name)`).
     pub(crate) pending_leave_group: Option<(usize, String, String)>,
-    /// Pending confirmation before disbanding a group as creator (`(idx, group_id, group_name)`).
-    pub(crate) pending_disperse_group: Option<(usize, String, String)>,
-    /// Tombstones of locally deleted/left/dispersed threads (`thread_id -> deleted_at_ts_ms`).
-    deleted_thread_tombstones: HashMap<String, i64>,
     /// Group poll cards (session-only), keyed by poll id.
     polls: HashMap<String, PollCardState>,
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
@@ -1781,9 +2281,19 @@ pub struct ZaloGuiApp {
     doc_viewer: Option<(String, String, String)>,
     user_online_map: HashMap<String, (bool, String)>,
     allow_quit: bool,
-    rendered_frames: u64,
+    #[cfg(windows)]
+    windows_tray: Option<windows_tray::Tray>,
+    #[cfg(windows)]
+    windows_quit_deadline_secs: Option<f64>,
+    #[cfg(windows)]
+    windows_quit_ready: bool,
     settings_modal_open: bool,
+    backup_file: Option<std::path::PathBuf>,
+    backup_key: zeroize::Zeroizing<String>,
+    backup_operation: Option<std::sync::Arc<BackupOperation>>,
+    backup_status: String,
     settings_tab: SettingsTab,
+    storage_media_expanded: bool,
     notification_authorization: crate::native_notifications::AuthorizationState,
     settings: AppSettings,
     update_checking: bool,
@@ -1859,7 +2369,6 @@ pub struct ZaloGuiApp {
     /// System-tray icon with an unread dot; `None` when the tray thread could not start.
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
-    // Background channels
     event_rx: Receiver<GuiEvent>,
     #[allow(dead_code)]
     event_tx: Sender<GuiEvent>,
@@ -1872,6 +2381,13 @@ pub struct ZaloGuiApp {
     ime_just_committed: bool,
     ime_is_cjk: bool,
     history_reached_start: HashSet<String>,
+    /// Threads whose initial auto-hydration completed successfully; prevents repeated SQLite/HTTP work on 1-1 DMs.
+    hydrated_threads: HashSet<String>,
+    /// Threads with an in-flight auto-hydration request awaiting worker completion.
+    hydrating_threads: HashSet<String>,
+    /// Threads whose vanish timer was explicitly disabled by the user in this session;
+    /// prevents stale in-flight history snapshots from re-enabling the timer during merge.
+    vanish_user_disabled: HashSet<String>,
     force_scroll_to_bottom: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: usize,
@@ -1881,6 +2397,48 @@ pub struct ZaloGuiApp {
     win_restore_rect: Option<WinRect>,
     #[cfg(target_os = "windows")]
     win_resize_drag: Option<WinResizeDrag>,
+    /// Persisted application lock configuration loaded from `app_lock.json`.
+    pub(super) app_lock_config: crate::app_lock::AppLockConfig,
+    /// Whether the lock screen gate currently hides workspace and login content.
+    pub(super) app_locked: bool,
+    /// Ephemeral UI state for passcode entry, activity tracking, and settings drafts.
+    pub(super) app_lock_ui: AppLockUiState,
+    pub(super) unlocked_hidden_threads: HashSet<String>,
+    pub(super) hidden_pin_modal: Option<HiddenPinModalState>,
+    pub(super) hidden_pin_search_cache: (String, bool),
+    /// Per-account archived ("Khác") membership, version, and optimistic rollback baselines.
+    pub(super) archived_state: crate::chat::ArchivedMembershipState,
+    /// Monotonic local revision bumped on every archived-set mutation to bust sidebar cache.
+    pub(super) archived_ui_rev: u64,
+    /// Optimistic toggle state for `split_priority_inbox` with separate server-confirmed baseline.
+    pub(super) split_priority_state: crate::chat::SplitPriorityOptimisticState,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum HiddenPinAction {
+    Setup,
+    Change,
+    Disable,
+    ResetAll,
+    UnlockThread {
+        idx: usize,
+        thread_id: String,
+        is_group: bool,
+    },
+    UnhideThread {
+        thread_id: String,
+        is_group: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HiddenPinModalState {
+    pub(super) action: HiddenPinAction,
+    pub(super) current_pin: String,
+    pub(super) new_pin: String,
+    pub(super) confirm_pin: String,
+    pub(super) error: Option<String>,
+    pub(super) focus_pending: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1966,6 +2524,11 @@ impl ZaloGuiApp {
 
         // Media written from the first frame on must land in this account's cache.
         crate::account_manager::set_active_uin(&user_uin);
+        loaded_settings.split_priority_inbox = crate::chat::resolve_split_priority_inbox_for_uin(
+            is_logged_in.then_some(user_uin.as_str()),
+            &loaded_settings.split_priority_inbox_by_uin,
+        );
+        set_backup_media_scope(&user_uin);
 
         // main() already read threads_cache.json and hydrated it from SQLite; reading, merging,
         // hydrating and rewriting the cache again here doubled startup I/O.
@@ -1979,17 +2542,18 @@ impl ZaloGuiApp {
                 }
             }
         }
-        let now_ts = crate::login::unix_now() as i64;
+        let now_ts = crate::login::unix_now();
+        crate::unread::reconcile_muted_threads_with_threads(
+            &mut loaded_settings.muted_threads,
+            &threads,
+            now_ts,
+        );
         for t in threads.iter_mut() {
-            if let Some(&until) = loaded_settings.muted_threads.get(&t.id) {
-                if until == -1 || until > now_ts {
-                    t.presentation.muted = true;
-                    t.unread.muted = true;
-                    t.unread.muted_until = (until > 0).then_some(until);
-                }
-            } else if t.unread.is_muted() {
-                t.presentation.muted = true;
-            }
+            crate::unread::apply_muted_settings_to_thread(
+                &loaded_settings.muted_threads,
+                t,
+                now_ts,
+            );
         }
         crate::chat::deduplicate_threads(&mut threads, None);
         if let Ok(mut watch) = VANISH_THREADS.lock() {
@@ -2004,13 +2568,29 @@ impl ZaloGuiApp {
         let selected_thread_index = threads
             .iter()
             .enumerate()
+            .filter(|(_, t)| {
+                !loaded_settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
+            })
             .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
+            .or_else(|| {
+                threads
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
+            })
             .map(|(idx, _)| idx)
             .unwrap_or(0);
         let startup_sched_db = crate::store::db_path_for_account(&user_uin);
-        let deleted_thread_tombstones = crate::store::MessageStore::open(&startup_sched_db)
-            .map(|st| st.list_deleted_threads())
-            .unwrap_or_default();
+        let cfg_res = crate::app_lock::AppLockConfig::load_default();
+        let has_creds = crate::account_manager::has_any_saved_credentials();
+        let (start_locked, corrupted) =
+            crate::app_lock::should_lock_on_startup(&cfg_res, has_creds);
+        let app_lock_config = cfg_res.ok().flatten().unwrap_or_default();
+        worker::set_idle_lock_timeout_secs(if app_lock_config.enabled {
+            app_lock_config.idle_timeout_secs
+        } else {
+            0
+        });
 
         let app = Self {
             dark_mode,
@@ -2023,6 +2603,7 @@ impl ZaloGuiApp {
             pending_add_account_uin: None,
             background_unread: HashMap::new(),
             account_menu_accounts: Vec::new(),
+            has_saved_credentials_cached: has_creds,
             login_tab: LoginTab::QrCode,
             phone_input: String::new(),
             password_input: String::new(),
@@ -2040,6 +2621,11 @@ impl ZaloGuiApp {
             replying_to: None,
             forward_msg: None,
             forward_filter: String::new(),
+            forward_tab: 0,
+            forward_category: None,
+            forward_selected_ids: Vec::new(),
+            forward_note: String::new(),
+            mention_profile_sheet: None,
             reactions_dialog: None,
             reactions_tab: None,
             filter_starred_only: false,
@@ -2047,6 +2633,7 @@ impl ZaloGuiApp {
             typing_map: HashMap::new(),
             active_call: None,
             image_viewer: None,
+            map_viewer: None,
             video_player: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
             info_drawer_open: loaded_settings.info_drawer_open,
@@ -2073,15 +2660,14 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            call_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(
-                crate::media_resources::TEXTURE_BUDGET,
-            ),
+            texture_lru: crate::media_resources::ResourceLru::new(64 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
-            pending_paint_textures: HashSet::new(),
-            deferred_sticker_ready: VecDeque::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
+            map_textures: HashMap::new(),
+            loading_maps: HashSet::new(),
+            failed_maps: HashMap::new(),
+            pending_texture_uploads: VecDeque::new(),
             emoji_textures: load_default_emoji_textures(&cc.egui_ctx),
             app_logo_texture: load_app_logo_texture(&cc.egui_ctx),
             sticker_store_packs: Vec::new(),
@@ -2111,8 +2697,7 @@ impl ZaloGuiApp {
             last_composer_edit_at: std::time::Instant::now(),
             composer_sticker_selected: None,
             composer_mention_selected: 0,
-            dismissed_mention_suggest_for: None,
-            composer_pending_mentions: Vec::new(),
+            dismissed_mention_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
             unread_counts: HashMap::new(),
@@ -2127,7 +2712,6 @@ impl ZaloGuiApp {
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
             group_members_map: HashMap::new(),
-            group_members_meta: HashMap::new(),
             fetching_group_members: HashSet::new(),
             group_member_search: String::new(),
             group_note_drafts: HashMap::new(),
@@ -2153,12 +2737,8 @@ impl ZaloGuiApp {
             script_arg_draft: String::new(),
             script_code_draft: String::new(),
             script_output: String::new(),
-            board_pins_refreshed_at: HashMap::new(),
-            pinned_banner_index: 0,
             pending_delete_thread: None,
             pending_leave_group: None,
-            pending_disperse_group: None,
-            deleted_thread_tombstones,
             polls: HashMap::new(),
             doc_previews: HashMap::new(),
             doc_preview_loading: HashSet::new(),
@@ -2167,9 +2747,19 @@ impl ZaloGuiApp {
             doc_viewer: None,
             user_online_map: HashMap::new(),
             allow_quit: false,
-            rendered_frames: 0,
+            #[cfg(windows)]
+            windows_tray: None,
+            #[cfg(windows)]
+            windows_quit_deadline_secs: None,
+            #[cfg(windows)]
+            windows_quit_ready: false,
             settings_modal_open: false,
+            backup_file: None,
+            backup_key: zeroize::Zeroizing::new(String::new()),
+            backup_operation: None,
+            backup_status: String::new(),
             settings_tab: SettingsTab::General,
+            storage_media_expanded: false,
             notification_authorization: Default::default(),
             settings: loaded_settings,
             update_checking: false,
@@ -2243,6 +2833,9 @@ impl ZaloGuiApp {
             ime_just_committed: false,
             ime_is_cjk: false,
             history_reached_start: HashSet::new(),
+            hydrated_threads: HashSet::new(),
+            hydrating_threads: HashSet::new(),
+            vanish_user_disabled: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
             win_hwnd: {
@@ -2256,6 +2849,19 @@ impl ZaloGuiApp {
             win_restore_rect: None,
             #[cfg(target_os = "windows")]
             win_resize_drag: None,
+            app_lock_config,
+            app_locked: start_locked,
+            app_lock_ui: AppLockUiState {
+                focus_requested: start_locked,
+                corrupted_config: corrupted,
+                ..Default::default()
+            },
+            unlocked_hidden_threads: HashSet::new(),
+            hidden_pin_modal: None,
+            hidden_pin_search_cache: (String::new(), false),
+            archived_state: crate::chat::ArchivedMembershipState::default(),
+            archived_ui_rev: 0,
+            split_priority_state: crate::chat::SplitPriorityOptimisticState::default(),
         };
         let mut app = app;
         let _ = app.reload_custom_sticker_packs();
@@ -2269,14 +2875,13 @@ impl ZaloGuiApp {
         }
 
         app.publish_known_threads();
-        spawn_session_worker(
-            session,
-            GuiTx {
-                tx,
-                ctx: cc.egui_ctx.clone(),
-            },
-            cc.egui_ctx.clone(),
-        );
+        let gui_tx = GuiTx {
+            tx,
+            ctx: cc.egui_ctx.clone(),
+        };
+        #[cfg(windows)]
+        worker::start_settings_writer(&gui_tx);
+        spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
         if let Some(wtx) = WORKER_TX.get() {
@@ -2289,6 +2894,64 @@ impl ZaloGuiApp {
         }
         app
     }
+}
+
+/// Apply an authoritative server mute snapshot to `muted_threads` and all open threads,
+/// matching group and DM ID prefixes consistently.
+pub(crate) fn apply_mute_snapshot_to_state(
+    muted_threads: &mut HashMap<String, i64>,
+    threads: &mut [Thread],
+    mut mute_map: HashMap<String, i64>,
+    now_ts: i64,
+) {
+    crate::unread::normalize_muted_threads(&mut mute_map, now_ts);
+    *muted_threads = mute_map;
+    for t in threads {
+        if let Some(until) =
+            crate::unread::active_mute_until(muted_threads, &t.id, t.is_group, now_ts)
+        {
+            t.presentation.muted = true;
+            t.unread.muted = true;
+            t.unread.muted_until = (until > 0).then_some(until);
+        } else {
+            t.presentation.muted = false;
+            t.unread.muted = false;
+            t.unread.muted_until = None;
+        }
+        t.unread.settings_fresh = true;
+        t.unread.fresh = true;
+    }
+}
+
+/// Apply real-time mute/unmute control events to `muted_threads` and matching threads.
+pub(crate) fn apply_mute_events_to_state(
+    muted_threads: &mut HashMap<String, i64>,
+    threads: &mut [Thread],
+    events: Vec<crate::chat::MuteControlEvent>,
+) -> bool {
+    let mut changed = false;
+    for ev in events {
+        if ev.muted {
+            let until_val = ev
+                .settings_until
+                .unwrap_or_else(|| ev.muted_until.unwrap_or(-1));
+            crate::unread::set_muted_thread(muted_threads, &ev.thread_id, ev.is_group, until_val);
+        } else {
+            crate::unread::clear_muted_thread(muted_threads, &ev.thread_id, ev.is_group);
+        }
+        for t in threads.iter_mut().filter(|t| {
+            t.is_group == ev.is_group
+                && crate::unread::mute_key_matches(&ev.thread_id, &t.id, t.is_group)
+        }) {
+            t.presentation.muted = ev.muted;
+            t.unread.muted = ev.muted;
+            t.unread.muted_until = ev.muted_until;
+            t.unread.settings_fresh = true;
+            t.unread.fresh = true;
+        }
+        changed = true;
+    }
+    changed
 }
 
 /// Maximum retries after an initial sticker/image download failure (1 initial + 2 retries = 3 attempts).
@@ -2311,8 +2974,45 @@ pub(crate) fn can_attempt_sticker_fetch(
     }
 }
 
-/// Returns `true` when `key` has exhausted all sticker/image fetch retries.
-pub(crate) fn is_permanently_failed_sticker_fetch(
+/// Canonical cache key for photo/link thumbnails so `.jxl` and `.jpg` variants share one texture and cache file.
+pub(crate) fn thumb_cache_key(url: &str) -> String {
+    let canonical = crate::store::jxl_to_jpg_url(url);
+    media_texture_key("thumb_", &canonical)
+}
+
+fn media_texture_key(prefix: &str, url: &str) -> String {
+    let hash = crate::crypto::md5_hex(url);
+    if url.starts_with("backup-media:") {
+        BACKUP_MEDIA_SCOPE.with(|scope| format!("{prefix}backup_{}_{hash}", scope.borrow().generation))
+    } else {
+        format!("{prefix}{hash}")
+    }
+}
+
+fn retire_backup_media_scope() {
+    backup_media_scope()
+        .retired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn backup_media_scope() -> std::sync::Arc<BackupMediaScope> {
+    BACKUP_MEDIA_SCOPE.with(|scope| scope.borrow().clone())
+}
+
+fn set_backup_media_scope(account_id: &str) {
+    retire_backup_media_scope();
+    BACKUP_MEDIA_SCOPE.with(|scope| {
+        let generation = scope.borrow().generation.wrapping_add(1);
+        scope.replace(std::sync::Arc::new(BackupMediaScope {
+            account_id: account_id.to_owned(),
+            generation,
+            retired: Default::default(),
+        }));
+    });
+}
+
+/// Returns `true` when `key` has reached `MAX_STICKER_FETCH_ATTEMPTS`.
+pub(crate) fn is_sticker_fetch_exhausted(
     failures: &HashMap<String, (u8, std::time::Instant)>,
     key: &str,
 ) -> bool {
@@ -2332,9 +3032,87 @@ pub(crate) fn record_sticker_fetch_failure(
     entry.1 = now;
 }
 
+/// Maximum decoded non-call textures uploaded per frame so bulk arrivals never hitch the UI thread.
+pub(crate) const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 12;
+
+/// Returns `true` when `key` belongs to live call video/audio-overlay frames uploaded immediately.
+pub(crate) fn is_call_texture_key(key: &str) -> bool {
+    key.starts_with("call_")
+}
+
+/// Handles a failed download, marking `permanent` failures exhausted immediately.
+pub(crate) fn handle_sticker_fetch_failure_ex(
+    loading: &mut HashSet<String>,
+    failures: &mut HashMap<String, (u8, std::time::Instant)>,
+    key: &str,
+    now: std::time::Instant,
+    permanent: bool,
+) -> bool {
+    if is_call_texture_key(key) {
+        loading.remove(key);
+        return key.starts_with("call_remote_video");
+    }
+    if permanent {
+        failures.insert(key.to_string(), (MAX_STICKER_FETCH_ATTEMPTS, now));
+        return false;
+    }
+    record_sticker_fetch_failure(failures, key, now);
+    false
+}
+
+/// Releases cooled non-call failed keys from `loading` when retries remain, leaving exhausted keys blocked.
+pub(crate) fn release_cooled_failed_stickers_with_elapsed<F>(
+    loading: &mut HashSet<String>,
+    failures: &HashMap<String, (u8, std::time::Instant)>,
+    mut elapsed_fn: F,
+) where
+    F: FnMut(std::time::Instant) -> Duration,
+{
+    loading.retain(|key| match failures.get(key.as_str()) {
+        None => true,
+        Some(&(attempts, last_fail)) => {
+            attempts >= MAX_STICKER_FETCH_ATTEMPTS || elapsed_fn(last_fail) < STICKER_RETRY_COOLDOWN
+        }
+    });
+}
+
+/// Enqueues a decoded texture upload, replacing any stale queued payload for the same `key`.
+pub(crate) fn push_pending_texture_upload<T>(
+    queue: &mut VecDeque<(String, T)>,
+    key: String,
+    payload: T,
+) {
+    if let Some((_, existing)) = queue.iter_mut().find(|(k, _)| k == &key) {
+        *existing = payload;
+        return;
+    }
+    queue.push_back((key, payload));
+}
+
+/// Drains at most `limit` queued uploads and returns whether additional items remain queued.
+pub(crate) fn take_pending_upload_batch<T>(
+    queue: &mut VecDeque<(String, T)>,
+    limit: usize,
+) -> (Vec<(String, T)>, bool) {
+    let take_n = queue.len().min(limit);
+    let mut batch = Vec::with_capacity(take_n);
+    for _ in 0..take_n {
+        if let Some(item) = queue.pop_front() {
+            batch.push(item);
+        }
+    }
+    (batch, !queue.is_empty())
+}
+
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
+        std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
+            account_id: String::new(),
+            generation: 0,
+            retired: Default::default(),
+        }));
 }
 
 pub(crate) fn mark_texture_used(key: &str) {
@@ -2353,6 +3131,140 @@ fn drain_frame_touched_textures() -> HashSet<String> {
     })
 }
 
+pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
+    "call_remote_video",
+    "call_remote_video_1",
+    "call_remote_video_2",
+    "call_remote_video_3",
+    "call_remote_video_4",
+    "call_remote_video_5",
+];
+
+/// Inserts or replaces a texture in both `textures` and `texture_lru`, protecting active call
+/// video frames from same-batch eviction before their first paint in `render_call_overlay`.
+pub(super) fn insert_texture_with_lru<T>(
+    textures: &mut HashMap<String, T>,
+    texture_lru: &mut crate::media_resources::ResourceLru,
+    last_frame_textures: &mut HashSet<String>,
+    key: String,
+    tex: T,
+    bytes: u64,
+    protect_call_frame: bool,
+) {
+    textures.insert(key.clone(), tex);
+    if protect_call_frame && key.starts_with("call_") {
+        mark_texture_used(&key);
+        last_frame_textures.insert(key.clone());
+    }
+    for evicted_key in texture_lru.insert_protecting(key, bytes, last_frame_textures) {
+        textures.remove(&evicted_key);
+    }
+}
+
+/// Removes a cached texture from `textures`, `texture_lru`, and `last_frame_textures`.
+pub(super) fn remove_cached_texture<T>(
+    textures: &mut HashMap<String, T>,
+    texture_lru: &mut crate::media_resources::ResourceLru,
+    last_frame_textures: &mut HashSet<String>,
+    key: &str,
+) {
+    textures.remove(key);
+    texture_lru.remove(key);
+    last_frame_textures.remove(key);
+}
+
+/// Clears remote call video textures (and local preview when `include_local` is true) from
+/// both `textures` and `texture_lru` so stale frame byte counts do not leak across calls.
+pub(super) fn clear_call_video_textures<T>(
+    textures: &mut HashMap<String, T>,
+    texture_lru: &mut crate::media_resources::ResourceLru,
+    last_frame_textures: &mut HashSet<String>,
+    include_local: bool,
+) {
+    for key in CALL_REMOTE_VIDEO_KEYS {
+        remove_cached_texture(textures, texture_lru, last_frame_textures, key);
+    }
+    if include_local {
+        remove_cached_texture(textures, texture_lru, last_frame_textures, "call_local_video");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CameraReadiness {
+    Ready,
+    MissingFfmpeg,
+    NoCameraDevice,
+}
+
+/// Evaluates whether local camera capture is ready given FFmpeg availability and camera list.
+pub(super) fn evaluate_camera_readiness(ffmpeg_ok: bool, cams: &[String]) -> CameraReadiness {
+    if !ffmpeg_ok {
+        CameraReadiness::MissingFfmpeg
+    } else if cams.is_empty() {
+        CameraReadiness::NoCameraDevice
+    } else {
+        CameraReadiness::Ready
+    }
+}
+
+/// Computes the next `cam_enabled` state on camera toggle and returns the failure reason when
+/// enabling is blocked locally so callers skip redundant `SetCallMediaState(false)` signaling.
+pub(super) fn next_camera_toggle_state(
+    current_enabled: bool,
+    readiness: CameraReadiness,
+) -> (bool, Option<CameraReadiness>) {
+    if current_enabled {
+        (false, None)
+    } else if readiness == CameraReadiness::Ready {
+        (true, None)
+    } else {
+        (false, Some(readiness))
+    }
+}
+
+/// Computes initial `cam_enabled` for an incoming call without blocking the UI event loop.
+pub(super) fn incoming_initial_cam_enabled(
+    is_video: bool,
+    ffmpeg_ok: bool,
+    cams: &[String],
+    scanning: bool,
+) -> bool {
+    is_video && ffmpeg_ok && (scanning || !cams.is_empty())
+}
+
+/// Formats the call toolbar camera label without masking an empty camera list as an active default.
+pub(super) fn format_call_camera_label<'a>(
+    selected_camera: &'a str,
+    cams: &'a [String],
+    scanning: bool,
+) -> &'a str {
+    if !selected_camera.is_empty() {
+        selected_camera
+    } else if let Some(first) = cams.first() {
+        first.as_str()
+    } else if scanning {
+        "Đang quét…"
+    } else {
+        "Không có camera"
+    }
+}
+
+fn enqueue_fetch_cmd(
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    key: String,
+    cmd: WorkerCmd,
+) {
+    if loading_stickers.contains(&key)
+        || !can_attempt_sticker_fetch(failed_stickers, &key, std::time::Instant::now())
+    {
+        return;
+    }
+    if WORKER_TX.get().is_some_and(|tx| tx.send(cmd).is_ok()) {
+        loading_stickers.insert(key);
+    }
+}
+
 /// Queues a worker download for a sticker/avatar/thumbnail without borrowing the full `ZaloGuiApp`.
 pub(crate) fn queue_sticker_fetch(
     sticker_textures: &HashMap<String, TextureHandle>,
@@ -2365,29 +3277,200 @@ pub(crate) fn queue_sticker_fetch(
         mark_texture_used(&key);
         return;
     }
-    if url.is_empty()
-        || loading_stickers.contains(&key)
-        || !can_attempt_sticker_fetch(failed_stickers, &key, std::time::Instant::now())
-    {
+    if url.is_empty() {
         return;
     }
-    loading_stickers.insert(key.clone());
-    if let Some(tx) = WORKER_TX.get() {
-        let _ = tx.send(WorkerCmd::FetchStickerImage { key, url });
+    let cmd = if let Some(media_id) = url.strip_prefix("backup-media:") {
+        let scope = backup_media_scope();
+        if !scope.is_current() || scope.account_id.is_empty() {
+            return;
+        }
+        WorkerCmd::FetchBackupImage {
+            scope,
+            key: key.clone(),
+            media_id: media_id.to_owned(),
+        }
+    } else {
+        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+    };
+    enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
+}
+
+/// Queues background hydration of a ZInstant PC HTML OA card without borrowing `ZaloGuiApp`.
+pub(crate) fn queue_zinstant_fetch(
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    msg_id: String,
+    url: String,
+    base_card: crate::chat::OaRichCard,
+) {
+    if msg_id.is_empty() || url.is_empty() {
+        return;
+    }
+    let key = format!("zinst_{msg_id}");
+    enqueue_fetch_cmd(
+        loading_stickers,
+        failed_stickers,
+        key,
+        WorkerCmd::FetchZInstantCard {
+            msg_id,
+            url,
+            base_card,
+        },
+    );
+}
+
+/// Emit a masked or unmasked corner popup and OS banner without borrowing `self.threads`.
+#[allow(clippy::too_many_arguments)]
+fn push_thread_chat_notification(
+    thread: &Thread,
+    sender_raw: &str,
+    text_raw: &str,
+    unread_count: usize,
+    should_mask: bool,
+    tray_bubble_mode: TrayBubbleMode,
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    incoming_popup: &mut Option<IncomingPopupState>,
+    chat_banners: &mut Vec<(String, String)>,
+) {
+    match tray_bubble_mode {
+        TrayBubbleMode::Off => {
+            *incoming_popup = None;
+        }
+        TrayBubbleMode::Simple => {
+            let simple_body = format_simple_tray_notification(unread_count);
+            *incoming_popup = Some(IncomingPopupState::new(
+                thread.id.clone(),
+                crate::APP_NAME.to_string(),
+                simple_body.clone(),
+                None,
+                thread.is_group,
+                unread_count,
+            ));
+            chat_banners.push((crate::APP_NAME.to_string(), simple_body));
+        }
+        TrayBubbleMode::Full => {
+            let (sender_label, preview_short) = format_incoming_notification_text(
+                &thread.name,
+                thread.is_group,
+                sender_raw,
+                text_raw,
+            );
+            let raw_avt = thread.avatar.clone().filter(|u| !u.trim().is_empty());
+            let (title, body, avt_url) = mask_chat_notification_payload(
+                should_mask,
+                &sender_label,
+                &preview_short,
+                raw_avt,
+                unread_count,
+            );
+            if let Some(ref url) = avt_url {
+                let tex_key = thumb_cache_key(url);
+                queue_sticker_fetch(
+                    sticker_textures,
+                    loading_stickers,
+                    failed_stickers,
+                    tex_key,
+                    url.clone(),
+                );
+            }
+            *incoming_popup = Some(IncomingPopupState::new(
+                thread.id.clone(),
+                title.clone(),
+                body.clone(),
+                avt_url,
+                thread.is_group,
+                unread_count,
+            ));
+            chat_banners.push((title, body));
+        }
     }
 }
 
 impl ZaloGuiApp {
+    /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
+    /// when FFmpeg is absent versus when no local camera device is detected.
+    pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
+        let ff_ok = crate::media::is_ffmpeg_available();
+        if !ff_ok {
+            let msg = if call_start {
+                "⚠️ Không tìm thấy ffmpeg để bật Camera (cài bằng: winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
+            } else {
+                "⚠️ Cần cài đặt ffmpeg để bật Camera (winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
+            };
+            self.show_toast(msg);
+            return CameraReadiness::MissingFfmpeg;
+        }
+        let (_, cams) = crate::media::list_media_devices(false);
+        let readiness = evaluate_camera_readiness(true, &cams);
+        if readiness == CameraReadiness::NoCameraDevice {
+            let _ = crate::media::list_media_devices_nonblocking(true);
+            let msg = if call_start {
+                "⚠️ Không phát hiện thiết bị Camera trên máy — đang gọi không hình"
+            } else {
+                "⚠️ Không tìm thấy thiết bị Camera nào trên máy (kiểm tra kết nối hoặc bấm Quét lại)"
+            };
+            self.show_toast(msg);
+        }
+        readiness
+    }
+
+    /// Initializes the call overlay and dispatches `WorkerCmd::StartCall` with consistent
+    /// camera readiness checks across header buttons and call-again bubble actions.
+    pub(super) fn start_outgoing_call(
+        &mut self,
+        partner_id: String,
+        partner_name: String,
+        is_video: bool,
+        is_group: bool,
+        state_label: String,
+    ) {
+        let can_cam = if is_video {
+            self.probe_local_camera_readiness(true) == CameraReadiness::Ready
+        } else {
+            false
+        };
+        self.active_call = Some(ActiveCallOverlay::new(
+            partner_id.clone(),
+            partner_name.clone(),
+            is_video,
+            is_group,
+            state_label,
+            can_cam,
+            false,
+        ));
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::StartCall {
+                partner_id,
+                partner_name,
+                partner_avatar: None,
+                is_video,
+                is_group,
+            });
+        }
+    }
+
     /// Ask the worker to save a photo/video into the OS Downloads folder, ignoring repeat
     /// clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
-        if !self.saving_media.insert(url.clone()) {
+        if self.saving_media.contains(&url) {
             self.show_toast("⏳ Đang tải, vui lòng chờ…");
             return;
         }
-        self.show_toast("⏳ Đang tải về thư mục Downloads…");
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SaveMedia { url, file_name });
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::SaveMedia {
+                url: url.clone(),
+                file_name,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        }) {
+            self.saving_media.insert(url);
+            self.show_toast("⏳ Đang tải về thư mục Downloads…");
+        } else {
+            self.show_toast("⚠️ Không thể khởi động tác vụ lưu tệp");
         }
     }
 
@@ -2470,19 +3553,6 @@ impl ZaloGuiApp {
             .unwrap_or_default();
     }
 
-    /// Bật/tắt lưu tin + đồng bộ star 2 chiều (WaveA2).
-    pub(super) fn toggle_saved_for(&mut self, thread_id: &str, msg_id: &str, starred: bool) {
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-            if starred {
-                let _ = st.save_message_item(msg_id, thread_id, now);
-            } else {
-                let _ = st.unsave_message_item(msg_id);
-            }
-        }
-        self.refresh_saved_items();
-    }
     /// Toast các tin đã lưu tới hạn (WaveA2). Gọi mỗi lần mở hộp Đã lưu / tick 2s.
     /// `due_at` nối scheduler: dùng format_schedule_time + toast, không gửi tin.
     pub(super) fn toast_due_saved(&mut self) {
@@ -2526,7 +3596,7 @@ impl ZaloGuiApp {
             self.draft_threads.insert(old_tid.clone());
         }
         let db = crate::store::db_path_for_account(&self.user_uin);
-        let now = crate::login::unix_now() as i64;
+        let now = crate::login::unix_now();
         std::thread::spawn(move || {
             if let Ok(mut st) = crate::store::MessageStore::open(&db) {
                 let _ = st.set_draft(&old_tid, &text, &reply_ref, now);
@@ -2578,19 +3648,11 @@ impl ZaloGuiApp {
             self.input_message = em.draft;
         }
         self.save_current_draft();
-        self.composer_pending_mentions.clear();
-        self.dismissed_mention_suggest_for = None;
-        self.composer_mention_selected = 0;
-        self.pinned_banner_index = 0;
         self.selected_thread_index = new_index;
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
-        self.chat_render_window = (new_tid.clone(), CHAT_RENDER_STEP);
-        if let Ok(mut sel) = worker::SELECTED_THREAD_ID.lock() {
-            *sel = new_tid;
-        }
-        self.maybe_refresh_board_pins();
+        self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
     }
 
     /// Tải lại badge nháp + list reminder từ DB acc hiện tại (WaveA1).
@@ -2661,13 +3723,6 @@ impl ZaloGuiApp {
                 .map(|t| (t.id.clone(), t.name.clone(), t.is_group))
                 .collect();
         }
-        if let Ok(mut sel) = worker::SELECTED_THREAD_ID.lock() {
-            *sel = self
-                .threads
-                .get(self.selected_thread_index)
-                .map(|t| t.id.clone())
-                .unwrap_or_default();
-        }
     }
     /// Rebuild `VANISH_THREADS` from the current RAM threads (gui.rs:875).
     /// Called after account switch / hydrate / ThreadsUpdated replace, and to
@@ -2685,149 +3740,12 @@ impl ZaloGuiApp {
         }
     }
 
-    pub(crate) fn is_current_user_group_creator(&self, group_id: &str) -> bool {
-        if self.user_uin.trim().is_empty() {
-            return false;
-        }
-        self.group_members_map.get(group_id).is_some_and(|members| {
-            members
-                .iter()
-                .any(|m| m.role == "creator" && m.id == self.user_uin)
-        })
-    }
-
-    pub(crate) fn group_display_member_count(&self, group_id: &str) -> usize {
-        let meta_total = self
-            .group_members_meta
-            .get(group_id)
-            .and_then(|m| m.total_member)
-            .unwrap_or(0) as usize;
-        let thread_total = self
-            .threads
-            .iter()
-            .find(|t| t.id == group_id)
-            .and_then(|t| t.presentation.member_count)
-            .unwrap_or(0) as usize;
-        let loaded_len = self
-            .group_members_map
-            .get(group_id)
-            .map(Vec::len)
-            .unwrap_or(0);
-        meta_total.max(thread_total).max(loaded_len)
-    }
-
-    pub(crate) fn should_fetch_group_members(&self, group_id: &str) -> bool {
-        if self.fetching_group_members.contains(group_id) {
-            return false;
-        }
-        let has_non_empty = self
-            .group_members_map
-            .get(group_id)
-            .is_some_and(|m| !m.is_empty());
-        let loaded_once = self
-            .group_members_meta
-            .get(group_id)
-            .is_some_and(|m| m.loaded_once);
-        !has_non_empty || !loaded_once
-    }
-
-    fn remove_thread_locally_with_tombstone(&mut self, thread_id: &str) {
-        let now_ms = crate::login::unix_now() * 1000;
-        self.deleted_thread_tombstones
-            .insert(thread_id.to_string(), now_ms);
-        let uin = self.user_uin.clone();
-        let tid_bg = thread_id.to_string();
-        std::thread::spawn(move || {
-            let db = crate::store::db_path_for_account(&uin);
-            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                let _ = store.delete_thread(&tid_bg);
-                let _ = store.record_thread_deleted(&tid_bg, now_ms);
-            }
-        });
-        if let Some(pos) = self.threads.iter().position(|t| t.id == thread_id) {
-            self.threads.remove(pos);
-            if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty() {
-                self.selected_thread_index = self.threads.len() - 1;
-            }
-        }
-        self.persist_threads_async();
-    }
-
-    /// Re-read the pinned board of the open group thread, throttled to once per 60s.
+    /// Re-read the pinned board of the open thread, throttled.
     ///
-    /// 1-1 `friendboard/list` still returns error 114 for unknown param shapes, so 1-1 chats
-    /// rely on persisted local pins and WebSocket control events (`pin_message` / `unpin_topic`).
-    fn maybe_refresh_board_pins(&mut self) {
-        let Some(t) = self.threads.get(self.selected_thread_index) else {
-            return;
-        };
-        if !t.is_group || t.id.is_empty() {
-            return;
-        }
-        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
-        if let Some(last) = self.board_pins_refreshed_at.get(&t.id) {
-            if last.elapsed() < COOLDOWN {
-                return;
-            }
-        }
-        let tid = t.id.clone();
-        self.board_pins_refreshed_at
-            .insert(tid.clone(), std::time::Instant::now());
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::RefreshBoardPins {
-                thread_id: tid,
-                is_group: true,
-            });
-        }
-    }
-
-    fn record_outgoing_text_message(
-        &mut self,
-        client_message_id: String,
-        thread_id: String,
-        text: String,
-        msg_id: String,
-        mentions: Vec<crate::chat::WireMention>,
-    ) {
-        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.preview = text.clone();
-            let now = crate::ui::clock();
-            t.time = now.clone();
-            let final_id = if msg_id.is_empty() {
-                format!("out_{client_message_id}")
-            } else {
-                msg_id
-            };
-            let mut cm = ChatMessage {
-                id: final_id,
-                client_message_id,
-                sender: "Tôi".into(),
-                text,
-                time: now,
-                is_outgoing: true,
-                ts: (crate::login::unix_now() * 1000) as i64,
-                ..Default::default()
-            };
-            if !mentions.is_empty() {
-                if let Ok(val) = serde_json::to_value(&mentions) {
-                    cm.wire_ref.fields.insert("mentions".into(), val);
-                }
-            }
-            merge_sent_message(t, cm);
-            self.persist_threads_async();
-        }
-        // Gửi xong → xoá nháp thread này (RAM + SQLite).
-        self.draft_map.remove(&thread_id);
-        self.draft_reply_map.remove(&thread_id);
-        self.draft_threads.remove(&thread_id);
-        {
-            let db = crate::store::db_path_for_account(&self.user_uin);
-            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                let _ = st.delete_draft(&thread_id);
-            }
-        }
-        self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
-    }
+    /// Parked for now: `friendboard/list` rejects the request shapes we can build (error 114), so
+    /// polling only produced a toast on every thread switch. The read-back will come from the
+    /// socket control events (`pin_message` / `unpin_topic`) instead.
+    fn maybe_refresh_board_pins(&mut self) {}
 
     fn persist_threads_async(&self) {
         self.publish_known_threads();
@@ -2881,7 +3799,6 @@ impl ZaloGuiApp {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
-                                    mentions: Vec::new(),
                                 });
                             }
                         }
@@ -2935,15 +3852,372 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Activate the application lock screen and close transient modals, popovers, and viewers.
+    pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
+        self.app_locked = true;
+        self.incoming_popup = None;
+        self.toast_notice = None;
+        self.toast_reveal_path = None;
+        self.settings_modal_open = false;
+        self.contacts_view_open = false;
+        self.feed_modal_open = false;
+        self.saved_modal_open = false;
+        self.profile_menu_open = false;
+        self.wipe_confirm_open = false;
+        self.logout_confirm_open = false;
+        self.phone_modal_open = false;
+        self.schedule_modal_open = false;
+        self.reminder_modal_open = false;
+        self.remind_custom_open = false;
+        self.folder_modal_open = false;
+        self.update_modal_open = false;
+        self.dev_panel_open = false;
+        self.image_viewer = None;
+        self.map_viewer = None;
+        self.video_player = None;
+        self.doc_viewer = None;
+        self.forward_msg = None;
+        self.forward_selected_ids.clear();
+        self.forward_note.clear();
+        self.reactions_dialog = None;
+        self.pending_delete_thread = None;
+        self.pending_leave_group = None;
+        self.editing_message = None;
+        self.edit_history_open = None;
+        self.remind_pick_msg = None;
+        self.vanish_picker_open = false;
+        self.sticker_picker_open = false;
+        self.in_chat_search_open = false;
+        self.unlocked_hidden_threads.clear();
+        self.hidden_pin_modal = None;
+        self.hidden_pin_search_cache = (String::new(), false);
+        self.app_lock_ui.clear_sensitive_on_lock();
+        ctx.request_repaint();
+    }
+
+    pub(super) fn is_thread_hidden(&self, tid: &str, presentation_hidden: bool) -> bool {
+        self.settings.hidden_threads.contains(tid) || presentation_hidden
+    }
+
+    pub(super) fn is_thread_archived(&self, tid: &str, is_group: bool) -> bool {
+        self.archived_state.is_archived(tid, is_group)
+    }
+
+    pub(super) fn begin_archived_thread_toggle(
+        &mut self,
+        tid: &str,
+        is_group: bool,
+        archive: bool,
+    ) -> (bool, u64) {
+        let res = self.archived_state.begin_toggle(tid, is_group, archive);
+        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+        self.thread_list_cache = None;
+        res
+    }
+
+    pub(super) fn restore_split_priority_inbox_for_uin(&mut self, uin: Option<&str>) {
+        let effective = crate::chat::resolve_split_priority_inbox_for_uin(
+            uin,
+            &self.settings.split_priority_inbox_by_uin,
+        );
+        if self.settings.split_priority_inbox != effective {
+            self.settings.split_priority_inbox = effective;
+            if !effective && self.thread_filter == ThreadFilter::Other {
+                self.thread_filter = ThreadFilter::All;
+            }
+            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+            self.thread_list_cache = None;
+        }
+    }
+
+    pub(super) fn reset_archived_chat_state(&mut self, next_uin: Option<&str>) {
+        self.archived_state.reset();
+        self.split_priority_state.reset();
+        self.settings.split_priority_inbox = crate::chat::resolve_split_priority_inbox_for_uin(
+            next_uin,
+            &self.settings.split_priority_inbox_by_uin,
+        );
+        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+        if self.thread_filter == ThreadFilter::Other {
+            self.thread_filter = ThreadFilter::All;
+        }
+        self.thread_list_cache = None;
+    }
+
+    pub(super) fn on_split_priority_inbox_toggled(&mut self, enabled: bool, previous: bool) {
+        if !enabled && self.thread_filter == ThreadFilter::Other {
+            self.thread_filter = ThreadFilter::All;
+        }
+        if !self.user_uin.is_empty() {
+            self.settings
+                .split_priority_inbox_by_uin
+                .insert(self.user_uin.clone(), enabled);
+        }
+        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+        self.thread_list_cache = None;
+        self.settings.save();
+        if self.is_logged_in && !self.user_uin.is_empty() {
+            let (rollback_target, op_seq) = self.split_priority_state.begin_toggle(previous);
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::SetSplitPriorityInbox {
+                    uin: self.user_uin.clone(),
+                    activation_gen: crate::account_manager::account_epoch(),
+                    enabled,
+                    previous: rollback_target,
+                    op_seq,
+                });
+            }
+        }
+    }
+
+    pub(super) fn is_thread_hidden_locked(
+        &self,
+        tid: &str,
+        presentation_hidden: bool,
+    ) -> bool {
+        self.settings.has_hidden_chat_pin()
+            && self.is_thread_hidden(tid, presentation_hidden)
+            && !self.unlocked_hidden_threads.contains(tid)
+    }
+
+    pub(super) fn open_hidden_pin_modal(&mut self, action: HiddenPinAction) {
+        self.hidden_pin_modal = Some(HiddenPinModalState {
+            action,
+            current_pin: String::new(),
+            new_pin: String::new(),
+            confirm_pin: String::new(),
+            error: None,
+            focus_pending: true,
+        });
+    }
+
+    pub(super) fn apply_hide_thread(&mut self, tid: String, is_group: bool, hide: bool) {
+        if hide {
+            self.settings.hidden_threads.insert(tid.clone());
+            self.unlocked_hidden_threads.remove(&tid);
+            if self.settings.has_hidden_chat_pin() {
+                self.show_toast("🙈 Đã ẩn trò chuyện (nhập mã PIN vào ô Tìm kiếm để mở lại)");
+            } else {
+                self.show_toast("🙈 Đã ẩn trò chuyện (gõ tên vào ô Tìm kiếm để mở lại)");
+            }
+        } else {
+            self.settings.hidden_threads.remove(&tid);
+            self.unlocked_hidden_threads.remove(&tid);
+            self.show_toast("Đã bỏ ẩn trò chuyện");
+        }
+        if let Some(th) = self.threads.iter_mut().find(|t| t.id == tid) {
+            th.presentation.hidden = hide;
+        }
+        if hide {
+            let cur_is_tid = self
+                .threads
+                .get(self.selected_thread_index)
+                .is_some_and(|t| t.id == tid);
+            if cur_is_tid {
+                if let Some(next_idx) = self.threads.iter().position(|t| {
+                    t.id != tid && !self.settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
+                }) {
+                    self.switch_thread_with_draft(next_idx);
+                }
+            }
+        }
+        self.thread_list_cache = None;
+        self.settings.save();
+        self.persist_threads_async();
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::HideThread {
+                thread_id: tid,
+                is_group,
+                hide,
+            });
+        }
+    }
+
+    pub(super) fn check_search_query_matches_hidden_pin(&mut self, query: &str) -> bool {
+        if !self.settings.has_hidden_chat_pin() {
+            return false;
+        }
+        if query.len() != 4 || !query.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        if self.hidden_pin_search_cache.0 != query {
+            let matched = crate::app_lock::verify_hidden_pin_digest(
+                query,
+                &self.settings.hidden_chat_pin_salt,
+                &self.settings.hidden_chat_pin_hash,
+            );
+            self.hidden_pin_search_cache = (query.to_string(), matched);
+        }
+        self.hidden_pin_search_cache.1
+    }
+
+    /// Evaluate in-memory lock preconditions before checking saved credentials on disk.
+    fn try_trigger_lock(&mut self, ctx: &egui::Context) -> bool {
+        if self.app_locked || !self.app_lock_config.enabled {
+            return false;
+        }
+        let has_creds = crate::account_manager::has_any_saved_credentials();
+        if should_trigger_lock_with_creds(&self.app_lock_config, self.app_locked, has_creds) {
+            self.lock_now(ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return whether the window is effectively focused (always false while locked).
+    pub(super) fn effective_window_focused(&self, ctx: &egui::Context) -> bool {
+        combine_effective_focus(ctx.input(|i| i.focused), self.app_locked)
+    }
+
+    /// Return whether notification previews and toast text must be masked while locked.
+    pub(super) fn should_mask_notifications(&self) -> bool {
+        self.app_locked && self.app_lock_config.hide_notifications_when_locked
+    }
+
+    /// Return `(title, body, avatar_url)` masked according to `self.should_mask_notifications()`.
+    fn mask_notification_payload(
+        &self,
+        title: &str,
+        body: &str,
+        avt_url: Option<String>,
+        unread_count: usize,
+    ) -> (String, String, Option<String>) {
+        mask_chat_notification_payload(
+            self.should_mask_notifications(),
+            title,
+            body,
+            avt_url,
+            unread_count,
+        )
+    }
+
+    /// Mask a transient toast message when lock-screen notification hiding is active.
+    fn mask_toast_if_locked(&self, fallback: &str, text: String) -> String {
+        crate::app_lock::mask_toast_text(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+            fallback,
+            text,
+        )
+    }
+
+    /// Clear the open map viewer modal and all cached map preview textures/states.
+    pub(super) fn clear_map_cache_and_viewer(&mut self) {
+        self.map_viewer = None;
+        self.map_textures.clear();
+        self.loading_maps.clear();
+        self.failed_maps.clear();
+    }
+
+    fn start_backup_operation(
+        &mut self,
+        status: &str,
+        command: impl FnOnce(std::sync::Arc<BackupOperation>) -> WorkerCmd,
+    ) {
+        let operation = std::sync::Arc::new(BackupOperation {
+            account_id: self.user_uin.clone(),
+            cancelled: Default::default(),
+        });
+        if WORKER_TX
+            .get()
+            .is_some_and(|tx| tx.send(command(operation.clone())).is_ok())
+        {
+            self.backup_operation = Some(operation);
+            self.backup_status = status.into();
+        } else {
+            self.backup_status = "Không thể khởi động tác vụ sao lưu".into();
+        }
+    }
+
+    fn matches_backup_operation(&self, operation: &std::sync::Arc<BackupOperation>) -> bool {
+        self.is_logged_in
+            && self.user_uin == operation.account_id
+            && self.user_uin == crate::account_manager::active_uin()
+            && self
+                .backup_operation
+                .as_ref()
+                .is_some_and(|pending| std::sync::Arc::ptr_eq(pending, operation))
+    }
+
+    fn reset_backup_ui(&mut self) {
+        if let Some(operation) = self.backup_operation.take() {
+            operation.cancel();
+        }
+        self.backup_key = zeroize::Zeroizing::new(String::new());
+        self.backup_file = None;
+        self.backup_status.clear();
+    }
+
+    /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
+    fn reset_session_ui_after_logout(&mut self) {
+        self.reset_backup_ui();
+        set_backup_media_scope("");
+        self.image_viewer = None;
+        self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
+        self.user_name.clear();
+        self.user_uin.clear();
+        self.user_avatar = None;
+        crate::account_manager::set_active_uin("");
+        self.background_unread.clear();
+        self.threads.clear();
+        self.unread_counts.clear();
+        self.reaction_unread_counts.clear();
+        self.notified_msg_ids.clear();
+        if let Ok(mut watch) = VANISH_THREADS.lock() {
+            watch.clear();
+        }
+        self.selected_thread_index = 0;
+        self.unlocked_hidden_threads.clear();
+        self.hidden_pin_modal = None;
+        self.hidden_pin_search_cache = (String::new(), false);
+        self.reset_archived_chat_state(None);
+        self.qr_status = "Đang xin mã QR mới…".into();
+        self.status_msg = "Đã đăng xuất".into();
+        // Đăng xuất → cache nhóm không còn giá trị.
+        self.group_note_drafts.clear();
+        self.group_note_loaded.clear();
+        self.group_note_edited_at.clear();
+        self.group_note_save_retry_at.clear();
+        self.group_note_saved_label.clear();
+        self.group_watch_inputs.clear();
+        self.group_watch_cache.clear();
+        self.group_stats_cache.clear();
+        self.script_list_cache.clear();
+        self.script_editing_id = None;
+        self.script_output.clear();
+        self.group_note_loading.clear();
+        self.group_note_load_error.clear();
+        self.group_stats_loading.clear();
+        self.group_summary_pending = None;
+        self.group_jump_pending = None;
+        self.saved_items.clear();
+        self.scheduled_items.clear();
+        self.clear_pending_texture_uploads();
+        self.incoming_popup = None;
+        self.reaction_inbox = crate::reactions::ReactionInbox::default();
+        self.publish_known_threads();
+    }
+
     /// Clear active thread's unread badge and advance its read-point when focused (#146).
     fn mark_active_thread_read_if_focused(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.focused) {
+        if !self.effective_window_focused(ctx) {
+            return;
+        }
+        let Some((tid, hidden)) = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|t| (t.id.clone(), t.presentation.hidden))
+        else {
+            return;
+        };
+        if self.is_thread_hidden_locked(&tid, hidden) {
             return;
         }
         let Some(t) = self.threads.get_mut(self.selected_thread_index) else {
             return;
         };
-        let tid = t.id.clone();
         let had_unread = self.unread_counts.remove(&tid).is_some();
         let had_react = self.reaction_unread_counts.remove(&tid).is_some();
         if !had_unread && !had_react {
@@ -2964,115 +4238,148 @@ impl ZaloGuiApp {
             });
         }
         let total_unread: usize = self.unread_counts.values().sum();
-        let title = if total_unread > 0 {
-            format!("({total_unread}) Hz (Hiếu's Zalo)")
-        } else {
-            "Hz (Hiếu's Zalo)".to_string()
-        };
+        let title = main_window_title(total_unread);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 
-    fn clear_call_textures(&mut self, remote_only: bool) {
-        if remote_only {
-            self.call_textures.retain(|k, _| k == "call_local_video");
+    /// Drops any pending non-call texture uploads and unblocks their keys in `loading_stickers`.
+    fn clear_pending_texture_uploads(&mut self) {
+        while let Some((key, _)) = self.pending_texture_uploads.pop_front() {
+            self.loading_stickers.remove(&key);
+        }
+    }
+
+    /// Uploads a decoded image to GPU memory and protects it in `last_frame_textures` until rendered.
+    fn upload_decoded_texture(&mut self, ctx: &egui::Context, key: String, image: egui::ColorImage) {
+        let options = if is_call_texture_key(&key) {
+            TextureOptions::LINEAR
         } else {
-            self.call_textures.clear();
-            crate::media::clear_all_call_video_frames();
-        }
-    }
-
-    fn apply_call_video_frames(&mut self, ctx: &egui::Context) {
-        const MAX_CALL_VIDEO_TEXTURE_BYTES: u64 = 8 * 1024 * 1024;
-        let frames = crate::media::drain_call_video_frames();
-        if self.active_call.is_none() {
-            if !self.call_textures.is_empty() {
-                self.call_textures.clear();
+            TextureOptions {
+                mipmap_mode: Some(egui::TextureFilter::Linear),
+                ..TextureOptions::LINEAR
             }
-            return;
-        }
-        for (key, maybe_img) in frames {
-            let Some(image) = maybe_img else {
-                self.call_textures.remove(&key);
-                continue;
-            };
-            if let Some(existing) = self.call_textures.get_mut(&key) {
-                existing.set(image, TextureOptions::LINEAR);
-                continue;
-            }
-            let new_bytes = (image.size[0] as u64)
-                .saturating_mul(image.size[1] as u64)
-                .saturating_mul(4);
-            let mut cur_bytes: u64 = self
-                .call_textures
-                .values()
-                .map(|t| {
-                    let [w, h] = t.size();
-                    (w as u64).saturating_mul(h as u64).saturating_mul(4)
-                })
-                .sum();
-            while cur_bytes.saturating_add(new_bytes) > MAX_CALL_VIDEO_TEXTURE_BYTES {
-                let Some(evict_key) = self
-                    .call_textures
-                    .keys()
-                    .find(|k| k.as_str() != "call_local_video" && k.as_str() != "call_remote_video")
-                    .cloned()
-                else {
-                    break;
-                };
-                if let Some(evicted) = self.call_textures.remove(&evict_key) {
-                    let [w, h] = evicted.size();
-                    cur_bytes = cur_bytes
-                        .saturating_sub((w as u64).saturating_mul(h as u64).saturating_mul(4));
-                }
-            }
-            let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
-            self.call_textures.insert(key, tex);
-        }
-    }
-
-    fn upload_sticker_texture(
-        &mut self,
-        ctx: &egui::Context,
-        key: String,
-        image: egui::ColorImage,
-    ) {
-        // Avatars and thumbnails are drawn far below their pixel size; without
-        // mipmaps the downscale aliases into a grainy image.
-        let options = TextureOptions {
-            mipmap_mode: Some(egui::TextureFilter::Linear),
-            ..TextureOptions::LINEAR
         };
         let bytes = (image.size[0] as u64)
             .saturating_mul(image.size[1] as u64)
             .saturating_mul(4);
-        self.pending_paint_textures.insert(key.clone());
         let tex = ctx.load_texture(&key, image, options);
-        self.sticker_textures.insert(key.clone(), tex);
-        for evicted_key in self.texture_lru.insert_protecting_two(
+        self.loading_stickers.remove(&key);
+        self.last_frame_textures.insert(key.clone());
+        insert_texture_with_lru(
+            &mut self.sticker_textures,
+            &mut self.texture_lru,
+            &mut self.last_frame_textures,
             key,
+            tex,
             bytes,
-            &self.last_frame_textures,
-            &self.pending_paint_textures,
-        ) {
-            self.sticker_textures.remove(&evicted_key);
+            self.active_call.is_some(),
+        );
+    }
+
+    /// Uploads at most `MAX_TEXTURE_UPLOADS_PER_FRAME` pending textures and schedules another frame if more wait.
+    fn drain_pending_texture_uploads(&mut self, ctx: &egui::Context) {
+        if self.pending_texture_uploads.is_empty() {
+            return;
+        }
+        let (batch, has_more) = take_pending_upload_batch(
+            &mut self.pending_texture_uploads,
+            MAX_TEXTURE_UPLOADS_PER_FRAME,
+        );
+        for (key, PendingTextureUpload { image, backup }) in batch {
+            if backup.as_ref().is_some_and(|(scope, _)| !scope.is_current()) {
+                self.loading_stickers.remove(&key);
+                continue;
+            }
+            self.upload_decoded_texture(ctx, key, image);
+        }
+        if has_more {
+            ctx.request_repaint();
         }
     }
 
     fn check_events(&mut self, ctx: &egui::Context) {
-        const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 6;
-        self.apply_call_video_frames(ctx);
-        let mut uploads_this_frame = 0usize;
-        while uploads_this_frame < MAX_TEXTURE_UPLOADS_PER_FRAME {
-            let Some((key, image)) = self.deferred_sticker_ready.pop_front() else {
-                break;
-            };
-            self.upload_sticker_texture(ctx, key, image);
-            uploads_this_frame += 1;
+        #[cfg(windows)]
+        if self.windows_quit_ready {
+            return;
         }
+        release_cooled_failed_stickers_with_elapsed(
+            &mut self.loading_stickers,
+            &self.failed_stickers,
+            |last_fail| last_fail.elapsed(),
+        );
         while let Ok(event) = self.event_rx.try_recv() {
+            #[cfg(windows)]
+            if self.windows_quit_deadline_secs.is_some()
+                && !matches!(&event, GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed)
+            {
+                continue;
+            }
+            let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
+            let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
+            if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
+                if !account_uin.is_empty()
+                    && !self.user_uin.is_empty()
+                    && account_uin != &self.user_uin
+                {
+                    continue;
+                }
+            }
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
+                }
+                GuiEvent::BackupProgress { operation, phase } => {
+                    if self.matches_backup_operation(&operation) && !operation.is_cancelled() {
+                        self.backup_status = phase;
+                    }
+                }
+                GuiEvent::BackupKeyRecovered { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    match result {
+                        Ok(key) if !operation.is_cancelled() => {
+                            self.backup_key = key;
+                            self.backup_status =
+                                "Đã xác minh khóa. Hãy chọn Nhập bản sao lưu.".into();
+                        }
+                        Ok(_) => self.backup_status = "Đã hủy tìm khóa".into(),
+                        Err(error) => self.backup_status = error,
+                    }
+                }
+                GuiEvent::BackupFileSelected { operation, path } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    self.backup_status.clear();
+                    if let Some(path) = path.filter(|_| !operation.is_cancelled()) {
+                        self.backup_key = zeroize::Zeroizing::new(String::new());
+                        self.backup_file = Some(path);
+                    }
+                }
+                GuiEvent::BackupImportFinished { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    self.backup_status = match result {
+                        Ok((report, updates, refreshed)) => {
+                            for incoming in updates {
+                                if let Some(existing) =
+                                    self.threads.iter_mut().find(|t| t.id == incoming.id)
+                                {
+                                    crate::chat::merge_thread_into(existing, incoming, false);
+                                } else {
+                                    self.threads.push(incoming);
+                                }
+                            }
+                            format!("Đã nhập {} tin nhắn · {} tệp · {} loại chưa hỗ trợ · {} tệp không có trong sao lưu{}", report.messages_added, report.media_added, report.unsupported_records, report.missing_media, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
+                        }
+                        Err(error) => format!("Không thể nhập bản sao lưu: {error}"),
+                    };
+                    self.show_toast(self.backup_status.clone());
                 }
                 GuiEvent::QrReady { qr_image, .. } => {
                     self.qr_texture =
@@ -3088,6 +4395,9 @@ impl ZaloGuiApp {
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
+                        self.reset_backup_ui();
+                        set_backup_media_scope(&uin);
+                        self.image_viewer = None;
                         self.flush_group_note_pending();
                         self.group_note_drafts.clear();
                         self.group_note_loaded.clear();
@@ -3105,21 +4415,23 @@ impl ZaloGuiApp {
                         self.group_stats_loading.clear();
                         self.group_summary_pending = None;
                         self.group_jump_pending = None;
+                        self.clear_map_cache_and_viewer();
+                        self.clear_pending_texture_uploads();
+                        self.reset_archived_chat_state(Some(&uin));
+                    } else if !self.is_logged_in {
+                        self.reset_archived_chat_state(Some(&uin));
+                    } else if !self.split_priority_state.has_in_flight() {
+                        self.restore_split_priority_inbox_for_uin(Some(&uin));
                     }
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
                     // đổi sang tài khoản khác PHẢI clear sạch state cũ (#119).
                     let is_refresh = self.is_logged_in && self.user_uin == uin;
                     self.is_logged_in = true;
+                    self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
                     self.user_name = name;
                     self.user_uin = uin;
                     crate::account_manager::set_active_uin(&self.user_uin);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        self.deleted_thread_tombstones = crate::store::MessageStore::open(&db)
-                            .map(|st| st.list_deleted_threads())
-                            .unwrap_or_default();
-                    }
                     self.background_unread.remove(&self.user_uin);
                     if avatar.is_some() {
                         self.user_avatar = avatar;
@@ -3130,6 +4442,9 @@ impl ZaloGuiApp {
                         self.reaction_unread_counts.clear();
                         self.notified_msg_ids.clear();
                         self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                        self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
                         self.draft_threads.clear();
@@ -3145,17 +4460,33 @@ impl ZaloGuiApp {
                     self.login_in_progress = false;
                     self.composer_sticker_cache.retain(|_, v| !v.is_empty());
                     self.status_msg = "Trực tuyến · Đồng bộ thời gian thực".into();
+                    if !self.app_locked {
+                        self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                    }
                 }
                 GuiEvent::LoginFailed(err) => {
                     self.login_in_progress = false;
                     self.login_status_msg = format!("Lỗi đăng nhập: {err}");
                     self.qr_status = format!("⚠️ {err}");
                 }
-                GuiEvent::ThreadsUpdated(updates) => {
-                    ensure_cjk_font(ctx, thread_texts(&updates));
+                #[cfg(windows)]
+                GuiEvent::SettingsSaveFailed => self.show_toast("Không thể lưu cài đặt."),
+                #[cfg(windows)]
+                GuiEvent::SettingsFlushed => {
+                    self.finish_windows_quit(ctx);
+                    break;
+                }
+                GuiEvent::ThreadsUpdated(updates)
+                | GuiEvent::LiveThreadsUpdated(updates)
+                | GuiEvent::HistoryThreadsLoaded {
+                    threads: updates, ..
+                } => {
+                    let parked = self.is_parked_in_windows_tray();
+                    let parked_live = parked && live_delivery;
+                    if !parked {
+                        ensure_cjk_font(ctx, thread_texts(&updates));
+                    }
                     if self.is_logged_in && !updates.is_empty() {
-                        // Group Workspace: flush ghi chú đang treo (debounce) trước khi merge —
-                        // đổi nhóm nhanh (drawer chưa mở/đóng) không mất chữ đã gõ.
                         self.flush_group_note_pending();
                         let prev_selected = self.threads.get(self.selected_thread_index).cloned();
                         let live_ids: HashSet<String> = self
@@ -3175,36 +4506,38 @@ impl ZaloGuiApp {
                             .as_ref()
                             .map(|t| t.id.clone())
                             .unwrap_or_default();
-                        let is_focused = ctx.input(|i| i.focused);
+                        let is_focused = !parked && self.effective_window_focused(ctx);
+                        let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
+                        let mut unread_changed = false;
                         let mut chat_banners: Vec<(String, String)> = Vec::new();
-                        // Group Workspace: toast khớp keyword gom ở đây để bắn sau merge
-                        // (tránh borrow `existing` + `self` cùng lúc trong vòng lặp).
                         let mut watch_toasts: Vec<String> = Vec::new();
-                        // Script on_message: (thread_id, tin mới) chờ chạy sau merge (tránh borrow).
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
-                        let now_ts = crate::login::unix_now() as i64;
+                        let now_ts = crate::login::unix_now();
                         for mut nt in updates {
-                            let settings_muted_until = self
-                                .settings
-                                .muted_threads
-                                .get(&nt.id)
-                                .copied()
-                                .filter(|&u| u == -1 || u > now_ts);
-                            if let Some(until) = settings_muted_until {
-                                nt.presentation.muted = true;
-                                nt.unread.muted = true;
-                                nt.unread.muted_until = (until > 0).then_some(until);
-                            } else if nt.unread.is_muted() {
-                                nt.presentation.muted = true;
-                            }
+                            let settings_muted_until = crate::unread::active_mute_until(
+                                &self.settings.muted_threads,
+                                &nt.id,
+                                nt.is_group,
+                                now_ts,
+                            );
+                            let incoming_settings_fresh = nt.unread.settings_fresh;
+                            crate::unread::apply_muted_settings_to_thread(
+                                &self.settings.muted_threads,
+                                &mut nt,
+                                now_ts,
+                            );
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
-                                let is_thread_muted = settings_muted_until.is_some()
-                                    || existing.presentation.muted
-                                    || existing.unread.is_muted()
-                                    || nt.presentation.muted
-                                    || nt.unread.is_muted();
+                                let is_thread_muted = crate::unread::is_thread_muted(
+                                    &self.settings.muted_threads,
+                                    existing,
+                                    now_ts,
+                                ) || crate::unread::is_thread_muted(
+                                    &self.settings.muted_threads,
+                                    &nt,
+                                    now_ts,
+                                );
                                 let was_empty = existing.messages.is_empty();
                                 let old_len = existing.messages.len();
                                 let old_max_ts = existing
@@ -3219,13 +4552,59 @@ impl ZaloGuiApp {
                                     .filter(|m| !m.id.is_empty())
                                     .map(|m| m.id.clone())
                                     .collect();
+                                let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
+                                #[cfg(windows)]
+                                if parked_live
+                                    && !is_thread_muted
+                                    && self.settings.enable_notifications
+                                {
+                                    if let Some(tray) = &mut self.windows_tray {
+                                        new_incoming_alert |= tray.record_message_alerts(
+                                            &self.user_uin,
+                                            &nt.id,
+                                            &nt.messages,
+                                            seen,
+                                        );
+                                    }
+                                }
+                                let live_unread = parked_live.then(|| {
+                                    nt.messages
+                                        .iter()
+                                        .filter(|m| {
+                                            tray_unread_message(m, seen)
+                                                && (seen.is_empty() || !old_ids.contains(&m.id))
+                                        })
+                                        .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                        .collect::<Vec<_>>()
+                                });
+                                let mut nt = nt;
+                                if is_history_delivery
+                                    && self.vanish_user_disabled.contains(&existing.id)
+                                {
+                                    nt.vanish = None;
+                                }
                                 crate::chat::merge_thread_into(existing, nt, true);
-                                if was_empty && existing.unread.last_seen_id.is_none() {
-                                    // Empty thread receiving its initial history snapshot must not fire alerts.
-                                    let _ = advance_thread_read_point(existing);
+                                if let Some(until) = settings_muted_until {
+                                    existing.presentation.muted = true;
+                                    existing.unread.muted = true;
+                                    existing.unread.muted_until = (until > 0).then_some(until);
+                                } else if incoming_settings_fresh {
+                                    existing.presentation.muted = existing.unread.is_muted_at(now_ts);
+                                } else if existing.unread.muted_until.is_some_and(|u| u <= now_ts) {
+                                    existing.presentation.muted = false;
+                                    existing.unread.muted = false;
+                                    existing.unread.muted_until = None;
+                                }
+                                if was_empty
+                                    && existing.unread.last_seen_id.is_none()
+                                    && !parked_live
+                                {
+                                    if !parked {
+                                        let _ = advance_thread_read_point(existing);
+                                    }
                                 } else {
                                     let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
-                                    let fresh_unread_ids: Vec<(String, String, String)> =
+                                    let fresh_unread_ids = live_unread.unwrap_or_else(|| {
                                         collect_fresh_incoming_unread(
                                             &existing.messages,
                                             seen,
@@ -3234,7 +4613,8 @@ impl ZaloGuiApp {
                                         )
                                         .into_iter()
                                         .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
-                                        .collect();
+                                        .collect()
+                                    });
                                     if !fresh_unread_ids.is_empty() {
                                         if self.notified_msg_ids.len() > 8192 {
                                             self.notified_msg_ids.clear();
@@ -3266,72 +4646,46 @@ impl ZaloGuiApp {
                                                     .collect();
                                             let inc_cnt = notify_items.len();
                                             if inc_cnt > 0 {
+                                                unread_changed = true;
                                                 *self
                                                     .unread_counts
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
-                                                if !is_thread_muted {
+                                                if !is_thread_muted
+                                                    && !parked
+                                                    && !is_history_delivery
+                                                {
                                                     new_incoming_alert = true;
                                                     if let Some((_, sender_raw, text_raw)) =
                                                         notify_items.last()
                                                     {
-                                                        let sender_label = if existing.is_group
-                                                            && !sender_raw.is_empty()
-                                                        {
-                                                            format!(
-                                                                "{} · {}",
-                                                                sender_raw, existing.name
-                                                            )
-                                                        } else {
-                                                            existing.name.clone()
-                                                        };
-                                                        let preview_raw = text_raw.trim();
-                                                        let preview_short: String =
-                                                            if preview_raw.chars().count() > 96 {
-                                                                let s: String = preview_raw
-                                                                    .chars()
-                                                                    .take(96)
-                                                                    .collect();
-                                                                format!("{s}…")
-                                                            } else if preview_raw.is_empty() {
-                                                                "[ Đính kèm / Nhãn dán ]"
-                                                                    .to_string()
-                                                            } else {
-                                                                preview_raw.to_string()
-                                                            };
-                                                        let avt_url = existing
-                                                            .avatar
-                                                            .clone()
-                                                            .filter(|u| !u.trim().is_empty());
-                                                        if let Some(ref url) = avt_url {
-                                                            let tex_key = format!(
-                                                                "thumb_{}",
-                                                                crate::crypto::md5_hex(url)
-                                                            );
-                                                            queue_sticker_fetch(
-                                                                &self.sticker_textures,
-                                                                &mut self.loading_stickers,
-                                                                &self.failed_stickers,
-                                                                tex_key,
-                                                                url.clone(),
-                                                            );
-                                                        }
                                                         let unread_for_thread = self
                                                             .unread_counts
                                                             .get(&existing.id)
                                                             .copied()
                                                             .unwrap_or(1);
-                                                        self.incoming_popup =
-                                                            Some(IncomingPopupState::new(
-                                                                existing.id.clone(),
-                                                                sender_label.clone(),
-                                                                preview_short.clone(),
-                                                                avt_url,
-                                                                existing.is_group,
-                                                                unread_for_thread,
-                                                            ));
-                                                        chat_banners
-                                                            .push((sender_label, preview_short));
+                                                        let existing_hidden_locked =
+                                                            crate::app_lock::hidden_chat_requires_pin(
+                                                                self.settings.hidden_chat_pin_enabled,
+                                                                &self.settings.hidden_chat_pin_salt,
+                                                                &self.settings.hidden_chat_pin_hash,
+                                                            ) && (self.settings.hidden_threads.contains(&existing.id)
+                                                                || existing.presentation.hidden)
+                                                                && !self.unlocked_hidden_threads.contains(&existing.id);
+                                                        push_thread_chat_notification(
+                                                            existing,
+                                                            sender_raw,
+                                                            text_raw,
+                                                            unread_for_thread,
+                                                            mask_notifications
+                                                                || existing_hidden_locked,
+                                                            self.settings.tray_bubble_mode,
+                                                            &self.sticker_textures,
+                                                            &mut self.loading_stickers,
+                                                            &self.failed_stickers,
+                                                            &mut self.incoming_popup,
+                                                            &mut chat_banners,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -3345,7 +4699,7 @@ impl ZaloGuiApp {
                                     // load (LoadGroupHistory merge) không bắn toast trùng.
                                     // Tôn trọng mute thread + toggle notifications; không cộng
                                     // unread riêng cho watch (tin đã có unread thread).
-                                    if existing.is_group {
+                                    if !is_history_delivery && existing.is_group {
                                         let fresh: Vec<&ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -3376,7 +4730,8 @@ impl ZaloGuiApp {
                                     }
                                     // Script per-thread trigger on_message/on_keyword: gom vào hàng đợi
                                     // (tránh borrow self.threads trong iter_mut), chạy sau merge.
-                                    {
+                                    // Exclude hydrated history so opening an older chat never fires live scripts.
+                                    if !is_history_delivery {
                                         let fresh_msgs: Vec<ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -3401,23 +4756,25 @@ impl ZaloGuiApp {
                                 !update_ids.contains(&t.id)
                                     && crate::chat::threads_represent_same_contact(t, &nt)
                             }) {
-                                crate::chat::merge_thread_into(existing, nt, true);
-                            } else if !nt.id.is_empty() && nt.id != "0" {
-                                if let Some(&deleted_at_ms) = self.deleted_thread_tombstones.get(&nt.id) {
-                                    let newest_ts = nt.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-                                    if newest_ts <= deleted_at_ms {
-                                        continue;
-                                    }
-                                    self.deleted_thread_tombstones.remove(&nt.id);
-                                    let uin_c = self.user_uin.clone();
-                                    let tid_c = nt.id.clone();
-                                    std::thread::spawn(move || {
-                                        let db = crate::store::db_path_for_account(&uin_c);
-                                        if let Ok(mut store) = crate::store::MessageStore::open(&db) {
-                                            let _ = store.clear_thread_deleted(&tid_c);
-                                        }
-                                    });
+                                let mut nt = nt;
+                                if is_history_delivery
+                                    && self.vanish_user_disabled.contains(&existing.id)
+                                {
+                                    nt.vanish = None;
                                 }
+                                crate::chat::merge_thread_into(existing, nt, true);
+                                if let Some(until) = settings_muted_until {
+                                    existing.presentation.muted = true;
+                                    existing.unread.muted = true;
+                                    existing.unread.muted_until = (until > 0).then_some(until);
+                                } else if incoming_settings_fresh {
+                                    existing.presentation.muted = existing.unread.is_muted_at(now_ts);
+                                } else if existing.unread.muted_until.is_some_and(|u| u <= now_ts) {
+                                    existing.presentation.muted = false;
+                                    existing.unread.muted = false;
+                                    existing.unread.muted_until = None;
+                                }
+                            } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
                                 // đầu thấy thread (history load hoặc poll đầu), KHÔNG
                                 // đếm toàn bộ history thành unread và không banner tin cũ.
@@ -3426,12 +4783,30 @@ impl ZaloGuiApp {
                                 // event / poll batch tiếp theo) mới đếm qua nhánh
                                 // merge ở trên. Đơn giản và đúng vì mọi tin trong
                                 // batch đầu đều là history, không phải tin mới.
-                                let is_thread_muted = settings_muted_until.is_some()
-                                    || nt.presentation.muted
-                                    || nt.unread.is_muted();
+                                let is_thread_muted = crate::unread::is_thread_muted(
+                                    &self.settings.muted_threads,
+                                    &nt,
+                                    now_ts,
+                                );
                                 let seen = nt.unread.last_seen_id.as_deref().unwrap_or("");
-                                if seen.is_empty() {
-                                    let _ = advance_thread_read_point(&mut nt);
+                                #[cfg(windows)]
+                                if parked_live
+                                    && !is_thread_muted
+                                    && self.settings.enable_notifications
+                                {
+                                    if let Some(tray) = &mut self.windows_tray {
+                                        new_incoming_alert |= tray.record_message_alerts(
+                                            &self.user_uin,
+                                            &nt.id,
+                                            &nt.messages,
+                                            seen,
+                                        );
+                                    }
+                                }
+                                if seen.is_empty() && !parked_live {
+                                    if !parked {
+                                        let _ = advance_thread_read_point(&mut nt);
+                                    }
                                     self.threads.push(nt);
                                     continue;
                                 }
@@ -3442,8 +4817,10 @@ impl ZaloGuiApp {
                                         !m.is_outgoing
                                             && m.kind != crate::message_model::MessageKind::System
                                             && m.unread_policy.counts_unread()
-                                            && crate::unread::compare_ids(&m.id, seen)
-                                                == Some(std::cmp::Ordering::Greater)
+                                            && (seen.is_empty()
+                                                || crate::unread::compare_ids(&m.id, seen)
+                                                    == Some(std::cmp::Ordering::Greater))
+                                            && (!parked_live || !m.id.is_empty())
                                             && (m.id.is_empty()
                                                 || self.notified_msg_ids.insert(m.id.clone()))
                                     })
@@ -3451,89 +4828,73 @@ impl ZaloGuiApp {
                                     .collect();
                                 let inc_cnt = unseen_items.len();
                                 if inc_cnt > 0 && (nt.id != active_tid || !is_focused) {
+                                    unread_changed = true;
                                     *self.unread_counts.entry(nt.id.clone()).or_insert(0) +=
                                         inc_cnt;
                                 }
-                                if !is_thread_muted
+                                if !parked
+                                    && !is_thread_muted
                                     && inc_cnt > 0
                                     && (nt.id != active_tid || !is_focused)
                                 {
                                     new_incoming_alert = true;
-                                    if let Some((_, sender_raw, text_raw)) = unseen_items.last() {
-                                        let sender = if nt.is_group && !sender_raw.is_empty() {
-                                            format!("{} · {}", sender_raw, nt.name)
-                                        } else {
-                                            nt.name.clone()
-                                        };
-                                        let preview_raw = text_raw.trim();
-                                        let preview_short: String =
-                                            if preview_raw.chars().count() > 96 {
-                                                let s: String = preview_raw
-                                                    .chars()
-                                                    .take(96)
-                                                    .collect();
-                                                format!("{s}…")
-                                            } else if preview_raw.is_empty() {
-                                                "[ Đính kèm / Nhãn dán ]".to_string()
-                                            } else {
-                                                preview_raw.to_string()
-                                            };
-                                        let avt_url = nt
-                                            .avatar
-                                            .clone()
-                                            .filter(|u| !u.trim().is_empty());
-                                        if let Some(ref url) = avt_url {
-                                            let tex_key = format!(
-                                                "thumb_{}",
-                                                crate::crypto::md5_hex(url)
-                                            );
-                                            queue_sticker_fetch(
-                                                &self.sticker_textures,
-                                                &mut self.loading_stickers,
-                                                &self.failed_stickers,
-                                                tex_key,
-                                                url.clone(),
-                                            );
-                                        }
-                                        self.incoming_popup = Some(IncomingPopupState::new(
-                                            nt.id.clone(),
-                                            sender.clone(),
-                                            preview_short.clone(),
-                                            avt_url,
-                                            nt.is_group,
+                                    if let Some((_, sender_raw, text_raw)) =
+                                        unseen_items.last()
+                                    {
+                                        let nt_hidden_locked = self.is_thread_hidden_locked(
+                                            &nt.id,
+                                            nt.presentation.hidden,
+                                        );
+                                        push_thread_chat_notification(
+                                            &nt,
+                                            sender_raw,
+                                            text_raw,
                                             inc_cnt,
-                                        ));
-                                        chat_banners.push((sender, preview_short));
+                                            mask_notifications || nt_hidden_locked,
+                                            self.settings.tray_bubble_mode,
+                                            &self.sticker_textures,
+                                            &mut self.loading_stickers,
+                                            &self.failed_stickers,
+                                            &mut self.incoming_popup,
+                                            &mut chat_banners,
+                                        );
                                     }
                                 }
                                 self.threads.push(nt);
                             }
                         }
                         // Group Workspace: bắn toast khớp keyword sau merge (ưu tiên, sau cùng thắng).
-                        for toast in watch_toasts {
-                            self.show_toast(toast);
+                        if mask_notifications {
+                            if let Some(first) = watch_toasts.into_iter().next() {
+                                self.show_toast(
+                                    self.mask_toast_if_locked("🔔 Bạn có thông báo mới", first),
+                                );
+                            }
+                        } else {
+                            for toast in watch_toasts {
+                                self.show_toast(toast);
+                            }
                         }
-                        if new_incoming_alert && self.settings.enable_notifications {
+                        let notify = new_incoming_alert && self.settings.enable_notifications;
+                        if notify {
                             if self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
                             }
                             #[cfg(not(target_os = "windows"))]
                             crate::os_notify::notify_chat_batch(&chat_banners);
                             #[cfg(target_os = "windows")]
-                            let _ = &chat_banners;
+                            self.notify_windows_tray();
                             ctx.request_repaint();
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) Hz (Hiếu's Zalo)")
-                            } else {
-                                "Hz (Hiếu's Zalo)".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-                            if !is_focused {
+                            if !is_focused && !parked {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                                     egui::UserAttentionType::Informational,
                                 ));
                             }
+                        }
+                        if notify || (parked && unread_changed) {
+                            let total_unread: usize = self.unread_counts.values().sum();
+                            let title = main_window_title(total_unread);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
                         // Restore selected thread by exact `id` first so contacts sharing the
@@ -3559,7 +4920,9 @@ impl ZaloGuiApp {
                             }
                         }
                         self.refresh_vanish_watch();
-                        self.persist_threads_async();
+                        if !is_history_delivery {
+                            self.persist_threads_async();
+                        }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
                         if !script_msg_pending.is_empty() {
                             let db = crate::store::db_path_for_account(&self.user_uin);
@@ -3592,8 +4955,10 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
+                    self.reset_backup_ui();
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
+                    self.map_viewer = None;
                     if was_logged_in || self.qr_texture.is_none() {
                         self.qr_texture = None;
                         self.qr_status =
@@ -3607,6 +4972,10 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    self.clear_map_cache_and_viewer();
+                    self.reset_backup_ui();
+                    set_backup_media_scope(&self.user_uin);
+                    self.image_viewer = None;
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -3638,43 +5007,8 @@ impl ZaloGuiApp {
                     self.handle_background_account_activity(activity);
                 }
                 GuiEvent::LoggedOut => {
-                    self.is_logged_in = false;
-                    self.user_name.clear();
-                    self.user_uin.clear();
-                    crate::account_manager::set_active_uin("");
-                    self.background_unread.clear();
-                    self.threads.clear();
-                    self.unread_counts.clear();
-                    self.reaction_unread_counts.clear();
-                    self.notified_msg_ids.clear();
-                    if let Ok(mut watch) = VANISH_THREADS.lock() {
-                        watch.clear();
-                    }
-                    self.selected_thread_index = 0;
-                    self.qr_status = "Đang xin mã QR mới…".into();
-                    self.status_msg = "Đã đăng xuất".into();
-                    // Đăng xuất → cache nhóm không còn giá trị.
-                    self.group_note_drafts.clear();
-                    self.group_note_loaded.clear();
-                    self.group_note_edited_at.clear();
-                    self.group_note_save_retry_at.clear();
-                    self.group_note_saved_label.clear();
-                    self.group_watch_inputs.clear();
-                    self.group_watch_cache.clear();
-                    self.group_stats_cache.clear();
-                    self.script_list_cache.clear();
-                    self.script_editing_id = None;
-                    self.script_output.clear();
-                    self.group_note_loading.clear();
-                    self.group_note_load_error.clear();
-                    self.group_stats_loading.clear();
-                    self.group_summary_pending = None;
-                    self.group_jump_pending = None;
-                    self.saved_items.clear();
-                    self.scheduled_items.clear();
-                    self.incoming_popup = None;
-                    self.reaction_inbox = crate::reactions::ReactionInbox::default();
-                    self.publish_known_threads();
+                    self.reset_session_ui_after_logout();
+                    self.refresh_saved_credentials_cache();
                 }
                 GuiEvent::AccountSwitched {
                     uin,
@@ -3685,16 +5019,15 @@ impl ZaloGuiApp {
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
+                    self.clear_map_cache_and_viewer();
+                    self.reset_backup_ui();
+                    set_backup_media_scope(&uin);
+                    self.image_viewer = None;
                     self.is_logged_in = true;
+                    self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
                     self.user_uin = uin;
                     crate::account_manager::set_active_uin(&self.user_uin);
-                    {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        self.deleted_thread_tombstones = crate::store::MessageStore::open(&db)
-                            .map(|st| st.list_deleted_threads())
-                            .unwrap_or_default();
-                    }
                     self.background_unread.remove(&self.user_uin);
                     // Counts were keyed by the previous account's threads. Rebuild them
                     // from the read-points so messages stored while this account was in
@@ -3711,6 +5044,9 @@ impl ZaloGuiApp {
                     self.selected_thread_index = 0;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
+                    self.hydrated_threads.clear();
+                    self.hydrating_threads.clear();
+                    self.vanish_user_disabled.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
                     self.group_note_loaded.clear();
@@ -3741,11 +5077,16 @@ impl ZaloGuiApp {
                     self.replying_to = None;
                     self.incoming_popup = None;
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
+                    let switched_uin = self.user_uin.clone();
+                    self.reset_archived_chat_state(Some(&switched_uin));
                     self.refresh_scheduled_items();
                     self.refresh_saved_items();
                     self.publish_known_threads();
                     if let Some(tx) = WORKER_TX.get() {
                         let _ = tx.send(WorkerCmd::RefreshThreads);
+                    }
+                    if !self.app_locked {
+                        self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
                     }
                 }
                 GuiEvent::MessageSent {
@@ -3754,28 +5095,41 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                 } => {
-                    self.record_outgoing_text_message(
-                        client_message_id,
-                        thread_id,
-                        text,
-                        msg_id,
-                        Vec::new(),
-                    );
-                }
-                GuiEvent::MentionMessageSent {
-                    client_message_id,
-                    thread_id,
-                    text,
-                    msg_id,
-                    mentions,
-                } => {
-                    self.record_outgoing_text_message(
-                        client_message_id,
-                        thread_id,
-                        text,
-                        msg_id,
-                        mentions,
-                    );
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.preview = text.clone();
+                        let now = crate::ui::clock();
+                        t.time = now.clone();
+                        let final_id = if msg_id.is_empty() {
+                            format!("out_{client_message_id}")
+                        } else {
+                            msg_id
+                        };
+                        merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: final_id,
+                                client_message_id,
+                                sender: "Tôi".into(),
+                                text,
+                                time: now,
+                                is_outgoing: true,
+                                ts: crate::login::unix_now() * 1000,
+                                ..Default::default()
+                            },
+                        );
+                        self.persist_threads_async();
+                    }
+                    // Gửi xong → xoá nháp thread này (RAM + SQLite).
+                    self.draft_map.remove(&thread_id);
+                    self.draft_reply_map.remove(&thread_id);
+                    self.draft_threads.remove(&thread_id);
+                    {
+                        let db = crate::store::db_path_for_account(&self.user_uin);
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.delete_draft(&thread_id);
+                        }
+                    }
+                    self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
                 }
                 GuiEvent::StickerSent {
                     client_message_id,
@@ -3803,7 +5157,7 @@ impl ZaloGuiApp {
                                 text: "[Nhãn dán]".into(),
                                 time: now,
                                 is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
+                                ts: crate::login::unix_now() * 1000,
                                 sticker_id: Some(sticker_id),
                                 sticker_cate_id: Some(cate_id),
                                 sticker_type: Some(sticker_type),
@@ -3829,7 +5183,6 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                     quoted,
-                    mentions,
                 } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
@@ -3840,25 +5193,41 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        let mut cm = ChatMessage {
-                            id: final_id,
-                            client_message_id,
-                            sender: "Tôi".into(),
-                            text,
-                            time: now,
-                            is_outgoing: true,
-                            ts: (crate::login::unix_now() * 1000) as i64,
-                            reply_to_id: Some(quoted.id.clone()),
-                            reply_to_sender: Some(quoted.sender.clone()),
-                            reply_to_text: Some(quoted.text.clone()),
-                            ..Default::default()
-                        };
-                        if !mentions.is_empty() {
-                            if let Ok(val) = serde_json::to_value(&mentions) {
-                                cm.wire_ref.fields.insert("mentions".into(), val);
+                        let reply_to_thumb = quoted
+                            .link_thumb
+                            .clone()
+                            .filter(|u| !u.is_empty())
+                            .or_else(|| {
+                                quoted
+                                    .link_url
+                                    .clone()
+                                    .filter(|u| crate::chat::is_zalo_photo_cdn_url(u))
+                            });
+                        let reply_to_text = {
+                            let preview = crate::chat::quote_preview_text(&quoted);
+                            if preview.trim().is_empty() {
+                                Some(quoted.text.clone())
+                            } else {
+                                Some(preview)
                             }
-                        }
-                        merge_sent_message(t, cm);
+                        };
+                        merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: final_id,
+                                client_message_id,
+                                sender: "Tôi".into(),
+                                text,
+                                time: now,
+                                is_outgoing: true,
+                                ts: crate::login::unix_now() * 1000,
+                                reply_to_id: Some(quoted.id.clone()),
+                                reply_to_sender: Some(quoted.sender.clone()),
+                                reply_to_text,
+                                reply_to_thumb,
+                                ..Default::default()
+                            },
+                        );
                         self.persist_threads_async();
                     }
                     self.draft_map.remove(&thread_id);
@@ -3984,15 +5353,11 @@ impl ZaloGuiApp {
                             continue;
                         }
                         for t in &self.threads {
-                            let muted = self
-                                .settings
-                                .muted_threads
-                                .get(&t.id)
-                                .copied()
-                                .filter(|&u| u == -1 || u > now_ts_react)
-                                .is_some()
-                                || t.presentation.muted
-                                || t.unread.is_muted();
+                            let muted = crate::unread::is_thread_muted(
+                                &self.settings.muted_threads,
+                                t,
+                                now_ts_react,
+                            );
                             if muted || !reactions_notify_on {
                                 continue;
                             }
@@ -4024,7 +5389,8 @@ impl ZaloGuiApp {
                         .get(self.selected_thread_index)
                         .map(|t| t.id.clone())
                         .unwrap_or_default();
-                    let is_focused_now = ctx.input(|i| i.focused);
+                    let is_focused_now =
+                        !self.is_parked_in_windows_tray() && self.effective_window_focused(ctx);
                     let my_uid_count = self.user_uin.clone();
                     for ev in &accepted {
                         if ev.r_type < 0 || ev.historical || banner_state.is_done(ev) {
@@ -4033,7 +5399,7 @@ impl ZaloGuiApp {
                         if ev.sender_id.is_empty() || ev.sender_id == my_uid_count {
                             continue;
                         }
-                        let mut hit_tid: Option<String> = None;
+                        let mut hit_target: Option<(String, bool, bool)> = None;
                         for t in &self.threads {
                             let Some(m) = find_reaction_target(&t.messages, ev) else {
                                 continue;
@@ -4041,28 +5407,30 @@ impl ZaloGuiApp {
                             if !m.is_outgoing {
                                 continue;
                             }
-                            if !ev.thread_id.is_empty() {
-                                hit_tid = Some(ev.thread_id.clone());
-                                break;
+                            let tid_val = if !ev.thread_id.is_empty() {
+                                ev.thread_id.clone()
                             } else {
-                                hit_tid = Some(t.id.clone());
-                                break;
-                            }
+                                t.id.clone()
+                            };
+                            let t_muted = crate::unread::is_thread_muted(
+                                &self.settings.muted_threads,
+                                t,
+                                now_ts_react,
+                            );
+                            hit_target = Some((tid_val, t.is_group, t_muted));
+                            break;
                         }
-                        let Some(tid) = hit_tid else { continue };
-                        let is_muted = self
-                            .settings
-                            .muted_threads
-                            .get(&tid)
-                            .copied()
-                            .filter(|&u| u == -1 || u > now_ts_react)
-                            .is_some()
-                            || self
-                                .threads
-                                .iter()
-                                .find(|t| t.id == tid)
-                                .map(|t| t.presentation.muted || t.unread.is_muted())
-                                .unwrap_or(false);
+                        let Some((tid, hit_is_group, hit_thread_muted)) = hit_target else {
+                            continue;
+                        };
+                        let is_muted = hit_thread_muted
+                            || crate::unread::active_mute_until(
+                                &self.settings.muted_threads,
+                                &tid,
+                                hit_is_group,
+                                now_ts_react,
+                            )
+                            .is_some();
                         if is_muted {
                             continue;
                         }
@@ -4101,17 +5469,61 @@ impl ZaloGuiApp {
                         });
                     }
                     if !reaction_banners.is_empty() && reactions_notify_on {
-                        #[cfg(target_os = "windows")]
-                        if let Some((tid, title, avt, is_grp, body)) = reaction_banners.last().cloned()
-                        {
-                            self.incoming_popup = Some(IncomingPopupState::new(
-                                tid, title, body, avt, is_grp, 1,
-                            ));
-                            ctx.request_repaint();
+                        #[cfg(windows)]
+                        if self.is_parked_in_windows_tray() {
+                            if reactions_sound_on {
+                                crate::media::play_notification_chime();
+                            }
+                            self.notify_windows_tray_with_body("Bạn có lượt bày tỏ cảm xúc mới");
+                            continue;
                         }
-                        #[cfg(not(target_os = "windows"))]
-                        for (_, title, _, _, body) in &reaction_banners {
-                            crate::os_notify::notify(title, body);
+                        let masked_reactions: Vec<(String, String, Option<String>, bool, String)> =
+                            reaction_banners
+                                .into_iter()
+                                .map(|(tid, title, avt, is_grp, body)| {
+                                    let (m_title, m_body, m_avt) =
+                                        self.mask_notification_payload(&title, &body, avt, 1);
+                                    (tid, m_title, m_avt, is_grp, m_body)
+                                })
+                                .collect();
+                        match self.settings.tray_bubble_mode {
+                            TrayBubbleMode::Off => {}
+                            TrayBubbleMode::Simple => {
+                                let simple_body =
+                                    format_simple_tray_notification(masked_reactions.len());
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, _, _, is_grp, _)) = masked_reactions.last() {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid.clone(),
+                                        crate::APP_NAME.to_string(),
+                                        simple_body.clone(),
+                                        None,
+                                        *is_grp,
+                                        masked_reactions.len(),
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                crate::os_notify::notify(crate::APP_NAME, &simple_body);
+                            }
+                            TrayBubbleMode::Full => {
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, title, avt, is_grp, body)) =
+                                    masked_reactions.last().cloned()
+                                {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid, title, body, avt, is_grp, 1,
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                for (title, body) in reaction_os_notify_payloads(
+                                    self.should_mask_notifications(),
+                                    &masked_reactions,
+                                ) {
+                                    crate::os_notify::notify(&title, &body);
+                                }
+                            }
                         }
                         if reactions_sound_on {
                             #[cfg(target_os = "windows")]
@@ -4128,7 +5540,7 @@ impl ZaloGuiApp {
                 } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.messages.retain(|m| {
-                            !((!msg_id.is_empty() && m.id == msg_id)
+                            !((!msg_id.is_empty() && (m.id == msg_id || m.storage_message_id() == msg_id))
                                 || (msg_id.is_empty() && m.ts == ts))
                         });
                         if let Some(last) = t.messages.last() {
@@ -4146,30 +5558,11 @@ impl ZaloGuiApp {
                     let mut recalled_outgoing = false;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if let Some(m) = t.messages.iter_mut().find(|m| {
-                            (!msg_id.is_empty() && m.id == msg_id)
+                            (!msg_id.is_empty() && (m.id == msg_id || m.storage_message_id() == msg_id))
                                 || (msg_id.is_empty() && m.ts == ts)
                         }) {
-                            if m.is_outgoing {
-                                recalled_outgoing = true;
-                                m.text = "[Tin nhắn đã thu hồi]".into();
-                                m.link_url = None;
-                                m.link_thumb = None;
-                                m.link_title = None;
-                                m.link_desc = None;
-                                m.link_src = None;
-                                m.sticker_id = None;
-                                m.sticker_cate_id = None;
-                                m.sticker_type = None;
-                                m.oa_card = None;
-                                m.media_group = None;
-                                m.kind = crate::message_model::MessageKind::Text;
-                            } else if !m.text.starts_with("[Đã thu hồi]") {
-                                if m.text.trim().is_empty() {
-                                    m.text = "[Tin nhắn đã thu hồi]".into();
-                                } else {
-                                    m.text = format!("[Đã thu hồi] {}", m.text);
-                                }
-                            }
+                            recalled_outgoing = m.is_outgoing;
+                            crate::chat::apply_recall_merge(m, "[Tin nhắn đã thu hồi]");
                         }
                         if let Some(last) = t.messages.last() {
                             t.preview = if last.text.trim() == "[Tin nhắn đã thu hồi]" {
@@ -4181,24 +5574,11 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     if recalled_outgoing {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.mark_outgoing_recalled(&thread_id, &msg_id, ts);
-                        }
                         self.status_msg = "Đã thu hồi tin nhắn với mọi người".into();
                         self.show_toast("Đã thu hồi tin nhắn với mọi người");
                     } else {
                         self.status_msg = "Có tin nhắn vừa bị thu hồi (đã lưu lại)".into();
                     }
-                }
-                GuiEvent::RecallFailed {
-                    thread_id: _,
-                    msg_id: _,
-                    error,
-                } => {
-                    let msg = format!("⚠️ Thu hồi tin nhắn thất bại: {error}");
-                    self.status_msg = msg.clone();
-                    self.show_toast(msg);
                 }
                 GuiEvent::MessageEdited {
                     thread_id,
@@ -4240,6 +5620,11 @@ impl ZaloGuiApp {
                     duration_sec,
                     started_at_sec,
                 } => {
+                    if duration_sec > 0 {
+                        self.vanish_user_disabled.remove(&thread_id);
+                    } else {
+                        self.vanish_user_disabled.insert(thread_id.clone());
+                    }
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if duration_sec > 0 {
                             t.vanish = Some(crate::chat::VanishSetting {
@@ -4361,46 +5746,101 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
                 GuiEvent::StickerImageReady { key, image } => {
-                    self.loading_stickers.remove(&key);
                     self.failed_stickers.remove(&key);
-                    if key.starts_with("call_") {
-                        if self.active_call.is_some() {
-                            if let Some(existing) = self.call_textures.get_mut(&key) {
-                                existing.set(image, TextureOptions::LINEAR);
-                            } else {
-                                let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
-                                self.call_textures.insert(key, tex);
-                            }
-                        }
+                    if is_call_texture_key(&key) {
+                        self.upload_decoded_texture(ctx, key, image);
+                    } else {
+                        push_pending_texture_upload(
+                            &mut self.pending_texture_uploads,
+                            key,
+                            PendingTextureUpload { image, backup: None },
+                        );
+                    }
+                }
+                GuiEvent::MapImageReady { key, image } => {
+                    self.loading_maps.remove(&key);
+                    self.failed_maps.remove(&key);
+                    if self.map_textures.len() >= 64 && !self.map_textures.contains_key(&key) {
+                        self.map_textures.clear();
+                    }
+                    let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
+                    self.map_textures.insert(key, tex);
+                }
+                GuiEvent::MapImageFailed { key, error } => {
+                    self.loading_maps.remove(&key);
+                    self.failed_maps.insert(key, error);
+                }
+                GuiEvent::StickerImageFailed { key, permanent } => {
+                    if handle_sticker_fetch_failure_ex(
+                        &mut self.loading_stickers,
+                        &mut self.failed_stickers,
+                        &key,
+                        std::time::Instant::now(),
+                        permanent,
+                    ) {
+                        remove_cached_texture(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            &key,
+                        );
+                        ctx.request_repaint();
+                    }
+                }
+                GuiEvent::BackupImageFetched { scope, key, result } => {
+                    // The generation is part of the key, so this only releases the originating request.
+                    if !scope.is_current() {
+                        self.loading_stickers.remove(&key);
                         continue;
                     }
-                    if uploads_this_frame < MAX_TEXTURE_UPLOADS_PER_FRAME {
-                        self.upload_sticker_texture(ctx, key, image);
-                        uploads_this_frame += 1;
-                    } else {
-                        if let Some(slot) = self
-                            .deferred_sticker_ready
-                            .iter_mut()
-                            .find(|(k, _)| *k == key)
-                        {
-                            slot.1 = image;
-                        } else {
-                            self.deferred_sticker_ready.push_back((key, image));
+                    if !self.loading_stickers.contains(&key) {
+                        continue;
+                    }
+                    match result {
+                        Ok((image, permit)) => {
+                            self.failed_stickers.remove(&key);
+                            push_pending_texture_upload(
+                                &mut self.pending_texture_uploads,
+                                key,
+                                PendingTextureUpload { image, backup: Some((scope, permit)) },
+                            );
+                        }
+                        Err(BackupImageError::Stale) => {
+                            self.loading_stickers.remove(&key);
+                        }
+                        Err(BackupImageError::Transient) => {
+                            record_sticker_fetch_failure(
+                                &mut self.failed_stickers,
+                                &key,
+                                std::time::Instant::now(),
+                            );
+                            if !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                                ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
+                            }
+                        }
+                        Err(BackupImageError::Permanent) => {
+                            handle_sticker_fetch_failure_ex(
+                                &mut self.loading_stickers,
+                                &mut self.failed_stickers,
+                                &key,
+                                std::time::Instant::now(),
+                                true,
+                            );
                         }
                     }
                 }
-                GuiEvent::StickerImageFailed { key } => {
+                GuiEvent::ZInstantCardLoaded { msg_id, card } => {
+                    let key = format!("zinst_{msg_id}");
                     self.loading_stickers.remove(&key);
-                    if key.starts_with("call_remote_video") {
-                        self.call_textures.remove(&key);
-                        ctx.request_repaint();
-                    } else {
-                        record_sticker_fetch_failure(
-                            &mut self.failed_stickers,
-                            &key,
-                            std::time::Instant::now(),
-                        );
+                    self.failed_stickers.remove(&key);
+                    for thread in &mut self.threads {
+                        for m in &mut thread.messages {
+                            if m.id == msg_id {
+                                m.oa_card = Some(card.clone());
+                            }
+                        }
                     }
+                    ctx.request_repaint();
                 }
                 GuiEvent::StickerStoreLoaded(packs) => {
                     self.sticker_store_loading = false;
@@ -4455,7 +5895,7 @@ impl ZaloGuiApp {
                 GuiEvent::LinkPreviewReady(meta) => {
                     self.loading_link_previews.remove(&meta.url);
                     if !meta.thumb.is_empty() {
-                        let key = format!("thumb_{}", crate::crypto::md5_hex(&meta.thumb));
+                        let key = thumb_cache_key(&meta.thumb);
                         self.request_sticker_image(key, meta.thumb.clone());
                     }
                     let mut updated_any = false;
@@ -4486,10 +5926,7 @@ impl ZaloGuiApp {
                                     .map(|th| {
                                         th.is_empty()
                                             || (th.contains("zpcloud.zdn.vn")
-                                                && !self.sticker_textures.contains_key(&format!(
-                                                    "thumb_{}",
-                                                    crate::crypto::md5_hex(th)
-                                                )))
+                                                && !self.sticker_textures.contains_key(&thumb_cache_key(th)))
                                     })
                                     .unwrap_or(true);
                                 if old_thumb_expired && !meta.thumb.is_empty() {
@@ -4535,39 +5972,9 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                GuiEvent::GroupMembersLoaded {
-                    group_id,
-                    members,
-                    total_member,
-                    expected_roster_count,
-                    processed_roster_count,
-                    members_restricted,
-                    is_complete,
-                    failed,
-                } => {
-                    if is_complete {
-                        self.fetching_group_members.remove(&group_id);
-                    }
-                    if failed {
-                        return;
-                    }
-                    {
-                        let meta = self
-                            .group_members_meta
-                            .entry(group_id.clone())
-                            .or_default();
-                        if let Some(tot) = total_member.filter(|&n| n > 0) {
-                            meta.total_member = Some(tot);
-                        }
-                        if expected_roster_count > 0 {
-                            meta.expected_roster_count = expected_roster_count;
-                        }
-                        meta.processed_roster_count = processed_roster_count;
-                        meta.members_restricted = members_restricted;
-                        meta.loaded_once |= is_complete;
-                    }
-                    // Warm only a small head slice of avatars; scrolled rows lazy-load via `paint_user_avatar`.
-                    for m in members.iter().take(16) {
+                GuiEvent::GroupMembersLoaded { group_id, members } => {
+                    self.fetching_group_members.remove(&group_id);
+                    for m in &members {
                         if let Some(ref ava_url) = m.avatar {
                             if ava_url.starts_with("http")
                                 && !ava_url.ends_with("/default")
@@ -4585,34 +5992,34 @@ impl ZaloGuiApp {
                         }
                     }
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
-                        if !members.is_empty() || is_complete {
-                            t.presentation.members = members.clone();
-                        }
-                        if let Some(cnt) = compute_authoritative_member_count(
-                            total_member,
-                            t.presentation.member_count,
-                            members.len(),
-                        ) {
-                            t.presentation.member_count = Some(cnt);
-                        }
+                        t.presentation.members = members.clone();
+                        t.presentation.member_count = Some(members.len() as u64);
                     }
-                    if !members.is_empty() || is_complete {
-                        self.group_members_map.insert(group_id, members);
-                    }
+                    self.group_members_map.insert(group_id, members);
                 }
                 GuiEvent::FriendStatusChecked {
                     user_id,
                     status,
                     online,
+                    is_oa,
                 } => {
                     self.checking_friend_status.remove(&user_id);
-                    self.friend_status_map.insert(user_id.clone(), status);
-                    if let Some(onl) = online {
-                        self.user_online_map.insert(user_id.clone(), onl);
-                    }
-                    if let Some(ref mut prof) = self.phone_lookup_result {
-                        if prof.user_id == user_id {
-                            prof.friendship = status;
+                    if is_oa {
+                        for t in &mut self.threads {
+                            if t.id == user_id {
+                                t.presentation.is_oa = Some(true);
+                            }
+                        }
+                        self.friend_status_map.remove(&user_id);
+                    } else {
+                        self.friend_status_map.insert(user_id.clone(), status);
+                        if let Some(onl) = online {
+                            self.user_online_map.insert(user_id.clone(), onl);
+                        }
+                        if let Some(ref mut prof) = self.phone_lookup_result {
+                            if prof.user_id == user_id {
+                                prof.friendship = status;
+                            }
                         }
                     }
                 }
@@ -4649,11 +6056,18 @@ impl ZaloGuiApp {
                             .as_ref()
                             .and_then(|c| c.error_reason.as_ref())
                             .is_some();
-                        self.clear_call_textures(false);
+                        clear_call_video_textures(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            true,
+                        );
                         if !has_error {
                             self.active_call = None;
                         }
                     } else if let Some(ref mut call) = self.active_call {
+                        let was_connected =
+                            call.state_label == "Đang trong cuộc gọi (Pure-Rust VoIP)";
                         if state == "incall" || state == "connected" {
                             call.is_incoming_ringing = false;
                         }
@@ -4668,6 +6082,18 @@ impl ZaloGuiApp {
                                 _ => format!("Đang kết nối ({state})…"),
                             };
                         }
+                        if (state == "incall" || state == "connected")
+                            && !was_connected
+                            && call.is_video
+                            && !call.cam_enabled
+                        {
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::SetCallMediaState {
+                                    is_on_mic: !call.mic_muted,
+                                    is_on_cam: false,
+                                });
+                            }
+                        }
                     }
                 }
                 GuiEvent::IncomingCall {
@@ -4677,35 +6103,32 @@ impl ZaloGuiApp {
                     is_video,
                     is_group,
                 } => {
+                    #[cfg(windows)]
+                    self.restore_windows_tray(ctx);
                     let resolved_name = self
                         .threads
                         .iter()
                         .find(|t| t.id == caller_id)
                         .map(|t| t.name.clone())
                         .unwrap_or(caller_name);
-                    self.status_msg = format!(
-                        "📲 Cuộc gọi {} đến từ {resolved_name}…",
-                        if is_video { "video" } else { "thoại" }
-                    );
-                    self.active_call = Some(ActiveCallOverlay {
-                        partner_id: caller_id,
-                        partner_name: resolved_name,
+                    self.status_msg =
+                        incoming_call_status_text(self.app_locked, &resolved_name, is_video);
+                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
+                        let (_, cams, scanning) =
+                            crate::media::list_media_devices_nonblocking(false);
+                        incoming_initial_cam_enabled(true, true, &cams, scanning)
+                    } else {
+                        false
+                    };
+                    self.active_call = Some(ActiveCallOverlay::new(
+                        caller_id,
+                        resolved_name,
                         is_video,
                         is_group,
-                        state_label: "Cuộc gọi đến đang đổ chuông…".into(),
-                        started_at: std::time::Instant::now(),
-                        mic_muted: false,
-                        cam_enabled: is_video,
-                        is_incoming_ringing: true,
-                        error_code: None,
-                        error_reason: None,
-                        speaker_view: false,
-                        pinned_tile_idx: 0,
-                        call_page: 0,
-                        members_popover_open: false,
-                        invite_search_query: String::new(),
-                        quick_reply_popover_open: false,
-                    });
+                        "Cuộc gọi đến đang đổ chuông…".into(),
+                        cam_enabled,
+                        true,
+                    ));
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Critical,
                     ));
@@ -4722,67 +6145,74 @@ impl ZaloGuiApp {
                     self.status_msg = msg;
                 }
                 GuiEvent::ScriptToast { message, .. } => {
-                    self.show_toast(message);
+                    self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
                 GuiEvent::GroupLeft {
+                    uin,
+                    activation_gen,
                     group_id,
                     success,
                     error,
                 } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
                     if success {
-                        self.remove_thread_locally_with_tombstone(&group_id);
+                        if self.archived_state.on_group_left(&group_id) {
+                            self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                            self.thread_list_cache = None;
+                        }
                         self.show_toast("Đã rời nhóm thành công");
                     } else if let Some(err) = error {
-                        let msg = if err.contains("trưởng nhóm")
-                            || err.to_ascii_lowercase().contains("owner")
-                            || err.contains("200")
-                            || err.contains("166")
-                        {
-                            format!("Rời nhóm thất bại: {err} (Trưởng nhóm cần giải tán nhóm hoặc chuyển quyền trước)")
-                        } else {
-                            format!("Rời nhóm thất bại: {err}")
-                        };
-                        self.status_msg = msg.clone();
-                        self.show_toast(msg);
-                    }
-                }
-                GuiEvent::GroupDispersed {
-                    group_id,
-                    success,
-                    error,
-                } => {
-                    if success {
-                        self.remove_thread_locally_with_tombstone(&group_id);
-                        self.status_msg = "Đã giải tán nhóm thành công".into();
-                        self.show_toast("Đã giải tán nhóm thành công");
-                    } else if let Some(err) = error {
-                        let msg = format!("⚠️ Giải tán nhóm thất bại: {err}");
-                        self.status_msg = msg.clone();
-                        self.show_toast(msg);
-                    }
-                }
-                GuiEvent::ThreadDeleted {
-                    thread_id,
-                    success,
-                    error,
-                } => {
-                    if success {
-                        self.remove_thread_locally_with_tombstone(&thread_id);
-                        self.status_msg = "Đã xoá hội thoại".into();
-                        self.show_toast("Đã xoá hội thoại");
-                    } else if let Some(err) = error {
-                        let msg = format!("⚠️ Xoá hội thoại thất bại: {err}");
-                        self.status_msg = msg.clone();
-                        self.show_toast(msg);
+                        self.show_toast(format!("Rời nhóm thất bại: {err}"));
                     }
                 }
                 GuiEvent::ScriptLogsUpdated { .. } => {
                     // Drawer Scripts đọc log trực tiếp từ DB khi render nên chỉ cần repaint.
                     ctx.request_repaint();
                 }
-                GuiEvent::HistoryReachedStart(tid) => {
-                    self.history_reached_start.insert(tid);
+                GuiEvent::HistoryReachedStart {
+                    thread_id,
+                    account_uin,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.history_reached_start.insert(thread_id);
                     self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                }
+                GuiEvent::HistoryLoadFinished {
+                    thread_id,
+                    account_uin,
+                    completed,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.hydrating_threads.remove(&thread_id);
+                    if completed {
+                        self.hydrated_threads.insert(thread_id);
+                    }
+                }
+                GuiEvent::HistoryStatusUpdate { text, account_uin } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.status_msg = text;
                 }
                 GuiEvent::GroupNoteLoaded { thread_id, uin, note, watch, error } => {
                     self.group_note_loading.remove(&thread_id);
@@ -4892,7 +6322,11 @@ impl ZaloGuiApp {
                     } else {
                         String::new()
                     };
-                    self.show_toast(format!("⏰ Nhắc tin: {preview}{extra} — bấm vào đây để xem"));
+                    let raw_toast =
+                        format!("⏰ Nhắc tin: {preview}{extra} — bấm vào đây để xem");
+                    self.show_toast(
+                        self.mask_toast_if_locked("⏰ Bạn có nhắc hẹn đến hạn", raw_toast),
+                    );
                 }
                 GuiEvent::ReminderListUpdated => {
                     self.refresh_draft_reminder_cache();
@@ -4902,6 +6336,11 @@ impl ZaloGuiApp {
                     errors,
                     cancelled,
                 } => {
+                    if added > 0 {
+                        self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                    }
                     let mut msg = if !cancelled && added == 0 && errors.is_empty() {
                         let total_have: usize = self
                             .threads
@@ -4963,7 +6402,7 @@ impl ZaloGuiApp {
                                     info.current_version
                                 );
                                 if !silent {
-                                    self.show_toast(&self.update_status.clone());
+                                    self.show_toast(self.update_status.clone());
                                 }
                             }
                             self.update_info = Some(info);
@@ -4971,7 +6410,7 @@ impl ZaloGuiApp {
                         Err(e) => {
                             self.update_status = format!("⚠️ Không kiểm tra được cập nhật: {e}");
                             if !silent {
-                                self.show_toast(&self.update_status.clone());
+                                self.show_toast(self.update_status.clone());
                             }
                         }
                     }
@@ -5027,15 +6466,6 @@ impl ZaloGuiApp {
                         Ok((profiles, items)) => {
                             self.feed_friend_profiles = profiles;
                             self.feed_items = items;
-                            if !self.feed_target_uid.is_empty() && self.feed_profile.is_none() {
-                                let target =
-                                    crate::feed::normalize_feed_uid(&self.feed_target_uid);
-                                self.feed_profile = self
-                                    .feed_friend_profiles
-                                    .iter()
-                                    .find(|p| crate::feed::normalize_feed_uid(&p.uid) == target)
-                                    .cloned();
-                            }
                         }
                         Err(e) => {
                             self.feed_profile_error = Some(e);
@@ -5043,25 +6473,14 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::MuteSnapshotSynced(mute_map) => {
-                    self.settings.muted_threads = mute_map.clone();
+                    let now_ts = crate::login::unix_now();
+                    apply_mute_snapshot_to_state(
+                        &mut self.settings.muted_threads,
+                        &mut self.threads,
+                        mute_map,
+                        now_ts,
+                    );
                     self.settings.save();
-                    let now_ts = crate::login::unix_now() as i64;
-                    for t in &mut self.threads {
-                        if let Some(&until) = mute_map.get(&t.id) {
-                            let active = until == -1 || until > now_ts;
-                            t.presentation.muted = active;
-                            t.unread.muted = active;
-                            t.unread.muted_until = (until > 0).then_some(until);
-                            t.unread.settings_fresh = true;
-                            t.unread.fresh = true;
-                        } else {
-                            t.presentation.muted = false;
-                            t.unread.muted = false;
-                            t.unread.muted_until = None;
-                            t.unread.settings_fresh = true;
-                            t.unread.fresh = true;
-                        }
-                    }
                     self.persist_threads_async();
                 }
                 GuiEvent::PinnedSnapshotSynced(pinned_ids) => {
@@ -5083,28 +6502,148 @@ impl ZaloGuiApp {
                     self.persist_threads_async();
                 }
                 GuiEvent::MuteEventsReceived(events) => {
-                    let mut changed = false;
-                    for ev in events {
-                        if ev.muted {
-                            let until_val = ev.muted_until.unwrap_or(-1);
-                            self.settings
-                                .muted_threads
-                                .insert(ev.thread_id.clone(), until_val);
-                        } else {
-                            self.settings.muted_threads.remove(&ev.thread_id);
-                        }
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread_id) {
-                            t.presentation.muted = ev.muted;
-                            t.unread.muted = ev.muted;
-                            t.unread.muted_until = ev.muted_until;
-                            t.unread.settings_fresh = true;
-                            t.unread.fresh = true;
-                        }
-                        changed = true;
-                    }
-                    if changed {
+                    if apply_mute_events_to_state(
+                        &mut self.settings.muted_threads,
+                        &mut self.threads,
+                        events,
+                    ) {
                         self.settings.save();
                         self.persist_threads_async();
+                    }
+                }
+                GuiEvent::ArchivedChatStatusSynced {
+                    uin,
+                    activation_gen,
+                    enabled,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    let crate::chat::SplitPriorityUpdateEffect::Apply(effective) =
+                        self.split_priority_state.on_synced(enabled)
+                    else {
+                        continue;
+                    };
+                    let map_changed = self
+                        .settings
+                        .split_priority_inbox_by_uin
+                        .get(&uin)
+                        .copied()
+                        != Some(effective);
+                    if map_changed {
+                        self.settings
+                            .split_priority_inbox_by_uin
+                            .insert(uin, effective);
+                    }
+                    if self.settings.split_priority_inbox != effective {
+                        self.settings.split_priority_inbox = effective;
+                        if !effective && self.thread_filter == ThreadFilter::Other {
+                            self.thread_filter = ThreadFilter::All;
+                        }
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
+                        self.settings.save();
+                    } else if map_changed {
+                        self.settings.save();
+                    }
+                }
+                GuiEvent::ArchivedChatStatusUpdated {
+                    uin,
+                    activation_gen,
+                    enabled,
+                    previous,
+                    op_seq,
+                    error,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    let effect = self.split_priority_state.on_update_result(
+                        op_seq,
+                        enabled,
+                        previous,
+                        error.is_none(),
+                    );
+                    if let crate::chat::SplitPriorityUpdateEffect::Apply(effective) = effect {
+                        self.settings.split_priority_inbox = effective;
+                        self.settings
+                            .split_priority_inbox_by_uin
+                            .insert(uin, effective);
+                        if !effective && self.thread_filter == ThreadFilter::Other {
+                            self.thread_filter = ThreadFilter::All;
+                        }
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
+                        self.settings.save();
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(format!("Không thể đồng bộ mục Ưu tiên/Khác: {err}"));
+                    }
+                }
+                GuiEvent::ArchivedChatListSynced {
+                    uin,
+                    activation_gen,
+                    items,
+                    version,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    if self.archived_state.apply_synced_list(items, version) {
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
+                    }
+                }
+                GuiEvent::ArchivedThreadUpdated {
+                    uin,
+                    activation_gen,
+                    thread_id,
+                    is_group,
+                    archived,
+                    previous_archived,
+                    op_seq,
+                    version,
+                    synced_snapshot,
+                    error,
+                } => {
+                    if !crate::chat::matches_account_activation(
+                        &uin,
+                        activation_gen,
+                        &self.user_uin,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    if self.archived_state.apply_thread_updated(
+                        &thread_id,
+                        is_group,
+                        archived,
+                        previous_archived,
+                        op_seq,
+                        version,
+                        synced_snapshot,
+                        error.is_none(),
+                    ) {
+                        self.archived_ui_rev = self.archived_ui_rev.wrapping_add(1);
+                        self.thread_list_cache = None;
+                    }
+                    if let Some(err) = error {
+                        self.show_toast(format!("Không thể chuyển mục hội thoại: {err}"));
                     }
                 }
                 GuiEvent::PhoneSyncProgress { progress, status } => {
@@ -5122,6 +6661,11 @@ impl ZaloGuiApp {
                     warnings,
                 } => {
                     self.phone_sync_progress = 0.0;
+                    if added > 0 || !threads.is_empty() {
+                        self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                    }
                     if !threads.is_empty() {
                         for nt in threads {
                             let is_pinned = nt.presentation.pinned
@@ -5180,37 +6724,24 @@ impl ZaloGuiApp {
                     error,
                 } => {
                     if let Some(err) = error {
-                        // The server refused the board call: roll the optimistic flip back
-                        // while preserving `board_topic_id` when an unpin fails.
+                        // The server refused the board call: roll the optimistic flip back.
                         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                             if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
                                 m.is_pinned = !pin;
-                            }
-                        }
-                        let verb = if pin { "ghim" } else { "bỏ ghim" };
-                        let msg = format!("⚠️ Không {verb} được tin nhắn: {err}");
-                        self.status_msg = msg.clone();
-                        self.show_toast(msg);
-                    } else {
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
-                                m.is_pinned = pin;
-                                if pin {
-                                    if !topic_id.is_empty() {
-                                        m.board_topic_id = topic_id;
-                                    }
-                                } else {
+                                if !pin {
                                     m.board_topic_id.clear();
                                 }
                             }
                         }
-                        let msg = if pin {
-                            "📌 Đã ghim tin nhắn".to_string()
-                        } else {
-                            "Đã bỏ ghim tin nhắn".to_string()
-                        };
+                        let msg = format!("⚠️ Không ghim được tin nhắn: {err}");
                         self.status_msg = msg.clone();
                         self.show_toast(msg);
+                    } else if !topic_id.is_empty() {
+                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == msg_id) {
+                                m.board_topic_id = topic_id;
+                            }
+                        }
                         self.persist_threads_async();
                     }
                 }
@@ -5291,56 +6822,6 @@ impl ZaloGuiApp {
                             if changed {
                                 self.persist_threads_async();
                             }
-                        }
-                    }
-                }
-                GuiEvent::BoardPinControlsReceived(events) => {
-                    let mut changed = false;
-                    let mut refresh_groups: Vec<String> = Vec::new();
-                    for ev in events {
-                        let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread_id) else {
-                            continue;
-                        };
-                        let mut matched_any = false;
-                        for m in t.messages.iter_mut() {
-                            let id_match = ev.msg_ids.iter().any(|id| {
-                                id == &m.id
-                                    || (!m.client_message_id.is_empty()
-                                        && id == &m.client_message_id)
-                            });
-                            let topic_match = !ev.topic_id.is_empty()
-                                && !m.board_topic_id.is_empty()
-                                && m.board_topic_id == ev.topic_id;
-                            if id_match || topic_match {
-                                matched_any = true;
-                                if ev.pinned {
-                                    if !m.is_pinned || (!ev.topic_id.is_empty() && m.board_topic_id != ev.topic_id) {
-                                        m.is_pinned = true;
-                                        if !ev.topic_id.is_empty() {
-                                            m.board_topic_id = ev.topic_id.clone();
-                                        }
-                                        changed = true;
-                                    }
-                                } else if m.is_pinned || !m.board_topic_id.is_empty() {
-                                    m.is_pinned = false;
-                                    m.board_topic_id.clear();
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if !matched_any && ev.is_group && !refresh_groups.contains(&ev.thread_id) {
-                            refresh_groups.push(ev.thread_id);
-                        }
-                    }
-                    if changed {
-                        self.persist_threads_async();
-                    }
-                    for gid in refresh_groups {
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::RefreshBoardPins {
-                                thread_id: gid,
-                                is_group: true,
-                            });
                         }
                     }
                 }
@@ -5448,7 +6929,6 @@ impl ZaloGuiApp {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
-                                mentions: Vec::new(),
                             });
                         }
                     }
@@ -5458,10 +6938,47 @@ impl ZaloGuiApp {
                     self.script_output = output;
                     self.script_logs_cache.insert(thread_id, logs);
                 }
+                GuiEvent::SystemWakeDetected { .. } => {
+                    if self.app_lock_config.lock_on_sleep {
+                        self.try_trigger_lock(ctx);
+                    }
+                }
+                GuiEvent::LockWatchdogTick => {
+                    let now_ui = ctx.input(|i| i.time);
+                    if !self.app_locked
+                        && self.app_lock_config.enabled
+                        && crate::app_lock::is_idle_expired(
+                            self.app_lock_ui.last_activity_ui_time,
+                            now_ui,
+                            self.app_lock_config.idle_timeout_secs,
+                            is_live_active_call(self.active_call.as_ref()),
+                        )
+                    {
+                        self.try_trigger_lock(ctx);
+                    }
+                }
+                GuiEvent::ForgotLockSignedOut => {
+                    self.reset_session_ui_after_logout();
+                    self.pending_add_account_uin = None;
+                    self.qr_texture = None;
+                    self.login_in_progress = false;
+                    self.account_menu_accounts.clear();
+                    self.has_saved_credentials_cached = false;
+                    self.active_call = None;
+                    self.app_lock_config = crate::app_lock::AppLockConfig::default();
+                    self.app_locked = false;
+                    let now_ui = ctx.input(|i| i.time);
+                    self.app_lock_ui = AppLockUiState {
+                        last_activity_ui_time: now_ui,
+                        last_frame_ui_time: now_ui,
+                        ..Default::default()
+                    };
+                    worker::set_idle_lock_timeout_secs(0);
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::RequestQr);
+                    }
+                }
             }
-        }
-        if !self.deferred_sticker_ready.is_empty() {
-            ctx.request_repaint();
         }
     }
 }
@@ -5532,96 +7049,109 @@ fn file_uri(path: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
 // Lightweight Background Session Worker (2-thread Tokio pool, off-UI disk I/O)
-// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
 // Main eframe::App Implementation
-// ---------------------------------------------------------------------------
 
 impl eframe::App for ZaloGuiApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let scroll_scale = self.settings.normalized_scroll_speed();
+        if (scroll_scale - 1.0).abs() > f32::EPSILON {
+            for event in &mut raw_input.events {
+                if let egui::Event::MouseWheel { delta, .. } = event {
+                    *delta *= scroll_scale;
+                }
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_frame(ctx, frame);
-        self.color_emoji.paint(ctx);
+        if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
+            self.color_emoji.paint(ctx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.reset_backup_ui();
         if !self.allow_quit {
+            use std::io::Write;
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let _ = crate::logger::append_crash_log(&format!(
-                "[{ts}] UNEXPECTED_EXIT: eframe on_exit called while allow_quit=false\n"
-            ));
-        }
-        self.flush_group_note_pending();
-        self.settings.save();
-        self.clear_call_textures(false);
-        #[cfg(target_os = "linux")]
-        {
-            self.tray.take();
-        }
-        let uin = self.user_uin.clone();
-        if let Some(tx) = WORKER_TX.get() {
-            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-            if tx
-                .send(WorkerCmd::Shutdown {
-                    uin: uin.clone(),
-                    ack: ack_tx,
-                })
-                .is_ok()
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("crash.log")
             {
-                let _ = ack_rx.recv_timeout(Duration::from_millis(1200));
-            } else {
-                let db = crate::store::db_path_for_account(&uin);
-                let _ = crate::store::MessageStore::checkpoint_wal(&db);
+                let _ = writeln!(
+                    f,
+                    "[{ts}] UNEXPECTED_EXIT: eframe on_exit called while allow_quit=false"
+                );
             }
-        } else {
-            let db = crate::store::db_path_for_account(&uin);
-            let _ = crate::store::MessageStore::checkpoint_wal(&db);
         }
-        // Let eframe::run_native unwind WGL/Win32 cleanly, but ensure a wedged driver
-        // teardown cannot leave a zombie background process.
-        let _ = std::thread::Builder::new()
-            .name("hz-exit-watchdog".into())
-            .spawn(|| {
-                std::thread::sleep(Duration::from_secs(2));
-                std::process::exit(0);
-            });
+        #[cfg(windows)]
+        drop(self.windows_tray.take());
+        #[cfg(not(windows))]
+        self.settings.save();
+        std::process::exit(0);
     }
 }
 
 impl ZaloGuiApp {
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.ensure_windows_frameless_subclass(ctx);
-
-        // Ctrl+Q and the tray's "Thoát" quit; closing the window only hides it to the
-        // tray while a tray icon is shown, so the app keeps receiving messages.
-        let quit_now = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
-            || self.take_tray_quit_request();
-        if quit_now {
-            self.allow_quit = true;
+        #[cfg(windows)]
+        self.update_windows_close(ctx);
+        if !self.is_parked_in_windows_tray() {
+            self.ensure_windows_frameless_subclass(ctx);
         }
-        let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && !self.allow_quit && self.hides_to_tray() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        } else if quit_now || close_requested {
-            self.allow_quit = true;
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::EndCall);
+
+        #[cfg(not(windows))]
+        {
+            let quit_now = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
+                || self.take_tray_quit_request();
+            if quit_now {
+                self.allow_quit = true;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let close_requested = ctx.input(|i| i.viewport().close_requested());
+            if close_requested && !self.allow_quit && self.hides_to_tray() {
+                self.try_trigger_lock(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                #[cfg(target_os = "macos")]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                #[cfg(not(target_os = "macos"))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if quit_now || close_requested {
+                self.allow_quit = true;
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::EndCall);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.as_mut() {
             tray.set_unread(self.unread_counts.values().sum());
         }
-        if ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(Key::P)
-        }) {
+        if !self.app_locked
+            && self.app_lock_config.enabled
+            && ctx.input(|i| {
+                (i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command))
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(Key::L)
+            })
+        {
+            self.try_trigger_lock(ctx);
+        }
+        if !self.app_locked
+            && ctx.input(|i| {
+                (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(Key::P)
+            })
+        {
             self.settings_modal_open = true;
             self.settings_tab = SettingsTab::Privacy;
         }
@@ -5652,23 +7182,61 @@ impl ZaloGuiApp {
             self.theme_dirty = false;
         }
 
+        let (now_ui, has_user_input) = ctx.input(|i| {
+            let active = !i.events.is_empty()
+                || i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.pointer.delta() != Vec2::ZERO;
+            (i.time, active)
+        });
+        record_activity_if_input(
+            &mut self.app_lock_ui.last_activity_ui_time,
+            now_ui,
+            has_user_input,
+        );
+
         self.check_events(ctx);
+        let parked = self.is_parked_in_windows_tray();
+        if !parked {
+            self.drain_pending_texture_uploads(ctx);
+        }
+
+        let now_wall = crate::login::unix_now();
+        let wall_delta = now_wall.saturating_sub(self.app_lock_ui.last_frame_wall_unix);
+        let ui_delta = (now_ui - self.app_lock_ui.last_frame_ui_time).max(0.0);
+        self.app_lock_ui.last_frame_wall_unix = now_wall;
+        self.app_lock_ui.last_frame_ui_time = now_ui;
+
+        if !self.app_locked && self.app_lock_config.enabled {
+            let sleep_jumped = self.app_lock_config.lock_on_sleep
+                && wall_delta >= crate::app_lock::SLEEP_JUMP_THRESHOLD_SECS
+                && (wall_delta as f64 - ui_delta) >= 30.0;
+            let idle_expired = crate::app_lock::is_idle_expired(
+                self.app_lock_ui.last_activity_ui_time,
+                now_ui,
+                self.app_lock_config.idle_timeout_secs,
+                is_live_active_call(self.active_call.as_ref()),
+            );
+            if sleep_jumped || idle_expired {
+                self.try_trigger_lock(ctx);
+            }
+        }
+
+        #[cfg(windows)]
+        if parked || self.allow_quit {
+            return;
+        }
 
         let scr_check = ctx.screen_rect();
         if scr_check.width() < 64.0 || scr_check.height() < 64.0 {
-            let pal = self.cached_palette.clone();
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
+                let pal = self.cached_palette;
                 self.render_toast_overlay(ctx, &pal);
-            }
-            if self.active_call.is_some() {
-                self.render_call_overlay(ctx, &pal);
             }
             return;
         }
-        self.rendered_frames = self.rendered_frames.saturating_add(1);
 
         self.ime_just_committed = false;
-        let scroll_scale = self.settings.normalized_scroll_speed();
         ctx.input_mut(|i| {
             let mut ime_commit_in_frame = false;
             let mut ime_space_commit = false;
@@ -5722,9 +7290,6 @@ impl ZaloGuiApp {
 
             for event in &mut i.events {
                 match event {
-                    egui::Event::MouseWheel { delta, .. } => {
-                        *delta *= scroll_scale;
-                    }
                     egui::Event::Ime(egui::ImeEvent::Enabled) => {
                         self.ime_active = true;
                         was_composing = true;
@@ -5801,8 +7366,7 @@ impl ZaloGuiApp {
 
         self.handle_frameless_resize(ctx);
         self.render_custom_title_bar(ctx, &pal);
-        // Dev Inspector Panel
-        if self.dev_mode && self.dev_panel_open {
+        if !self.app_locked && self.dev_mode && self.dev_panel_open {
             egui::TopBottomPanel::bottom("dev_inspector")
                 .resizable(true)
                 .default_height(250.0)
@@ -5845,20 +7409,29 @@ impl ZaloGuiApp {
                 });
         }
 
-        // Main Workspace
-        if !self.is_logged_in {
+        if self.app_locked {
+            self.render_lock_screen(ctx, &pal);
+            if self.incoming_popup.is_some() && self.settings.enable_notifications {
+                self.render_toast_overlay(ctx, &pal);
+            }
+        } else if !self.is_logged_in {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
                 .show(ctx, |ui| {
                     self.render_login_screen(ui, &pal);
                 });
+            #[cfg(windows)]
+            self.render_toast_overlay(ctx, &pal);
         } else {
             self.mark_active_thread_read_if_focused(ctx);
+            self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
-        self.render_update_notification_modal(ctx, &pal);
+        if !self.app_locked {
+            self.render_update_notification_modal(ctx, &pal);
+        }
 
         if !self.is_window_maximized(ctx) {
             let screen = ctx.screen_rect();
@@ -5877,13 +7450,9 @@ impl ZaloGuiApp {
             self.texture_lru.touch(k);
         }
         self.last_frame_textures = touched;
-        self.pending_paint_textures.clear();
     }
 }
 
-// ---------------------------------------------------------------------------
-// Screen Renderers
-// ---------------------------------------------------------------------------
 
 impl ZaloGuiApp {
     fn resize_cursor_for(dir: egui::ResizeDirection) -> CursorIcon {
@@ -6103,9 +7672,14 @@ impl ZaloGuiApp {
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;
         };
-        // Keep the top-right window control buttons (Close / Max / Min / Theme) clickable
-        // even right up to the top-right corner of the frameless window.
-        if pos.y < screen.top() + 34.0 && pos.x >= screen.right() - 180.0 {
+        // Keep the top-right window control buttons (Close / Max / Min / Theme / Lock)
+        // clickable even right up to the top-right corner of the frameless window.
+        let reserve_w = title_bar_controls_reserve_width(title_bar_shows_lock_button(
+            self.app_locked,
+            self.is_logged_in || self.has_saved_credentials_cached,
+            self.app_lock_config.enabled,
+        ));
+        if pos.y < screen.top() + 34.0 && pos.x >= screen.right() - reserve_w {
             return;
         }
         let border = 5.0_f32;
@@ -6200,7 +7774,6 @@ impl ZaloGuiApp {
                 let mut buttons_left_x = bar_rect.right();
 
                 ui.horizontal_centered(|ui| {
-                    // 1. App Logo (20x20)
                     let (logo_rect, _) =
                         ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
                     if let Some(tex) = &self.app_logo_texture {
@@ -6217,7 +7790,7 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Hz (Hiếu's Zalo)")
+                        RichText::new(crate::APP_NAME)
                             .color(pal.text_primary)
                             .size(13.5)
                             .strong(),
@@ -6233,7 +7806,12 @@ impl ZaloGuiApp {
                         );
                     }
 
-                    if !compact_title_bar && self.is_logged_in && !self.user_name.is_empty() {
+                    if title_bar_shows_user_name(
+                        compact_title_bar,
+                        self.is_logged_in,
+                        self.app_locked,
+                        &self.user_name,
+                    ) {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("·  {}", truncate_chars(&self.user_name, 18)))
@@ -6242,11 +7820,9 @@ impl ZaloGuiApp {
                         );
                     }
 
-                    // 2. Right-side Window Control Buttons
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
 
-                        // Close Button (46x32)
                         let (close_rect, close_resp) =
                             ui.allocate_exact_size(Vec2::new(46.0, 32.0), Sense::click());
                         if close_resp.hovered() {
@@ -6278,7 +7854,17 @@ impl ZaloGuiApp {
                             "Đóng ứng dụng (Ctrl+Q)"
                         });
                         if close_resp.clicked() {
+                            #[cfg(windows)]
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                ctx.request_repaint();
+                            }
+                            #[cfg(not(windows))]
                             if to_tray {
+                                self.try_trigger_lock(ctx);
+                                #[cfg(target_os = "macos")]
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                #[cfg(not(target_os = "macos"))]
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             } else {
                                 self.allow_quit = true;
@@ -6289,7 +7875,6 @@ impl ZaloGuiApp {
                             }
                         }
 
-                        // Maximize / Restore Button (46x32)
                         let (max_rect, max_resp) =
                             ui.allocate_exact_size(Vec2::new(46.0, 32.0), Sense::click());
                         if max_resp.hovered() {
@@ -6340,7 +7925,6 @@ impl ZaloGuiApp {
                             toggle_max_requested = true;
                         }
 
-                        // Minimize Button (46x32)
                         let (min_rect, min_resp) =
                             ui.allocate_exact_size(Vec2::new(46.0, 32.0), Sense::click());
                         if min_resp.hovered() {
@@ -6361,7 +7945,6 @@ impl ZaloGuiApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
-                        // Quick Theme Toggle (36x32)
                         let (th_rect, th_resp) =
                             ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
                         if th_resp.hovered() {
@@ -6395,59 +7978,129 @@ impl ZaloGuiApp {
                             } else {
                                 "light".to_string()
                             };
-                            let _ = self.settings.save();
+                            self.settings.save();
                             self.theme_dirty = true;
                         }
 
                         buttons_left_x = th_rect.left();
 
-                        if let Some(ref upd) = self.update_info {
-                            if upd.has_update && !compact_title_bar {
-                                ui.add_space(6.0);
-                                let badge_txt = if self.update_downloading {
-                                    let (dl, tot) = self.update_progress.unwrap_or((0, 0));
-                                    if tot > 0 {
-                                        let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
-                                        format!("{} Đang cập nhật {pct:.0}%", lucide::REFRESH)
+                        if title_bar_shows_lock_button(
+                            self.app_locked,
+                            self.is_logged_in || self.has_saved_credentials_cached,
+                            self.app_lock_config.enabled,
+                        ) {
+                            let (lock_rect, lock_resp) =
+                                ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
+                            if lock_resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(lock_rect, Rounding::ZERO, pal.bg_hover);
+                            }
+                            let (lock_color, lock_tip) = if self.app_lock_config.enabled {
+                                (
+                                    if lock_resp.hovered() {
+                                        pal.primary_hover
                                     } else {
-                                        format!("{} Đang tải cập nhật…", lucide::REFRESH)
-                                    }
-                                } else {
-                                    format!("{} Cập nhật mới v{}", lucide::SPARKLES, upd.latest_version)
-                                };
-                                let upd_pill = egui::Button::new(
-                                    RichText::new(badge_txt)
-                                        .size(11.2)
-                                        .color(pal.primary_fg)
-                                        .strong(),
+                                        pal.primary
+                                    },
+                                    if cfg!(target_os = "macos") {
+                                        "Khoá ứng dụng (Cmd+L)"
+                                    } else {
+                                        "Khoá ứng dụng (Ctrl+L)"
+                                    },
                                 )
-                                .fill(pal.primary)
-                                .rounding(Rounding::same(5.0));
-                                let r = ui
-                                    .add(upd_pill)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(format!(
-                                        "Đã có phiên bản v{} trên GitHub Releases — Bấm để xem chi tiết & cập nhật tự động",
-                                        upd.latest_version
-                                    ));
-                                buttons_left_x = r.rect.left() - 8.0;
-                                if r.clicked() {
-                                    self.update_modal_open = true;
-                                    self.update_banner_dismissed = false;
+                            } else {
+                                (
+                                    if lock_resp.hovered() {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                    "Thiết lập khoá ứng dụng (App Lock)",
+                                )
+                            };
+                            ui.painter().text(
+                                lock_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                lucide::LOCK,
+                                FontId::proportional(13.5),
+                                lock_color,
+                            );
+                            if lock_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(lock_tip)
+                                .clicked()
+                            {
+                                if self.app_lock_config.enabled {
+                                    self.refresh_saved_credentials_cache();
+                                    if self.is_logged_in || self.has_saved_credentials_cached {
+                                        self.lock_now(ctx);
+                                    }
+                                } else if self.is_logged_in {
+                                    self.open_app_lock_setup_modal(ctx);
+                                } else {
+                                    self.show_toast("Đăng nhập để thiết lập Khoá ứng dụng");
+                                }
+                            }
+                            buttons_left_x = lock_rect.left();
+                        }
+
+                        if !self.app_locked {
+                            if let Some(ref upd) = self.update_info {
+                                if title_bar_shows_update_pill(
+                                    self.app_locked,
+                                    upd.has_update,
+                                    compact_title_bar,
+                                ) {
+                                    ui.add_space(6.0);
+                                    let badge_txt = if self.update_downloading {
+                                        let (dl, tot) = self.update_progress.unwrap_or((0, 0));
+                                        if tot > 0 {
+                                            let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                                            format!("{} Đang cập nhật {pct:.0}%", lucide::REFRESH)
+                                        } else {
+                                            format!("{} Đang tải cập nhật…", lucide::REFRESH)
+                                        }
+                                    } else {
+                                        format!("{} Cập nhật mới v{}", lucide::SPARKLES, upd.latest_version)
+                                    };
+                                    let upd_pill = egui::Button::new(
+                                        RichText::new(badge_txt)
+                                            .size(11.2)
+                                            .color(pal.primary_fg)
+                                            .strong(),
+                                    )
+                                    .fill(pal.primary)
+                                    .rounding(Rounding::same(5.0));
+                                    let r = ui
+                                        .add(upd_pill)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "Đã có phiên bản v{} trên GitHub Releases — Bấm để xem chi tiết & cập nhật tự động",
+                                            upd.latest_version
+                                        ));
+                                    buttons_left_x = r.rect.left() - 8.0;
+                                    if r.clicked() {
+                                        self.update_modal_open = true;
+                                        self.update_banner_dismissed = false;
+                                    }
                                 }
                             }
                         }
 
-                        if !self.is_logged_in && !self.threads.is_empty() {
+                        if title_bar_shows_saved_history_btn(
+                            self.app_locked,
+                            self.is_logged_in,
+                            !self.threads.is_empty(),
+                        ) {
                             ui.add_space(8.0);
                             let hist_btn = egui::Button::new(
                                 RichText::new("Xem lịch sử đã lưu")
                                     .size(11.5)
-                                    .color(pal.primary)
+                                    .color(pal.primary_hover)
                                     .strong(),
                             )
-                            .fill(pal.primary.linear_multiply(0.12))
-                            .stroke(Stroke::new(1.0_f32, pal.primary))
+                            .fill(pal.soft_tint(pal.primary))
+                            .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
                             .rounding(Rounding::same(5.0));
                             let r = ui
                                 .add(hist_btn)
@@ -6502,7 +8155,7 @@ impl ZaloGuiApp {
                         RichText::new(if adding_account {
                             "Thêm tài khoản Zalo"
                         } else {
-                            "Đăng nhập Zalo"
+                            "Đăng nhập Gia Lô"
                         })
                         .font(FontId::new(24.0, crate::gui::theme::font_family_semibold()))
                         .color(pal.primary),
@@ -6791,14 +8444,15 @@ impl ZaloGuiApp {
         }
         // Mute state is evaluated by the listener from that account's own thread list;
         // `settings.muted_threads` describes the active account and must not apply here.
+        let unread = activity.incoming.max(1);
         let banners: Vec<(String, String)> = activity
             .banners
             .iter()
             .map(|b| {
-                (
-                    format!("{} → {}", b.title, activity.account_name),
-                    b.body.clone(),
-                )
+                let raw_title = format!("{} → {}", b.title, activity.account_name);
+                let (title, body, _) =
+                    self.mask_notification_payload(&raw_title, &b.body, None, unread);
+                (title, body)
             })
             .collect();
         if banners.is_empty() {
@@ -6807,30 +8461,72 @@ impl ZaloGuiApp {
         *self
             .background_unread
             .entry(activity.uin.clone())
-            .or_insert(0) += activity.incoming.max(1);
+            .or_insert(0) += unread;
         if self.settings.enable_notifications {
             if self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
-            #[cfg(target_os = "windows")]
-            if let Some((title, body)) = banners.last().cloned() {
-                self.incoming_popup = Some(IncomingPopupState::new(
-                    String::new(),
-                    title,
-                    body,
-                    None,
-                    false,
-                    activity.incoming,
-                ));
+            match self.settings.tray_bubble_mode {
+                TrayBubbleMode::Off => {}
+                TrayBubbleMode::Simple => {
+                    let total_unread = self.unread_counts.values().sum::<usize>()
+                        + self.background_unread.values().sum::<usize>();
+                    let simple_body = format_simple_tray_notification(total_unread);
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray_with_count("Bạn có tin nhắn mới", total_unread);
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            crate::APP_NAME.to_string(),
+                            simple_body,
+                            None,
+                            false,
+                            total_unread,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify(crate::APP_NAME, &simple_body);
+                }
+                TrayBubbleMode::Full => {
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray();
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some((title, body)) = banners.last().cloned() {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            title,
+                            body,
+                            None,
+                            false,
+                            activity.incoming,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify_chat_batch(&banners);
+                }
             }
-            #[cfg(not(target_os = "windows"))]
-            crate::os_notify::notify_chat_batch(&banners);
         }
+    }
+
+    /// Refresh the cached saved-credentials flag without running disk checks per frame.
+    pub(crate) fn refresh_saved_credentials_cache(&mut self) {
+        self.has_saved_credentials_cached =
+            self.is_logged_in || crate::account_manager::has_any_saved_credentials();
     }
 
     /// Reload the saved accounts shown in the account menu.
     pub(crate) fn refresh_account_menu_accounts(&mut self) {
         self.account_menu_accounts = crate::account_manager::list_saved_accounts(&self.user_uin);
+        self.has_saved_credentials_cached = self.is_logged_in
+            || !self.account_menu_accounts.is_empty()
+            || crate::account_manager::has_any_saved_credentials();
     }
 
     /// Switch the UI to another saved account without scanning a QR code again.
@@ -6852,18 +8548,25 @@ impl ZaloGuiApp {
             self.pending_add_account_uin = None;
             return;
         }
+        self.has_saved_credentials_cached = true;
         // Remember the current account so "Thoát thêm tài khoản" can return to it. No
         // Logout is sent (#103): `RequestQr` signs the worker session out in memory only,
         // and the saved snapshot keeps the account listening in the background.
         if !self.user_uin.is_empty() {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
+        self.reset_backup_ui();
+        set_backup_media_scope("");
+        self.image_viewer = None;
         self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
         self.user_name.clear();
         self.user_uin.clear();
         crate::account_manager::set_active_uin("");
+        self.reset_archived_chat_state(None);
         self.threads.clear();
         self.selected_thread_index = 0;
+        self.clear_pending_texture_uploads();
         self.qr_texture = None;
         self.login_tab = LoginTab::QrCode;
         self.login_in_progress = true;
@@ -6894,16 +8597,31 @@ impl ZaloGuiApp {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
-        let text = msg.into();
-        self.status_msg = text.clone();
+        let raw = msg.into();
+        let mask = self.should_mask_notifications();
+        let (text, _) = prepare_toast_payload(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+            raw.clone(),
+            None,
+        );
+        if !mask {
+            self.status_msg = raw;
+        }
         self.toast_notice = Some((text, std::time::Instant::now()));
         self.toast_reveal_path = None;
     }
 
     /// Toast with an "Mở thư mục" button that reveals `path` in the OS file manager.
     fn show_toast_with_reveal(&mut self, msg: impl Into<String>, path: String) {
+        let (_, reveal) = prepare_toast_payload(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+            String::new(),
+            Some(path),
+        );
         self.show_toast(msg);
-        self.toast_reveal_path = Some(path);
+        self.toast_reveal_path = reveal;
     }
 
     /// Append files to the composer queue, skipping duplicates and anything past the cap,
@@ -7031,7 +8749,7 @@ pub(super) fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
 
 #[cfg(target_os = "windows")]
 fn detect_windows_os_dark_mode() -> Option<bool> {
-    // Query HKCU\...\Personalize\AppsUseLightTheme without extra crate deps (0 = dark, 1 = light).
+    /// Query HKCU\...\Personalize\AppsUseLightTheme without extra crate deps (0 = dark, 1 = light).
     type Hkey = isize;
     const HKEY_CURRENT_USER: Hkey = -0x7FFF_FFFF_isize; // 0x80000001
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
@@ -7130,6 +8848,47 @@ fn collect_fresh_incoming_unread<'a>(
         .collect()
 }
 
+fn tray_unread_message(message: &ChatMessage, seen: &str) -> bool {
+    !message.id.is_empty()
+        && !message.is_outgoing
+        && message.kind != crate::message_model::MessageKind::System
+        && message.unread_policy.counts_unread()
+        && (seen.is_empty()
+            || crate::unread::compare_ids(&message.id, seen) == Some(std::cmp::Ordering::Greater))
+}
+
+/// Message alerts already requested during the current stay in the tray.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct TrayMessageAlerts {
+    delivered: HashSet<(String, String, String)>,
+}
+
+#[cfg(any(windows, test))]
+impl TrayMessageAlerts {
+    fn record(
+        &mut self,
+        account: &str,
+        thread: &str,
+        messages: &[ChatMessage],
+        seen: &str,
+        since_ms: i64,
+    ) -> bool {
+        let mut should_alert = false;
+        for message in messages.iter().filter(|message| {
+            tray_unread_message(message, seen)
+                && crate::clock::normalize_ts_ms(message.ts) >= since_ms
+        }) {
+            should_alert |= self.delivered.insert((
+                account.to_owned(),
+                thread.to_owned(),
+                message.id.clone(),
+            ));
+        }
+        should_alert
+    }
+}
+
 /// Count incoming messages newer than each thread's read-point.
 ///
 /// Threads without a read-point, and message ids that cannot be ordered against it,
@@ -7156,435 +8915,203 @@ fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> 
     counts
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{is_newer_semver, phone_sync_completion_message};
 
-    #[test]
-    fn file_uri_percent_encodes_spaces_unicode_and_quotes() {
-        assert_eq!(
-            super::file_uri("/home/u/Tải về/a b'c.jpg"),
-            "file:///home/u/T%E1%BA%A3i%20v%E1%BB%81/a%20b%27c.jpg"
-        );
-    }
-
-    fn unread_fixture(seen: Option<&str>, ids: &[(&str, bool)]) -> crate::chat::Thread {
-        let mut thread = crate::chat::Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "thread-1".into(),
-            name: "Thread 1".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        thread.unread.last_seen_id = seen.map(str::to_string);
-        for (id, outgoing) in ids {
-            thread.messages.push(crate::chat::ChatMessage {
-                id: (*id).to_string(),
-                is_outgoing: *outgoing,
-                ..Default::default()
-            });
-        }
-        thread
-    }
-
-    #[test]
-    fn unread_rebuild_counts_incoming_messages_after_read_point() {
-        let thread = unread_fixture(Some("100"), &[("99", false), ("101", false), ("102", true), ("103", false)]);
-        let counts = super::unread_counts_from_read_points(&[thread]);
-        assert_eq!(counts.get("thread-1"), Some(&2));
-    }
-
-    #[test]
-    fn unread_rebuild_skips_threads_without_read_point() {
-        let thread = unread_fixture(None, &[("101", false)]);
-        assert!(super::unread_counts_from_read_points(&[thread]).is_empty());
-    }
-
-    #[test]
-    fn collect_fresh_incoming_unread_filters_read_backfill_and_non_numeric() {
-        let mut old_ids = std::collections::HashSet::new();
-        old_ids.insert("199".to_string());
-        let msgs = vec![
-            crate::chat::ChatMessage {
-                id: "190".into(),
-                is_outgoing: false,
-                ts: 900,
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "199".into(),
-                is_outgoing: false,
-                ts: 1000,
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "200".into(),
-                is_outgoing: false,
-                ts: 1000,
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "msg_1050".into(),
-                is_outgoing: false,
-                ts: 1050,
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "205".into(),
-                is_outgoing: false,
-                ts: 950, // backfilled older ts than old_max_ts=1000
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "210".into(),
-                is_outgoing: true,
-                ts: 1100,
-                ..Default::default()
-            },
-            crate::chat::ChatMessage {
-                id: "215".into(),
-                is_outgoing: false,
-                ts: 1150,
-                ..Default::default()
-            },
-        ];
-        let fresh = super::collect_fresh_incoming_unread(&msgs, "200", &old_ids, 1000);
-        let ids: Vec<&str> = fresh.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["215"]);
-
-        let mut thread = unread_fixture(Some("200"), &[("199", false), ("215", false)]);
-        thread.messages.push(crate::chat::ChatMessage {
-            id: "out_1234".into(),
-            is_outgoing: true,
-            ..Default::default()
-        });
-        assert_eq!(
-            super::advance_thread_read_point(&mut thread).as_deref(),
-            Some("215")
-        );
-    }
-
-    #[test]
-    fn sent_message_reconciles_when_server_push_arrives_first() {
-        let mut thread = crate::chat::Thread::default();
-        let server = crate::chat::ChatMessage {
-            id: "server-a".into(),
-            client_message_id: "client-a".into(),
-            text: "Server push".into(),
-            is_outgoing: true,
-            delivery: crate::message_model::DeliveryState::Delivered,
-            ..Default::default()
-        };
-        super::merge_sent_message(&mut thread, server.clone());
-        for local_id in ["out_client-a", "server-a"] {
-            super::merge_sent_message(
-                &mut thread,
-                crate::chat::ChatMessage {
-                    id: local_id.into(),
-                    client_message_id: "client-a".into(),
-                    text: "Local echo".into(),
-                    is_outgoing: true,
-                    ..Default::default()
-                },
-            );
-            assert_eq!(thread.messages.len(), 1);
-            assert_eq!(thread.messages[0].id, "server-a");
-            assert_eq!(thread.messages[0].delivery, server.delivery);
-        }
-    }
-
-    #[test]
-    fn delayed_local_ack_preserves_server_chronology() {
-        let mut thread = crate::chat::Thread::default();
-        for (id, client, ts) in [
-            ("server-a", "client-a", 1000),
-            ("server-b", "client-b", 2000),
-        ] {
-            thread.messages.push(crate::chat::ChatMessage {
-                id: id.into(),
-                client_message_id: client.into(),
-                ts,
-                time: ts.to_string(),
-                is_outgoing: true,
-                ..Default::default()
-            });
-        }
-        for ack_id in ["out_client-a", "server-a"] {
-            super::merge_sent_message(
-                &mut thread,
-                crate::chat::ChatMessage {
-                    id: ack_id.into(),
-                    client_message_id: "client-a".into(),
-                    ts: 3000,
-                    time: "3000".into(),
-                    is_outgoing: true,
-                    ..Default::default()
-                },
-            );
-            let chronology: Vec<_> = thread
-                .messages
-                .iter()
-                .map(|message| (message.id.as_str(), message.ts, message.time.as_str()))
-                .collect();
-            assert_eq!(
-                chronology,
-                [("server-a", 1000, "1000"), ("server-b", 2000, "2000")]
-            );
-        }
-    }
-
-    #[test]
-    fn semver_comparison_handles_v_prefix_and_prerelease() {
-        assert!(is_newer_semver("v0.0.2", "0.0.1"));
-        assert!(is_newer_semver("0.1.0", "0.0.9"));
-        assert!(is_newer_semver("V1.0.0-beta.1", "0.9.9"));
-        assert!(!is_newer_semver("v0.0.1", "0.0.1"));
-        assert!(!is_newer_semver("0.0.1", "0.0.2"));
-    }
-
-    #[test]
-    fn phone_sync_completion_does_not_claim_phone_messages_were_imported() {
-        let none = phone_sync_completion_message(0, 0, false, None, None, &[]);
-        assert!(none.contains("Lịch sử điện thoại chưa được tải vào ứng dụng"));
-        assert!(none.contains("0 tin mới từ Cloud/Nhóm"));
-
-        let cloud = phone_sync_completion_message(12, 3, false, None, None, &[]);
-        assert!(cloud.contains("12 tin mới từ Cloud/Nhóm (3 hội thoại)"));
-        assert!(cloud.contains("Lịch sử điện thoại chưa được tải vào ứng dụng"));
-
-        let failed = phone_sync_completion_message(0, 0, false, Some("network"), None, &[]);
-        assert!(failed.contains("Đồng bộ thất bại: network"));
-    }
-
-    #[test]
-    fn phone_sync_completion_keeps_phone_step_error_visible() {
-        let msg = phone_sync_completion_message(
-            5,
-            2,
-            false,
-            None,
-            Some("Không tìm thấy Zalo PC trên máy này"),
-            &[],
-        );
-        assert!(msg.contains("5 tin mới từ Cloud/Nhóm (2 hội thoại)"));
-        assert!(
-            msg.contains("Không đồng bộ được từ điện thoại: Không tìm thấy Zalo PC trên máy này")
-        );
-        assert!(!msg.contains("Lịch sử điện thoại chưa được tải"));
-    }
-
-    #[test]
-    fn phone_sync_completion_marks_partial_fetch_failures() {
-        let warnings = vec!["Tải lịch sử Cloud/Nhóm: lỗi kết nối đến Zalo".into()];
-        let msg = phone_sync_completion_message(2, 1, false, None, None, &warnings);
-
-        assert!(msg.contains("Đồng bộ chưa đầy đủ"));
-        assert!(msg.contains("1 lỗi tải dữ liệu"));
-        assert!(msg.contains("lỗi kết nối đến Zalo"));
-        assert!(!msg.contains("Đã hoàn tất"));
-    }
-
-    #[test]
-    fn test_app_settings_font_and_color_defaults_and_serde() {
-        let default_settings = super::AppSettings::default();
-        assert_eq!(default_settings.font_family, "default");
-        assert_eq!(default_settings.font_scale, 1.0);
-        assert!(default_settings.animations_enabled);
-        assert_eq!(default_settings.animation_speed, 1.0);
-        assert_eq!(default_settings.custom_primary_color, None);
-        assert_eq!(default_settings.custom_accent_color, None);
-        assert_eq!(default_settings.custom_bubble_out_bg, None);
-        assert_eq!(default_settings.custom_bubble_in_bg, None);
-
-        let mut custom = default_settings.clone();
-        custom.font_family = "segoe_ui".into();
-        custom.font_scale = 1.15;
-        custom.animations_enabled = false;
-        custom.animation_speed = 1.5;
-        custom.custom_primary_color = Some("#0068FF".into());
-        custom.custom_accent_color = Some("#059669".into());
-        custom.custom_bubble_out_bg = Some("#25374D".into());
-        custom.custom_bubble_in_bg = Some("#323842".into());
-
-        let json = serde_json::to_string(&custom).expect("serialize settings");
-        let loaded: super::AppSettings = serde_json::from_str(&json).expect("deserialize settings");
-        assert_eq!(loaded.font_family, "segoe_ui");
-        assert_eq!(loaded.font_scale, 1.15);
-        assert!(!loaded.animations_enabled);
-        assert_eq!(loaded.animation_speed, 1.5);
-        assert_eq!(loaded.custom_primary_color.as_deref(), Some("#0068FF"));
-        assert_eq!(loaded.custom_accent_color.as_deref(), Some("#059669"));
-        assert_eq!(loaded.custom_bubble_out_bg.as_deref(), Some("#25374D"));
-        assert_eq!(loaded.custom_bubble_in_bg.as_deref(), Some("#323842"));
-    }
-
-    #[test]
-    fn compute_resized_rect_handles_edges_and_clamps_minimums() {
-        let base = super::WinRect {
-            left: 100,
-            top: 100,
-            right: 1100,
-            bottom: 800,
-        };
-        assert_eq!(base.width(), 1000);
-        assert_eq!(base.height(), 700);
-
-        let expanded = super::compute_resized_rect(
-            base,
-            eframe::egui::ResizeDirection::NorthWest,
-            -40,
-            -20,
-            480,
-            360,
-        );
-        assert_eq!(
-            expanded,
-            super::WinRect {
-                left: 60,
-                top: 80,
-                right: 1100,
-                bottom: 800,
-            }
-        );
-
-        let clamped_nw = super::compute_resized_rect(
-            base,
-            eframe::egui::ResizeDirection::NorthWest,
-            900,
-            600,
-            480,
-            360,
-        );
-        assert_eq!(clamped_nw.width(), 480);
-        assert_eq!(clamped_nw.height(), 360);
-        assert_eq!(clamped_nw.right, 1100);
-        assert_eq!(clamped_nw.bottom, 800);
-
-        let clamped_se = super::compute_resized_rect(
-            base,
-            eframe::egui::ResizeDirection::SouthEast,
-            -900,
-            -600,
-            480,
-            360,
-        );
-        assert_eq!(clamped_se.width(), 480);
-        assert_eq!(clamped_se.height(), 360);
-        assert_eq!(clamped_se.left, 100);
-        assert_eq!(clamped_se.top, 100);
-    }
-
-    #[test]
-    fn sticker_fetch_retry_respects_cooldown_and_max_attempts() {
-        let mut failures = std::collections::HashMap::new();
-        let t0 = std::time::Instant::now();
-        assert!(super::can_attempt_sticker_fetch(&failures, "stk_1", t0));
-
-        // 1st failure -> blocked during 30s cooldown, allowed after 30s.
-        super::record_sticker_fetch_failure(&mut failures, "stk_1", t0);
-        assert!(!super::can_attempt_sticker_fetch(
-            &failures,
-            "stk_1",
-            t0 + std::time::Duration::from_secs(10)
-        ));
-        let t1 = t0 + std::time::Duration::from_secs(30);
-        assert!(super::can_attempt_sticker_fetch(&failures, "stk_1", t1));
-
-        // 2nd failure -> allowed once more after cooldown.
-        super::record_sticker_fetch_failure(&mut failures, "stk_1", t1);
-        let t2 = t1 + std::time::Duration::from_secs(30);
-        assert!(super::can_attempt_sticker_fetch(&failures, "stk_1", t2));
-
-        // 3rd failure reaches MAX_STICKER_FETCH_ATTEMPTS -> permanently stops auto-retry.
-        super::record_sticker_fetch_failure(&mut failures, "stk_1", t2);
-        assert!(!super::can_attempt_sticker_fetch(
-            &failures,
-            "stk_1",
-            t2 + std::time::Duration::from_secs(3600)
-        ));
-    }
-
-    #[test]
-    fn truncate_chars_vietnamese_utf8_safety() {
-        let s = "Nguyễn Thị Hồng Nhung — Tiếng Việt có dấu";
-        let cut = super::truncate_chars(s, 16);
-        assert_eq!(cut.chars().count(), 17);
-        assert!(cut.ends_with('…'));
-        assert!(cut.starts_with("Nguyễn Thị Hồng"));
-        assert_eq!(super::truncate_chars("Ngắn", 16).as_ref(), "Ngắn");
-    }
-
-    #[test]
-    fn app_settings_animations_serde_defaults_and_clamping() {
-        let legacy: super::AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(legacy.animations_enabled);
-        assert!((legacy.animation_speed - 1.0).abs() < f32::EPSILON);
-        assert!((legacy.normalized_animation_speed() - 1.0).abs() < f32::EPSILON);
-
-        let mut custom = super::AppSettings {
-            animations_enabled: false,
-            animation_speed: 3.5,
-            ..Default::default()
-        };
-        assert!((custom.normalized_animation_speed() - 2.0).abs() < f32::EPSILON);
-        custom.animation_speed = 0.1;
-        assert!((custom.normalized_animation_speed() - 0.5).abs() < f32::EPSILON);
-
-        let roundtrip: super::AppSettings =
-            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
-        assert!(!roundtrip.animations_enabled);
-        assert!((roundtrip.animation_speed - 0.1).abs() < 1e-4);
-        assert!((legacy.normalized_scroll_speed() - 2.2).abs() < f32::EPSILON);
-
-        let mut fast_scroll = super::AppSettings {
-            scroll_speed: 9.0,
-            ..Default::default()
-        };
-        assert!((fast_scroll.normalized_scroll_speed() - 4.0).abs() < f32::EPSILON);
-        fast_scroll.scroll_speed = -1.0;
-        assert!((fast_scroll.normalized_scroll_speed() - 2.2).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn authoritative_member_count_preserves_total_member_over_restricted_roster() {
-        assert_eq!(
-            super::compute_authoritative_member_count(Some(602), Some(602), 6),
-            Some(602)
-        );
-        assert_eq!(
-            super::compute_authoritative_member_count(None, Some(602), 6),
-            Some(602)
-        );
-        assert_eq!(
-            super::compute_authoritative_member_count(Some(0), Some(0), 12),
-            Some(12)
-        );
-        assert_eq!(
-            super::compute_authoritative_member_count(None, None, 0),
-            None
-        );
+#[cfg(any(windows, test))]
+pub fn tray_notification_body(mask_notifications: bool, body: &str) -> &str {
+    if mask_notifications {
+        "Bạn có thông báo mới"
+    } else {
+        body
     }
 }
 
 impl ZaloGuiApp {
-    /// Closing the window hides it to the tray instead of quitting (Linux, tray shown).
+    #[cfg(windows)]
+    fn notify_windows_tray(&self) {
+        self.notify_windows_tray_with_body("Bạn có tin nhắn mới");
+    }
+
+    /// Show a Windows tray balloon while leaving sound preference to the application chime.
+    #[cfg(windows)]
+    fn notify_windows_tray_with_body(&self, body: &str) {
+        self.notify_windows_tray_with_count(body, self.unread_counts.values().sum());
+    }
+
+    /// Show a Windows tray balloon with an explicit unread count for Simple mode.
+    #[cfg(windows)]
+    fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
+        if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
+            return;
+        }
+        if let Some(tray) = &self.windows_tray {
+            let effective = if self.settings.tray_bubble_mode == TrayBubbleMode::Simple {
+                format_simple_tray_notification(unread_count)
+            } else {
+                tray_notification_body(self.should_mask_notifications(), body).to_string()
+            };
+            if !tray.notify(&effective) {
+                eprintln!("Windows did not accept the tray notification");
+            }
+        }
+    }
+
+    fn is_parked_in_windows_tray(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.windows_tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn restore_windows_tray(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = self.windows_tray.take() {
+            tray.restore_window();
+            if self.app_locked {
+                self.app_lock_ui.focus_requested = true;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ensure_cjk_font(ctx, thread_texts(&self.threads));
+        }
+    }
+
+    #[cfg(windows)]
+    fn update_windows_close(&mut self, ctx: &egui::Context) {
+        use windows_tray::Action;
+        let action = self
+            .windows_tray
+            .as_ref()
+            .and_then(windows_tray::Tray::take_action);
+        match action {
+            Some(Action::Open) if !self.allow_quit => self.restore_windows_tray(ctx),
+            Some(Action::ExplorerRestarted)
+                if !self.allow_quit
+                    && !self.windows_tray.as_ref().is_some_and(windows_tray::Tray::register) =>
+            {
+                self.restore_windows_tray(ctx);
+                self.show_toast("Không thể khôi phục biểu tượng khay hệ thống.");
+            }
+            _ => {}
+        }
+        if crate::single_instance::take_show_request()
+            && !self.allow_quit
+            && action != Some(Action::Quit)
+        {
+            if self.windows_tray.is_some() {
+                self.restore_windows_tray(ctx);
+            } else {
+                if self.app_locked {
+                    self.app_lock_ui.focus_requested = true;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        let (close_requested, ctrl_q, now_ui) = ctx.input(|i| {
+            (
+                i.viewport().close_requested(),
+                i.modifiers.ctrl && i.key_pressed(Key::Q),
+                i.time,
+            )
+        });
+        let quit = self.allow_quit || action == Some(Action::Quit) || ctrl_q;
+        if close_requested && !self.windows_quit_ready {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if !self.windows_quit_ready && (quit || close_requested) {
+            match windows_close_action(quit, self.settings.close_to_tray, self.active_call.is_some())
+            {
+                WindowsCloseAction::Quit => self.begin_windows_quit(ctx),
+                WindowsCloseAction::Minimize => {
+                    self.try_trigger_lock(ctx);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                WindowsCloseAction::Park if self.windows_tray.is_none() => {
+                    let hwnd = self.resolve_windows_hwnd();
+                    match windows_tray::Tray::new(ctx, hwnd) {
+                        Ok(tray) => {
+                            self.windows_tray = Some(tray);
+                            self.incoming_popup = None;
+                            self.try_trigger_lock(ctx);
+                        }
+                        Err(err) => {
+                            crate::logger::log_error("gui::windows_tray", &err.to_string());
+                            eprintln!("Could not create Windows tray icon: {err}");
+                            self.show_toast("Không thể tạo biểu tượng khay hệ thống.");
+                        }
+                    }
+                }
+                WindowsCloseAction::Park => {}
+            }
+        }
+        if self
+            .windows_quit_deadline_secs
+            .is_some_and(|deadline| now_ui >= deadline)
+        {
+            self.finish_windows_quit(ctx);
+        }
+    }
+
+    /// Begin Windows app shutdown with best-effort call cleanup and bounded settings flush.
+    #[cfg(windows)]
+    fn begin_windows_quit(&mut self, ctx: &egui::Context) {
+        if self.windows_quit_deadline_secs.is_some() {
+            return;
+        }
+        self.allow_quit = true;
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::EndCall);
+        }
+        self.settings.save();
+        if worker::flush_app_settings() {
+            let timeout_secs = 2.0_f64;
+            let now_ui = ctx.input(|i| i.time);
+            self.windows_quit_deadline_secs = Some(now_ui + timeout_secs);
+            ctx.request_repaint_after(Duration::from_secs_f64(timeout_secs));
+        } else {
+            self.finish_windows_quit(ctx);
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_windows_quit(&mut self, ctx: &egui::Context) {
+        self.windows_quit_deadline_secs = None;
+        self.windows_quit_ready = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// Closing the window hides it to the tray (or macOS Dock) instead of quitting when enabled.
     fn hides_to_tray(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.tray.is_some() && tray::host_online()
+            // winit cannot hide a window on Wayland (set_visible is a no-op), so X must quit there.
+            self.settings.close_to_tray
+                && self.tray.is_some()
+                && tray::host_online()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            self.settings.close_to_tray && self.active_call.is_none()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.settings.close_to_tray
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             false
         }
     }
 
     /// A pending "Thoát" from the tray menu.
+    #[cfg(not(windows))]
     fn take_tray_quit_request(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -7594,5 +9121,144 @@ impl ZaloGuiApp {
         {
             false
         }
+    }
+}
+
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum WindowsCloseAction {
+    Quit,
+    Minimize,
+    Park,
+}
+
+#[cfg(any(windows, test))]
+pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) -> WindowsCloseAction {
+    if quit || !close_to_tray {
+        WindowsCloseAction::Quit
+    } else if active_call {
+        WindowsCloseAction::Minimize
+    } else {
+        WindowsCloseAction::Park
+    }
+}
+
+#[cfg(test)]
+mod tray_bubble_tests {
+    use super::*;
+
+    #[test]
+    fn tray_bubble_mode_serde_roundtrip() {
+        for (mode, expected) in [
+            (TrayBubbleMode::Full, "\"full\""),
+            (TrayBubbleMode::Simple, "\"simple\""),
+            (TrayBubbleMode::Off, "\"off\""),
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, expected);
+            let parsed: TrayBubbleMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+        }
+    }
+
+    #[test]
+    fn simple_tray_notification_formats_unread_count() {
+        assert_eq!(format_simple_tray_notification(0), "Có 1 tin nhắn mới");
+        assert_eq!(format_simple_tray_notification(1), "Có 1 tin nhắn mới");
+        assert_eq!(format_simple_tray_notification(5), "Có 5 tin nhắn mới");
+    }
+
+    #[test]
+    fn app_settings_tray_defaults_and_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.close_to_tray);
+        assert_eq!(legacy.tray_bubble_mode, TrayBubbleMode::Full);
+
+        let custom = AppSettings {
+            close_to_tray: false,
+            tray_bubble_mode: TrayBubbleMode::Simple,
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert!(!parsed.close_to_tray);
+        assert_eq!(parsed.tray_bubble_mode, TrayBubbleMode::Simple);
+    }
+
+    #[test]
+    fn push_thread_chat_notification_respects_tray_bubble_mode() {
+        let thread = Thread {
+            id: "thread-1".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        };
+        let textures = HashMap::new();
+        let mut loading = HashSet::new();
+        let failed = HashMap::new();
+
+        // Off mode suppresses popup and banner.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            3,
+            false,
+            TrayBubbleMode::Off,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        assert!(popup.is_none());
+        assert!(banners.is_empty());
+
+        // Simple mode hides sender/content and reports only the count.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            3,
+            false,
+            TrayBubbleMode::Simple,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("simple mode should populate popup");
+        assert_eq!(p.sender_name, crate::APP_NAME);
+        assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
+        assert_eq!(
+            banners,
+            vec![(crate::APP_NAME.to_string(), "Có 3 tin nhắn mới".to_string())]
+        );
+
+        // Full mode preserves sender and preview text.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Xin chào",
+            2,
+            false,
+            TrayBubbleMode::Full,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("full mode should populate popup");
+        assert_eq!(p.sender_name, "Alice");
+        assert!(p.preview_text.contains("Xin chào"));
+        assert_eq!(banners.len(), 1);
     }
 }

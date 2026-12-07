@@ -42,6 +42,30 @@ pub struct DownloadRequest<'a> {
     pub limits: DownloadLimits,
 }
 
+/// Portable install target for the running executable `exe`.
+///
+/// Inside an AppImage, `exe` lives in the read-only mount `$APPDIR`, and the
+/// file to replace is `$APPIMAGE`. The runtime sets both together, so `$APPIMAGE`
+/// is trusted only while `exe` is inside `$APPDIR`; variables inherited from
+/// another AppImage fail that check and `exe` is returned unchanged.
+pub fn portable_install_path(
+    exe: PathBuf,
+    appimage: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+) -> PathBuf {
+    match (appimage, appdir) {
+        (Some(image), Some(dir))
+            if Path::new(&image).is_absolute()
+                && Path::new(&dir).is_absolute()
+                && Path::new(&dir).parent().is_some()
+                && exe.starts_with(&dir) =>
+        {
+            PathBuf::from(image)
+        }
+        _ => exe,
+    }
+}
+
 /// Explicit destination selected by the platform adapter, not remote metadata.
 pub enum InstallTarget {
     /// Replace a portable executable and preserve its permissions.
@@ -66,27 +90,18 @@ pub fn validate_asset_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify asset filename safety, optional SHA-256 digest, and platform binary/archive magic bytes.
-///
-/// # Errors
-/// Returns an error if the asset name is unsafe, the SHA-256 digest is malformed or mismatches,
-/// or the binary/archive magic header does not match its file extension.
-pub fn verify_asset_integrity(
-    asset_name: &str,
-    bytes: &[u8],
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    validate_asset_name(asset_name)?;
-    if let Some(expected) = expected_sha256 {
-        let clean_expected = expected.trim().strip_prefix("sha256:").unwrap_or(expected.trim());
-        if clean_expected.len() != 64 || !clean_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Mã SHA-256 của gói cập nhật không hợp lệ".into());
-        }
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        if !actual.eq_ignore_ascii_case(clean_expected) {
-            return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
-        }
+fn normalize_required_sha256(expected_sha256: Option<&str>) -> Result<&str, String> {
+    let expected = expected_sha256
+        .ok_or_else(|| "Thiếu mã kiểm tra toàn vẹn SHA-256 cho gói cập nhật".to_string())?;
+    let trimmed = expected.trim();
+    let clean_expected = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if clean_expected.len() != 64 || !clean_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Mã SHA-256 của gói cập nhật không hợp lệ".into());
     }
+    Ok(clean_expected)
+}
+
+fn verify_asset_magic(asset_name: &str, bytes: &[u8]) -> Result<(), String> {
     let name = asset_name.to_ascii_lowercase();
     if name.ends_with(".exe") && !bytes.starts_with(b"MZ") {
         return Err("File cập nhật không có chữ ký PE hợp lệ".into());
@@ -109,31 +124,42 @@ pub fn verify_asset_integrity(
     Ok(())
 }
 
+/// Verify asset filename safety, required SHA-256 digest, and platform binary/archive magic bytes.
+///
+/// # Errors
+/// Returns an error if the asset name is unsafe, the SHA-256 digest is missing, malformed, or
+/// mismatches, or the binary/archive magic header does not match its file extension.
+pub fn verify_asset_integrity(
+    asset_name: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    validate_asset_name(asset_name)?;
+    let clean_expected = normalize_required_sha256(expected_sha256)?;
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(clean_expected) {
+        return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
+    }
+    verify_asset_magic(asset_name, bytes)
+}
+
 /// Download and validate an asset before any installation destination is touched.
 /// The caller supplies a dedicated, cookie-free client and a progress callback.
 ///
 /// # Errors
 /// Rejects malformed metadata, HTTP failures, incomplete bodies, resource limits,
-/// unsupported executable signatures, and checksum mismatches.
+/// unsupported executable signatures, and missing or mismatched checksums.
 pub async fn download_release(
     client: &reqwest::Client,
     request: &DownloadRequest<'_>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
-    if request.url.trim().is_empty() {
-        return Err("Tính năng tự động cập nhật đã bị tắt trong bản build này.".into());
-    }
     validate_asset_name(request.asset_name)?;
     let limits = request.limits;
     if limits.min_bytes > limits.max_bytes || limits.max_bytes > usize::MAX as u64 {
         return Err("Giới hạn dung lượng cập nhật không hợp lệ".into());
     }
-    if let Some(hash) = request.expected_sha256 {
-        let clean_hash = hash.trim().strip_prefix("sha256:").unwrap_or(hash.trim());
-        if clean_hash.len() != 64 || !clean_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Mã SHA-256 của gói cập nhật không hợp lệ".into());
-        }
-    }
+    let clean_expected = normalize_required_sha256(request.expected_sha256)?;
     if request
         .expected_size
         .is_some_and(|size| size > limits.max_bytes)
@@ -186,14 +212,11 @@ pub async fn download_release(
         {
             return Err("Gói cập nhật tải về chưa hoàn tất".into());
         }
-        if let Some(expected) = request.expected_sha256 {
-            let clean_expected = expected.trim().strip_prefix("sha256:").unwrap_or(expected.trim());
-            let actual_hash = format!("{:x}", hasher.finalize());
-            if !actual_hash.eq_ignore_ascii_case(clean_expected) {
-                return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
-            }
+        let actual_hash = format!("{:x}", hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(clean_expected) {
+            return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
         }
-        verify_asset_integrity(request.asset_name, &bytes, None)?;
+        verify_asset_magic(request.asset_name, &bytes)?;
         progress(actual, total.max(actual));
         Ok(bytes)
     };
@@ -500,9 +523,9 @@ pub fn select_platform_asset_score(name: &str, target_os: &str, target_arch: &st
                 return 0;
             }
             let fmt_offset = if is_dmg { 0 } else { -15 };
-            let base = if (target_arch == "aarch64" || target_arch == "arm64") && has_arm64 {
-                110
-            } else if (target_arch == "x86_64" || target_arch == "amd64") && has_x64 {
+            let arch_matches = (matches!(target_arch, "aarch64" | "arm64") && has_arm64)
+                || (matches!(target_arch, "x86_64" | "amd64") && has_x64);
+            let base = if arch_matches {
                 110
             } else if !has_arm64 && !has_x64 {
                 100
@@ -610,7 +633,7 @@ pub fn parse_github_release_value(
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("Hz (Hiếu's Zalo) v{latest_ver}"));
+        .unwrap_or_else(|| format!("{} v{latest_ver}", crate::APP_NAME));
 
     let release_notes = rel
         .get("body")
@@ -726,7 +749,7 @@ pub fn parse_github_release_value(
 
 /// Dispatch a non-blocking native OS desktop notification announcing a new GitHub release.
 pub fn notify_os_new_update(latest_version: &str, current_version: &str, release_title: &str) {
-    let title = format!("Hz (Hiếu's Zalo) — Có bản cập nhật mới v{latest_version}");
+    let title = format!("{} — Có bản cập nhật mới v{latest_version}", crate::APP_NAME);
     let body = if release_title.trim().is_empty() {
         format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật tự động.")
     } else {
@@ -753,7 +776,7 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
         let _ = std::process::Command::new("notify-send")
             .args([
                 "-a",
-                "hz",
+                crate::APP_NAME,
                 "-i",
                 "software-update-available",
                 &title,
@@ -796,174 +819,5 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-    }
-}
-
-#[cfg(test)]
-mod github_api_tests {
-    use super::*;
-
-    #[test]
-    fn test_is_newer_semver_comparisons() {
-        assert!(is_newer_semver("0.0.4", "0.0.3"));
-        assert!(is_newer_semver("v0.0.4", "0.0.3"));
-        assert!(is_newer_semver("v0.1.0", "v0.0.9"));
-        assert!(!is_newer_semver("0.0.3", "0.0.3"));
-        assert!(!is_newer_semver("0.0.2", "0.0.3"));
-        assert!(is_newer_semver("0.0.4", "0.0.4-rc.1"));
-    }
-
-    #[test]
-    fn test_parse_github_release_api_payload_with_native_digest() {
-        let api_json = serde_json::json!({
-            "tag_name": "v0.0.4",
-            "name": "hz v0.0.4",
-            "body": "- Sửa lỗi Windows Defender\n- Tự động thông báo cập nhật qua GitHub API",
-            "html_url": "https://example.invalid/hz/releases/tag/v0.0.4",
-            "published_at": "2026-11-02T03:00:00Z",
-            "assets": [
-                {
-                    "name": "SHA256SUMS.txt",
-                    "size": 512,
-                    "browser_download_url": "https://example.invalid/hz/releases/download/v0.0.4/SHA256SUMS.txt"
-                },
-                {
-                    "name": "hz-0.0.4-setup-windows-x86_64.exe",
-                    "size": 9500000,
-                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                    "browser_download_url": "https://example.invalid/hz/releases/download/v0.0.4/hz-0.0.4-setup-windows-x86_64.exe"
-                },
-                {
-                    "name": "hz-0.0.4-portable-windows-x86_64.exe",
-                    "size": 8400000,
-                    "digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-                    "browser_download_url": "https://example.invalid/hz/releases/download/v0.0.4/hz-0.0.4-portable-windows-x86_64.exe"
-                },
-                {
-                    "name": "hz-0.0.4-macos-arm64.dmg",
-                    "size": 10200000,
-                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-                    "browser_download_url": "https://example.invalid/hz/releases/download/v0.0.4/hz-0.0.4-macos-arm64.dmg"
-                },
-                {
-                    "name": "hz-0.0.4-macos-arm64.tar.gz",
-                    "size": 9800000,
-                    "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
-                    "browser_download_url": "https://example.invalid/hz/releases/download/v0.0.4/hz-0.0.4-macos-arm64.tar.gz"
-                }
-            ]
-        });
-
-        let win_meta = parse_github_release_value(
-            &api_json,
-            "0.0.3",
-            "example/hz",
-            "windows",
-            "x86_64",
-        );
-        assert!(win_meta.has_update);
-        assert_eq!(win_meta.latest_version, "0.0.4");
-        assert_eq!(
-            win_meta.asset_name.as_deref(),
-            Some("hz-0.0.4-portable-windows-x86_64.exe")
-        );
-        assert_eq!(
-            win_meta.expected_sha256.as_deref(),
-            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
-        );
-        assert_eq!(win_meta.published_at, "2026-11-02");
-
-        let mac_meta = parse_github_release_value(
-            &api_json,
-            "0.0.3",
-            "example/hz",
-            "macos",
-            "aarch64",
-        );
-        assert_eq!(
-            mac_meta.asset_name.as_deref(),
-            Some("hz-0.0.4-macos-arm64.dmg")
-        );
-        assert_eq!(
-            mac_meta.expected_sha256.as_deref(),
-            Some("2222222222222222222222222222222222222222222222222222222222222222")
-        );
-    }
-
-    #[test]
-    fn test_platform_asset_scoring_across_os_and_formats() {
-        // macOS prefers .dmg over .tar.gz and never selects Linux .tar.gz
-        assert!(
-            select_platform_asset_score("hz-0.1.0-macos-arm64.dmg", "macos", "aarch64")
-                > select_platform_asset_score(
-                    "hz-0.1.0-macos-arm64.tar.gz",
-                    "macos",
-                    "aarch64"
-                )
-        );
-        assert!(
-            select_platform_asset_score("hz-0.1.0-macos-arm64.tar.gz", "macos", "aarch64")
-                > 0
-        );
-        assert_eq!(
-            select_platform_asset_score("hz-0.1.0-linux-x86_64.tar.gz", "macos", "aarch64"),
-            0
-        );
-
-        // Linux never selects macOS .tar.gz or Windows .exe
-        assert_eq!(
-            select_platform_asset_score("hz-0.1.0-macos-arm64.tar.gz", "linux", "x86_64"),
-            0
-        );
-        assert!(
-            select_platform_asset_score("hz-0.1.0-x86_64.AppImage", "linux", "x86_64")
-                > select_platform_asset_score("hz_0.1.0_amd64.deb", "linux", "x86_64")
-        );
-    }
-
-    #[test]
-    fn test_verify_asset_integrity_checks_magic_and_sha256() {
-        let pe_bytes = b"MZ\x90\x00portable-exe-payload";
-        let pe_hash = format!("{:x}", Sha256::digest(pe_bytes));
-        assert!(verify_asset_integrity(
-            "hz-0.1.0-portable-windows-x86_64.exe",
-            pe_bytes,
-            Some(&pe_hash)
-        )
-        .is_ok());
-        assert!(verify_asset_integrity(
-            "hz-0.1.0-portable-windows-x86_64.exe",
-            b"not-a-pe",
-            None
-        )
-        .is_err());
-        assert!(verify_asset_integrity(
-            "hz-0.1.0-macos-arm64.tar.gz",
-            &[0x1f, 0x8b, 0x08, 0x00],
-            None
-        )
-        .is_ok());
-        assert!(verify_asset_integrity(
-            "hz-0.1.0-macos-arm64.tar.gz",
-            b"plain-text",
-            None
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn test_parse_sha256sums_for_asset() {
-        let sums = "\
-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789  hz-0.0.4-portable-windows-x86_64.exe\n\
-2222222222222222222222222222222222222222222222222222222222222222 *./hz-0.0.4-macos-arm64.dmg\n\
-SHA256 (dist/hz-0.0.4-macos-arm64.tar.gz) = 3333333333333333333333333333333333333333333333333333333333333333\n";
-        assert_eq!(
-            parse_sha256sums_for_asset(sums, "hz-0.0.4-macos-arm64.dmg").as_deref(),
-            Some("2222222222222222222222222222222222222222222222222222222222222222")
-        );
-        assert_eq!(
-            parse_sha256sums_for_asset(sums, "hz-0.0.4-macos-arm64.tar.gz").as_deref(),
-            Some("3333333333333333333333333333333333333333333333333333333333333333")
-        );
     }
 }

@@ -69,7 +69,7 @@ impl ZaloGuiApp {
             .filter(|s| s.count > 0)
             .cloned()
             .collect();
-        summaries.sort_by(|a, b| b.count.cmp(&a.count));
+        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.count));
         let total: u64 = summaries.iter().map(|s| s.count).sum();
         let tab = self
             .reactions_tab
@@ -161,7 +161,7 @@ impl ZaloGuiApp {
                     if total > 0 {
                         let clear_btn = ui.add(
                             egui::Button::new(
-                                RichText::new(format!("{} Bỏ thả cảm xúc", lucide::X))
+                                RichText::new("✕ Bỏ thả cảm xúc")
                                     .size(12.0)
                                     .color(pal.danger_text),
                             ),
@@ -212,8 +212,7 @@ impl ZaloGuiApp {
                                 } else {
                                     paint_user_avatar(
                                         ui.painter(),
-                                        av_rect.center(),
-                                        17.0,
+                                        (av_rect.center(), 17.0),
                                         &row.name,
                                         false,
                                         row.avatar.as_deref(),

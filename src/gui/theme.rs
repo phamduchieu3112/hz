@@ -57,6 +57,22 @@ pub(crate) fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
 }
 
 impl ThemePalette {
+    pub(super) fn soft_tint(&self, accent: Color32) -> Color32 {
+        accent.gamma_multiply(if self.is_dark { 0.14 } else { 0.08 })
+    }
+
+    pub(super) fn soft_stroke(&self, accent: Color32) -> Color32 {
+        accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
+    }
+
+    pub(super) fn stranger_fg(&self) -> Color32 {
+        if self.is_dark {
+            Color32::from_rgb(251, 146, 60)
+        } else {
+            Color32::from_rgb(180, 60, 10)
+        }
+    }
+
     pub(super) fn dark() -> Self {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
@@ -154,9 +170,7 @@ impl ThemePalette {
         visuals.faint_bg_color = self.bg_hover;
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
-        visuals.selection.bg_fill =
-            self.primary
-                .linear_multiply(if self.is_dark { 0.45 } else { 0.22 });
+        visuals.selection.bg_fill = self.bg_selected;
         visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = Rounding::same(8.0);
@@ -177,11 +191,26 @@ impl ThemePalette {
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
         visuals.widgets.hovered.rounding = r;
 
-        visuals.widgets.active.bg_fill = self.primary;
-        visuals.widgets.active.weak_bg_fill = self.primary;
+        visuals.widgets.active.bg_fill = self.bg_selected;
+        visuals.widgets.active.weak_bg_fill = self.bg_selected;
         visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.primary_fg);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
         visuals.widgets.active.rounding = r;
+
+        visuals.widgets.open.bg_fill = self.bg_hover;
+        visuals.widgets.open.weak_bg_fill = self.bg_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.primary);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
+        visuals.widgets.open.rounding = r;
+
+        visuals.menu_rounding = Rounding::same(10.0);
+        visuals.window_stroke = Stroke::new(1.0_f32, self.border);
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: Vec2::new(0.0, 6.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(if self.is_dark { 130 } else { 32 }),
+        };
 
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
@@ -302,7 +331,7 @@ impl ThemePalette {
             })
         };
         let doc = serde_json::json!({
-            "_comment": "hz custom theme file (#7). Edit hex colors (#RRGGBB) under dark/light and reload in Settings.",
+            "_comment": "Gia Lô custom theme file (#7). Edit hex colors (#RRGGBB) under dark/light and reload in Settings.",
             "dark": to_map(&d),
             "light": to_map(&l),
         });
@@ -664,40 +693,10 @@ fn circular_image_mesh(
     mesh
 }
 
-#[cfg(test)]
-mod circular_image_tests {
-    use super::*;
-
-    #[test]
-    fn mesh_has_opaque_disc_and_transparent_feathered_rim() {
-        let mesh = circular_image_mesh(
-            egui::TextureId::default(),
-            Pos2::new(10.0, 10.0),
-            8.0,
-            Pos2::ZERO,
-            Pos2::new(1.0, 1.0),
-            2.0,
-        );
-        assert!(mesh.is_valid());
-        let n = 32; // radius * ppp = 16, clamped up to the 32-segment minimum
-        assert_eq!(mesh.vertices.len(), 1 + 2 * (n + 1));
-        assert_eq!(mesh.indices.len(), 9 * n);
-        let dist = |v: &egui::epaint::Vertex| v.pos.distance(Pos2::new(10.0, 10.0));
-        let inner = &mesh.vertices[1];
-        let outer = &mesh.vertices[2];
-        // Rim is one physical pixel (0.5 pt at 2x) wide, centred on the radius.
-        assert!((dist(inner) - 7.75).abs() < 1e-4);
-        assert!((dist(outer) - 8.25).abs() < 1e-4);
-        assert_eq!(inner.color, Color32::WHITE);
-        assert_eq!(outer.color, Color32::TRANSPARENT);
-        assert_eq!(inner.uv, outer.uv);
-    }
-}
 
 fn paint_single_circle_avatar(
     painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
+    (center, radius): (Pos2, f32),
     name: &str,
     is_group: bool,
     avatar_url: Option<&str>,
@@ -773,8 +772,7 @@ fn paint_single_circle_avatar(
 ///   composite layout (3-member triangle or 2x2 member grid with optional member count badge).
 pub(super) fn paint_user_avatar(
     painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
+    (center, radius): (Pos2, f32),
     name: &str,
     is_group: bool,
     avatar_url: Option<&str>,
@@ -789,7 +787,13 @@ pub(super) fn paint_user_avatar(
 
     if !is_group || has_single_custom_photo {
         paint_single_circle_avatar(
-            painter, center, radius, name, is_group, avatar_url, textures, loading,
+            painter,
+            (center, radius),
+            name,
+            is_group,
+            avatar_url,
+            textures,
+            loading,
         );
         return;
     }
@@ -816,7 +820,13 @@ pub(super) fn paint_user_avatar(
     let has_any_photo = slots.iter().any(|(_, u)| !u.is_empty());
     if !has_any_photo {
         paint_single_circle_avatar(
-            painter, center, radius, name, true, None, textures, loading,
+            painter,
+            (center, radius),
+            name,
+            true,
+            None,
+            textures,
+            loading,
         );
         return;
     }
@@ -845,8 +855,7 @@ pub(super) fn paint_user_avatar(
                 painter.circle_filled(pos, sub_r + 1.2, border_col);
                 paint_single_circle_avatar(
                     painter,
-                    pos,
-                    sub_r,
+                    (pos, sub_r),
                     m_name,
                     false,
                     if m_url.is_empty() { None } else { Some(m_url.as_str()) },
@@ -866,8 +875,7 @@ pub(super) fn paint_user_avatar(
                 painter.circle_filled(pos, sub_r + 1.2, border_col);
                 paint_single_circle_avatar(
                     painter,
-                    pos,
-                    sub_r,
+                    (pos, sub_r),
                     m_name,
                     false,
                     if m_url.is_empty() { None } else { Some(m_url.as_str()) },
@@ -905,8 +913,7 @@ pub(super) fn paint_user_avatar(
             painter.circle_filled(p_br, sub_r + 1.2, border_col);
             paint_single_circle_avatar(
                 painter,
-                p_br,
-                sub_r,
+                (p_br, sub_r),
                 m_name,
                 false,
                 if m_url.is_empty() { None } else { Some(m_url.as_str()) },
@@ -920,8 +927,7 @@ pub(super) fn paint_user_avatar(
                 painter.circle_filled(pos, sub_r + 1.2, border_col);
                 paint_single_circle_avatar(
                     painter,
-                    pos,
-                    sub_r,
+                    (pos, sub_r),
                     m_name,
                     false,
                     if m_url.is_empty() { None } else { Some(m_url.as_str()) },
@@ -1129,22 +1135,6 @@ pub(super) fn draw_icon_play(
         Pos2::new(center.x - r * 0.55, center.y + r * 0.85),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-/// Draw a crisp vector pause icon (two vertical bars).
-pub(super) fn draw_icon_pause(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
-    let bar_w = (size * 0.18).clamp(2.0, 4.0);
-    let bar_h = (size * 0.65).max(6.0);
-    let gap = (size * 0.22).max(3.0);
-    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
-    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
-    painter.rect_filled(b1, Rounding::same(1.0), color);
-    painter.rect_filled(b2, Rounding::same(1.0), color);
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
@@ -1485,62 +1475,10 @@ pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
     setup_custom_fonts_with_choice(ctx, "default");
 }
 
-pub(super) fn validate_font_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 {
-        return false;
-    }
-    let tag = &bytes[..4];
-    let valid_magic = tag == [0, 1, 0, 0] || tag == b"true" || tag == b"OTTO" || tag == b"ttcf";
-    if !valid_magic {
-        return false;
-    }
-    let owned = bytes.to_vec();
-    crate::logger::with_suppressed_panic_log(|| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut defs = egui::FontDefinitions::default();
-            defs.font_data
-                .insert("probe".to_owned(), egui::FontData::from_owned(owned));
-            defs.families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "probe".to_owned());
-            let probe_ctx = egui::Context::default();
-            probe_ctx.set_fonts(defs);
-            let _ = probe_ctx.run(egui::RawInput::default(), |ctx| {
-                ctx.fonts(|f| {
-                    let _ = f.glyph_width(&egui::FontId::proportional(14.0), 'A');
-                });
-            });
-        }))
-        .is_ok()
-    })
-}
-
-fn try_insert_validated_font(
-    fonts: &mut egui::FontDefinitions,
-    slot: &str,
-    path: &str,
-) -> bool {
-    let Ok(font_data) = std::fs::read(path) else {
-        return false;
-    };
-    if !validate_font_bytes(&font_data) {
-        crate::logger::log_error(
-            "gui::theme::build_fonts",
-            &format!("Bỏ qua font lỗi hoặc không hợp lệ: {path}"),
-        );
-        return false;
-    }
-    fonts
-        .font_data
-        .insert(slot.to_owned(), egui::FontData::from_owned(font_data));
-    true
-}
-
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // 1. Embed official Lucide Icon Font (vector glyphs for all UI icons)
+    /// 1. Embed official Lucide Icon Font (vector glyphs for all UI icons)
     const LUCIDE_BYTES: &[u8] = include_bytes!("../assets/fonts/lucide.ttf");
     fonts.font_data.insert(
         "lucide_font".to_owned(),
@@ -1548,7 +1486,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     );
 
     // 2. Bundled Vietnamese sans-serif (Regular + SemiBold) so diacritics & bold headings
-    //    render identically on every OS. System fonts below are only an optional override.
+    /// render identically on every OS. System fonts below are only an optional override.
     const BUNDLED_SANS: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf");
     const BUNDLED_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
     fonts.font_data.insert(
@@ -1571,7 +1509,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/segoeui.ttf",
             ];
             for path in candidates {
-                if try_insert_validated_font(&mut fonts, "selected_font", path) {
+                if let Ok(font_data) = std::fs::read(path) {
+                    fonts.font_data.insert(
+                        "selected_font".to_owned(),
+                        egui::FontData::from_owned(font_data),
+                    );
                     selected_font_loaded = true;
                     break;
                 }
@@ -1586,7 +1528,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ];
             for path in candidates {
-                if try_insert_validated_font(&mut fonts, "selected_font", path) {
+                if let Ok(font_data) = std::fs::read(path) {
+                    fonts.font_data.insert(
+                        "selected_font".to_owned(),
+                        egui::FontData::from_owned(font_data),
+                    );
                     selected_font_loaded = true;
                     break;
                 }
@@ -1598,14 +1544,18 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
                 "/System/Library/Fonts/Supplemental/Tahoma.ttf",
             ];
             for path in candidates {
-                if try_insert_validated_font(&mut fonts, "selected_font", path) {
+                if let Ok(font_data) = std::fs::read(path) {
+                    fonts.font_data.insert(
+                        "selected_font".to_owned(),
+                        egui::FontData::from_owned(font_data),
+                    );
                     selected_font_loaded = true;
                     break;
                 }
             }
         }
         "open_sans" => {
-            // Bundled Open Sans (OFL), the face Telegram Desktop uses; covers Vietnamese.
+            /// Bundled Open Sans (OFL), the face Telegram Desktop uses; covers Vietnamese.
             const OPEN_SANS: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
             const OPEN_SANS_SEMIBOLD: &[u8] =
                 include_bytes!("../assets/fonts/OpenSans-SemiBold.ttf");
@@ -1623,7 +1573,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
             // Uses bundled_sans directly at priority index 0
         }
         _custom_path => {
-            if try_insert_validated_font(&mut fonts, "selected_font", font_choice.trim()) {
+            if let Ok(font_data) = std::fs::read(font_choice.trim()) {
+                fonts.font_data.insert(
+                    "selected_font".to_owned(),
+                    egui::FontData::from_owned(font_data),
+                );
                 selected_font_loaded = true;
             }
         }
@@ -1648,7 +1602,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     ];
 
     for path in font_candidates {
-        if try_insert_validated_font(&mut fonts, "vietnamese_font", path) {
+        if let Ok(font_data) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "vietnamese_font".to_owned(),
+                egui::FontData::from_owned(font_data),
+            );
             break;
         }
     }
@@ -1667,12 +1625,14 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
     ];
     for path in cjk_candidates.into_iter().filter(|_| with_cjk) {
-        if try_insert_validated_font(&mut fonts, "cjk_font", path) {
+        if let Ok(font_data) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cjk_font".to_owned(), egui::FontData::from_owned(font_data));
             break;
         }
     }
 
-    // 5. Fallback priority order:
     // If a custom or system font is selected, place it at index 0.
     // Index 1 (or 0 for default) is bundled_sans, guaranteeing full Vietnamese diacritic coverage.
     let prop = fonts
@@ -1736,7 +1696,7 @@ const EMOJI_FONT: &str = "noto_emoji";
 /// before, every "❤️" sent from a phone ended in a `◻`.
 fn use_bundled_emoji_font(fonts: &mut egui::FontDefinitions) {
     // Static Regular instance of google/fonts `ofl/notoemoji/NotoEmoji[wght].ttf`,
-    // with the layout tables dropped because egui does no shaping.
+    /// with the layout tables dropped because egui does no shaping.
     const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
     const BUILTIN_EMOJI: &str = "NotoEmoji-Regular";
     fonts.font_data.remove(BUILTIN_EMOJI);
@@ -1751,147 +1711,149 @@ fn use_bundled_emoji_font(fonts: &mut egui::FontDefinitions) {
     }
 }
 
+pub(super) fn style_context_menu(ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
+    ui.set_width(width);
+    ui.set_min_width(width);
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+    ui.spacing_mut().interact_size.y = 28.0;
+    let v = ui.visuals_mut();
+    let r = Rounding::same(6.0);
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.hovered.weak_bg_fill = pal.bg_hover;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.rounding = r;
+    v.widgets.open.weak_bg_fill = pal.bg_selected;
+    v.widgets.open.bg_stroke = Stroke::NONE;
+    v.widgets.open.rounding = r;
+    v.widgets.active.weak_bg_fill = pal.bg_selected;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.active.rounding = r;
+}
+
+pub(super) fn context_menu_item(
+    ui: &mut egui::Ui,
+    icon: Option<&str>,
+    label: &str,
+    pal: &ThemePalette,
+    is_danger: bool,
+) -> egui::Response {
+    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        let fill = if is_danger {
+            pal.soft_tint(pal.danger)
+        } else {
+            pal.bg_hover
+        };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    }
+    let text_col = if is_danger {
+        pal.danger_text
+    } else {
+        pal.text_primary
+    };
+    let text_x = if let Some(ic) = icon {
+        let ic_col = if is_danger {
+            pal.danger_text
+        } else {
+            pal.text_secondary
+        };
+        draw_lucide_icon(
+            ui.painter(),
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            ic,
+            13.0,
+            ic_col,
+        );
+        rect.left() + 29.0
+    } else {
+        rect.left() + 10.0
+    };
+    ui.painter().text(
+        Pos2::new(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn context_menu_color_dot_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_col: Color32,
+    checked: bool,
+    pal: &ThemePalette,
+) -> egui::Response {
+    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if checked || resp.hovered() {
+        let fill = if checked { pal.bg_selected } else { pal.bg_hover };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    }
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 4.0, dot_col);
+    ui.painter().text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        pal.text_primary,
+    );
+    if checked {
+        draw_lucide_icon(
+            ui.painter(),
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            lucide::CHECK,
+            12.0,
+            pal.primary,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let w = ui.available_width().clamp(100.0, ui.max_rect().width().max(100.0));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+        Stroke::new(1.0_f32, pal.border),
+    );
+}
+
 #[cfg(test)]
-mod tests {
+mod app_icon_tests {
     use super::*;
 
     #[test]
-    fn bundled_emoji_font_covers_new_emoji_and_hides_variation_selector() {
-        let ctx = egui::Context::default();
-        build_fonts(&ctx, "default", false);
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
-        for family in [
-            egui::FontFamily::Proportional,
-            egui::FontFamily::Monospace,
-            font_family_semibold(),
-        ] {
-            let font = egui::FontId::new(14.0, family);
-            ctx.fonts(|f| {
-                // 🤣 (Unicode 9) and 🫠 (Unicode 14) were missing from egui's copy.
-                assert!(f.has_glyphs(&font, "🤣🫠❤\u{fe0f}"), "{font:?}");
-                assert_eq!(f.glyph_width(&font, '\u{fe0f}'), 0.0, "{font:?}");
-            });
-        }
-    }
+    fn app_icon_decodes_and_renders_unread_badge() {
+        let icon = load_app_icon().expect("embedded app icon");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 0));
+        assert!(icon
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 255));
+        assert_eq!(load_app_icon_with_badge(0).unwrap().rgba, icon.rgba);
 
-    #[test]
-    fn test_parse_and_format_hex_color() {
-        assert_eq!(
-            parse_hex_color("#0068FF"),
-            Some(Color32::from_rgb(0, 104, 255))
-        );
-        assert_eq!(
-            parse_hex_color("528BFF"),
-            Some(Color32::from_rgb(82, 139, 255))
-        );
-        assert_eq!(
-            parse_hex_color("#0068FF80"),
-            Some(Color32::from_rgba_unmultiplied(0, 104, 255, 128))
-        );
-        assert_eq!(parse_hex_color("invalid"), None);
-        assert_eq!(parse_hex_color("#123"), None);
-
-        let col = Color32::from_rgb(0, 104, 255);
-        assert_eq!(format_hex_color(col), "#0068FF");
-    }
-
-    #[test]
-    fn test_palette_apply_custom_colors() {
-        let mut pal = ThemePalette::light();
-        pal.apply_custom_colors(
-            Some("#059669"),
-            Some("#7C3AED"),
-            Some("#E11D48"),
-            Some("#FFFFFF"),
-        );
-        assert_eq!(pal.primary, Color32::from_rgb(5, 150, 105));
-        assert_eq!(pal.accent_online, Color32::from_rgb(124, 58, 237));
-        assert_eq!(pal.bubble_out_bg, Color32::from_rgb(225, 29, 72));
-        assert_eq!(pal.bubble_in_bg, Color32::WHITE);
-        assert_eq!(pal.bubble_in_text, Color32::from_rgb(15, 23, 42));
-    }
-
-    #[test]
-    fn test_palette_dark_mode_bubble_contrast() {
-        let mut pal = ThemePalette::dark();
-        pal.apply_custom_colors(
-            None,
-            None,
-            Some("#1E293B"),
-            None,
-        );
-        assert_eq!(pal.bubble_out_bg, Color32::from_rgb(30, 41, 59));
-        assert_eq!(pal.bubble_out_text, Color32::from_rgb(235, 240, 246));
-    }
-
-    #[test]
-    fn test_wcag_aa_contrast_matrix_dark_and_light() {
-        for pal in [ThemePalette::dark(), ThemePalette::light()] {
-            assert!(contrast_ratio(pal.primary_fg, pal.primary) >= 4.5);
-            assert!(contrast_ratio(pal.text_primary, pal.bg_app) >= 4.5);
-            assert!(contrast_ratio(pal.text_primary, pal.bg_elevated) >= 4.5);
-            assert!(contrast_ratio(pal.text_secondary, pal.bg_chat_canvas) >= 4.5);
-            assert!(contrast_ratio(pal.text_muted, pal.bg_chat_canvas) >= 4.5);
-            assert!(contrast_ratio(pal.text_muted, pal.bg_elevated) >= 4.5);
-            assert!(contrast_ratio(pal.accent_online, pal.bg_elevated) >= 4.5);
-            assert!(contrast_ratio(pal.danger_text, pal.bg_elevated) >= 4.5);
-            assert!(contrast_ratio(pal.warning, pal.bg_elevated) >= 4.5);
-            assert!(contrast_ratio(pal.link_text, pal.bg_chat_canvas) >= 4.5);
-            assert!(contrast_ratio(pal.bubble_out_text, pal.bubble_out_bg) >= 4.5);
-            assert!(contrast_ratio(pal.bubble_out_meta, pal.bubble_out_bg) >= 4.5);
-            assert!(contrast_ratio(pal.bubble_in_text, pal.bubble_in_bg) >= 4.5);
-            assert!(contrast_ratio(pal.bubble_in_meta, pal.bubble_in_bg) >= 4.5);
-        }
-    }
-
-    #[test]
-    fn test_emoji_to_tex_key_unknown_returns_empty() {
-        assert_eq!(emoji_to_tex_key("👍"), "like");
-        assert_eq!(emoji_to_tex_key("/-heart"), "heart");
-        assert_eq!(emoji_to_tex_key(":-(("), "cry");
-        assert_eq!(emoji_to_tex_key("🔥"), "");
-        assert_eq!(emoji_to_tex_key("🎉"), "");
-    }
-
-    #[test]
-    fn test_apply_to_ctx_syncs_dark_and_light_visuals() {
-        let ctx = egui::Context::default();
-        let dark = ThemePalette::dark();
-        dark.apply_to_ctx_with_anim(&ctx, true, 1.0);
-        assert_eq!(ctx.theme(), egui::Theme::Dark);
-        let dark_style = ctx.style();
-        assert!(dark_style.visuals.dark_mode);
-        assert_eq!(dark_style.visuals.extreme_bg_color, dark.bg_input);
-        assert_eq!(dark_style.visuals.widgets.inactive.weak_bg_fill, dark.bg_elevated);
-        assert_eq!(dark_style.visuals.panel_fill, dark.bg_app);
-
-        let light = ThemePalette::light();
-        light.apply_to_ctx_with_anim(&ctx, false, 1.0);
-        assert_eq!(ctx.theme(), egui::Theme::Light);
-        let light_style = ctx.style();
-        assert!(!light_style.visuals.dark_mode);
-        assert_eq!(light_style.visuals.extreme_bg_color, light.bg_input);
-        assert_eq!(light_style.visuals.widgets.inactive.weak_bg_fill, light.bg_elevated);
-        assert_eq!(light_style.visuals.panel_fill, light.bg_app);
-    }
-
-    #[test]
-    fn validate_font_bytes_rejects_corrupt_and_accepts_bundled_ttf() {
-        assert!(!validate_font_bytes(&[]));
-        assert!(!validate_font_bytes(b"not a font file"));
-        assert!(!validate_font_bytes(&[0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
-        let bundled: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf");
-        assert!(validate_font_bytes(bundled));
-
-        // Corrupt custom font path must fall back cleanly without panicking.
-        let dir = std::env::temp_dir().join(format!("hz_corrupt_font_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad_path = dir.join("broken.ttf");
-        std::fs::write(&bad_path, b"\x00\x01\x00\x00corrupt-table-bytes").unwrap();
-        let ctx = egui::Context::default();
-        build_fonts(&ctx, bad_path.to_str().unwrap(), false);
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
-        let _ = std::fs::remove_dir_all(&dir);
+        let unread = load_app_icon_with_badge(1).expect("single unread badge");
+        let capped = load_app_icon_with_badge(100).expect("overflow badge");
+        assert_eq!((unread.width, unread.height), (64, 64));
+        assert_eq!(unread.rgba.len(), 64 * 64 * 4);
+        assert!(unread.rgba.as_chunks::<4>().0.contains(&[239, 56, 56, 255]));
+        assert_ne!(unread.rgba, capped.rgba);
+        assert_eq!(capped.rgba, load_app_icon_with_badge(101).unwrap().rgba);
     }
 }

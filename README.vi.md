@@ -1,22 +1,20 @@
 <div align="center">
 
-# ⚡ Hz (Hiếu's Zalo)
+# ⚡ Gia Lô
 
-🌐 [English](./README.md) | **Tiếng Việt**
+🌐 [English](docs/i18n/README_EN.md) | **Tiếng Việt**
 
 [![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![egui](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-4F46E5?style=flat-square&logo=rust&logoColor=white)](https://github.com/emilk/egui)
 [![ratatui](https://img.shields.io/badge/TUI-ratatui-059669?style=flat-square&logo=gnubash&logoColor=white)](https://ratatui.rs/)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Version](https://img.shields.io/badge/Version-0.1.3-2563EB?style=flat-square)](https://github.com/phamduchieu3112/hz)
 [![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-64748B?style=flat-square)](#giấy-phép)
 
 </div>
 
 > Ứng dụng Zalo Desktop & Terminal viết bằng Rust thuần (`egui` GUI & `ratatui` TUI) với lưu trữ tin nhắn SQLite cục bộ, tích hợp REST/MCP tự động hóa — không Electron, không Node.js.
 
-<!-- Thêm ảnh chụp màn hình tại đây -->
-<!-- ![Giao diện Hz Desktop](./docs/screenshot.png) -->
+![Gia Lô](docs/assets/app_icon_512.png)
 
 ---
 
@@ -24,7 +22,7 @@
 
 | Mục | Chi tiết |
 | :--- | :--- |
-| **Ứng dụng** | **Hz** (`Hiếu's Zalo`) `v0.1.3` |
+| **Ứng dụng** | **Gia Lô** |
 | **Giao diện** | Native GUI (`eframe` / `egui` `0.29`) · Terminal UI (`ratatui` `0.29`) · Headless CLI / API / MCP |
 | **Lưu trữ** | SQLite cục bộ tách riêng theo tài khoản (`rusqlite` `0.32` tích hợp sẵn) · Xem lịch sử offline & tìm kiếm |
 | **Kết nối mạng** | `tokio` `1` · `reqwest` `0.12` (`rustls-tls`) · `tokio-tungstenite` `0.24` · Hỗ trợ HTTP/SOCKS proxy |
@@ -84,7 +82,7 @@ hz/
 
 | Thành phần | Chi tiết |
 | :--- | :--- |
-| **Rust Toolchain** | `rustc >= 1.75` và `cargo` |
+| **Rust Toolchain** | Rust stable và Cargo |
 | **Công cụ build Windows** | Visual Studio C++ Build Tools (MSVC `x86/x64`) và CMake |
 | **Tùy chọn** | `ffmpeg` trong `PATH` để hỗ trợ gọi video H.264 |
 
@@ -94,7 +92,7 @@ hz/
 
 ```powershell
 # Biên dịch bản release (target\release\hz.exe trên Windows, target/release/hz trên Linux/macOS)
-cargo build --release --bin hz
+cargo build --release --locked --bin hz
 
 # Chạy giao diện đồ họa GUI (mặc định)
 .\target\release\hz.exe
@@ -103,6 +101,7 @@ cargo build --release --bin hz
 .\target\release\hz.exe --tui --qr
 
 # Chạy máy chủ REST API + MCP HTTP không giao diện (headless)
+$env:HZ_API_TOKEN = [guid]::NewGuid().ToString('N')
 .\target\release\hz.exe --api-port 17890 --api-only
 
 # Chạy máy chủ MCP JSON-RPC 2.0 qua stdio
@@ -161,7 +160,7 @@ cargo build --release --bin hz
 
 ## 🔌 Local REST API & MCP
 
-Khi khởi chạy với `--api-port 17890`, Hz mở máy chủ HTTP cục bộ chỉ lắng nghe trên `127.0.0.1`:
+Khi khởi chạy với `--api-port 17890`, Gia Lô mở máy chủ HTTP cục bộ chỉ lắng nghe trên `127.0.0.1`:
 
 | Phương thức & Endpoint | Mô tả |
 | :--- | :--- |
@@ -182,15 +181,15 @@ Khi khởi chạy với `--api-port 17890`, Hz mở máy chủ HTTP cục bộ c
 
 - Toàn bộ dữ liệu phiên (`session.json`, `accounts/`), cơ sở dữ liệu cục bộ (`*.db`), khóa đồng bộ (`sync_v2_keys.json`) và cấu hình cá nhân (`app_settings.json`, `autoreply_rules.json`) đều được lưu cục bộ và chặn bởi `.gitignore`.
 - Các trường nhạy cảm (`zpw_sek`, `zpw_enk`, `imei`, thông tin proxy, API key) được tự động che ẩn khi ghi log.
-- Máy chủ REST/MCP HTTP chỉ lắng nghe nội bộ tại `127.0.0.1` và hỗ trợ xác thực qua `HZ_API_TOKEN`.
+- Máy chủ REST/MCP HTTP chỉ lắng nghe nội bộ tại `127.0.0.1` và yêu cầu xác thực qua `HZ_API_TOKEN`.
 
 ---
 
-## 🔗 Tác giả & Liên hệ
+## 🔗 Liên hệ
 
 | Mục | Chi tiết |
 | :--- | :--- |
-| **Tác giả** | Phạm Đức Hiếu (`pdhieuuu`) |
+| **Người duy trì** | Phạm Đức Hiếu (`pdhieuuu`) |
 | **Website** | [phamduchieu.site](https://phamduchieu.site/) |
 | **Mã nguồn** | [github.com/phamduchieu3112/hz](https://github.com/phamduchieu3112/hz) |
 | **Email** | [phamduchieu.robotics@gmail.com](mailto:phamduchieu.robotics@gmail.com) |
@@ -204,4 +203,4 @@ Khi khởi chạy với `--api-port 17890`, Hz mở máy chủ HTTP cục bộ c
 
 ## Giấy phép
 
-Phát hành theo giấy phép kép **MIT** hoặc **Apache-2.0** tùy bạn lựa chọn.
+Phát hành theo giấy phép kép **[MIT](LICENSE-MIT)** hoặc **[Apache-2.0](LICENSE-APACHE)** tùy bạn lựa chọn.

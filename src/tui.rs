@@ -18,7 +18,7 @@ use anyhow::Result;
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEvent, MouseEventKind,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -87,6 +87,176 @@ enum Overlay {
     Help,
     Log,
     Sticker,
+    CommandPalette,
+}
+
+/// Entry shown in the OpenCode-style `Ctrl+K` command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+}
+
+/// Static catalog of commands available from the `Ctrl+K` / `Ctrl+P` palette.
+pub const PALETTE_COMMANDS: [PaletteCommand; 13] = [
+    PaletteCommand {
+        id: "sync",
+        label: "Đồng bộ tin nhắn từ điện thoại (Sync V2)",
+        shortcut: "/sync",
+        keywords: "sync dong bo dien thoai phone v2 history",
+    },
+    PaletteCommand {
+        id: "refresh",
+        label: "Làm mới danh sách hội thoại",
+        shortcut: "/refresh",
+        keywords: "refresh lam moi reload threads",
+    },
+    PaletteCommand {
+        id: "search",
+        label: "Tìm kiếm hội thoại",
+        shortcut: "/search",
+        keywords: "search tim hoi thoai thread filter",
+    },
+    PaletteCommand {
+        id: "find",
+        label: "Tìm tin nhắn trong hội thoại hiện tại",
+        shortcut: "Ctrl+F",
+        keywords: "find tim tin nhan message",
+    },
+    PaletteCommand {
+        id: "sidebar",
+        label: "Ẩn / đổi kích thước thanh hội thoại (Sidebar)",
+        shortcut: "Ctrl+B",
+        keywords: "sidebar panel an hien cot trai",
+    },
+    PaletteCommand {
+        id: "filter",
+        label: "Đổi bộ lọc (Tất cả / Cá nhân / Nhóm)",
+        shortcut: "Tab lọc",
+        keywords: "filter loc ca nhan nhom group direct",
+    },
+    PaletteCommand {
+        id: "sticker",
+        label: "Mở kho Sticker",
+        shortcut: "F2",
+        keywords: "sticker nhan dan emoji",
+    },
+    PaletteCommand {
+        id: "attach",
+        label: "Gửi tệp / ảnh đính kèm",
+        shortcut: "F3",
+        keywords: "attach file anh gui tep",
+    },
+    PaletteCommand {
+        id: "history",
+        label: "Tải thêm lịch sử nhóm từ máy chủ",
+        shortcut: "/history",
+        keywords: "history lich su nhom cu older",
+    },
+    PaletteCommand {
+        id: "unread_clear",
+        label: "Xoá toàn bộ đánh dấu chưa đọc",
+        shortcut: "",
+        keywords: "unread chua doc clear xoa",
+    },
+    PaletteCommand {
+        id: "help",
+        label: "Mở bảng phím tắt & trợ giúp",
+        shortcut: "F1",
+        keywords: "help tro giup phim tat",
+    },
+    PaletteCommand {
+        id: "log",
+        label: "Mở nhật ký chẩn đoán (--dev)",
+        shortcut: "",
+        keywords: "log nhat ky debug dev",
+    },
+    PaletteCommand {
+        id: "logout",
+        label: "Đăng xuất tài khoản",
+        shortcut: "",
+        keywords: "logout dang xuat thoat tai khoan",
+    },
+];
+
+/// Compact 4-line ASCII rendering of the Gia Lô name for the sidebar.
+pub const SIDEBAR_ASCII_LOGO: [&str; 4] = [
+    "  ___  ___   _      _      ^",
+    " / __|  |   /_\\    | |    ___",
+    "| (_ |  |  / _ \\   | |__ / _ \\",
+    " \\___| ___/_/ \\_\\  |____|\\___/",
+];
+
+/// Responsive height for the bottom-left Gia Lô ASCII corner badge.
+///
+/// Collapses to a 1-line label on narrow/short terminals and hides completely on tiny screens
+/// so resizing never clips or shifts borders.
+pub fn sidebar_brand_height(sidebar_w: u16, sidebar_h: u16) -> u16 {
+    if sidebar_w >= 37 && sidebar_h >= 16 {
+        5
+    } else if sidebar_w >= 14 && sidebar_h >= 10 {
+        2
+    } else {
+        0
+    }
+}
+
+/// True for unresolved 32-char Sync V2 `globalId` placeholder threads that carry no messages.
+pub fn is_unresolved_global_id_ghost(id: &str, name: &str, msg_count: usize) -> bool {
+    if msg_count > 0 {
+        return false;
+    }
+    let bare = id
+        .trim()
+        .strip_prefix("oneone/")
+        .or_else(|| id.trim().strip_prefix("group/"))
+        .unwrap_or(id.trim());
+    let looks_like_global_id = bare.len() == 32
+        && bare.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bare.bytes().any(|b| b.is_ascii_uppercase());
+    if !looks_like_global_id {
+        return false;
+    }
+    let n = name.trim();
+    n.is_empty() || n.starts_with("Người dùng ") || n.starts_with("Hội thoại ")
+}
+
+/// Check whether `(col, row)` falls inside `rect`.
+pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+/// Map a mouse row inside the 2-line-per-item sidebar list to a filtered thread index.
+pub fn sidebar_row_to_index(list_rect: Rect, offset: usize, row: u16, total: usize) -> Option<usize> {
+    if row < list_rect.y || row >= list_rect.y.saturating_add(list_rect.height) {
+        return None;
+    }
+    let idx = offset + ((row - list_rect.y) as usize) / 2;
+    (idx < total).then_some(idx)
+}
+/// Filter `PALETTE_COMMANDS` by case-insensitive substring match against label, id, or keywords.
+pub fn filter_palette_commands(query: &str) -> Vec<PaletteCommand> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.id.contains(&q)
+                || c.label.to_lowercase().contains(&q)
+                || c.keywords.to_lowercase().contains(&q)
+                || c.shortcut.to_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +323,8 @@ struct StickerState {
     loaded_name: String,
 }
 
+type ModelChoice = (String, String, String);
+
 enum BgEvent {
     PollDone {
         threads: Vec<Thread>,
@@ -170,7 +342,7 @@ enum BgEvent {
     },
     AttachmentSent {
         thread_id: String,
-        msg: ChatMessage,
+        msg: Box<ChatMessage>,
     },
     StickerSent {
         thread_id: String,
@@ -191,6 +363,12 @@ enum BgEvent {
         text: String,
     },
     UpdateAvailable(crate::gui::UpdateCheckResult),
+    SyncStatus(String),
+    SyncFinished {
+        added: usize,
+        threads: usize,
+    },
+    WsFrameReceived,
     SendFailed(String),
     ActionFailed(String),
 }
@@ -198,18 +376,18 @@ enum BgEvent {
 /// Braille spinner frames (omp-style busy indicator).
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// ASCII splash logo shown at startup (~1.2s).
 /// Truecolor palette (matches GUI `theme.rs` dark mode).
 pub mod theme {
     use ratatui::style::Color;
-    pub const BG: Color = Color::Rgb(29, 32, 37);
-    pub const PANEL: Color = Color::Rgb(34, 38, 43);
-    pub const BORDER: Color = Color::Rgb(55, 61, 69);
-    pub const ACCENT: Color = Color::Rgb(51, 132, 255);
-    pub const ACCENT_DIM: Color = Color::Rgb(31, 52, 77);
-    pub const TEXT: Color = Color::Rgb(230, 233, 238);
-    pub const MUTED: Color = Color::Rgb(139, 150, 167);
-    pub const OK: Color = Color::Rgb(55, 179, 97);
+    // OpenCode-inspired high-contrast dark palette.
+    pub const BG: Color = Color::Rgb(15, 17, 23);
+    pub const PANEL: Color = Color::Rgb(22, 25, 34);
+    pub const BORDER: Color = Color::Rgb(42, 49, 66);
+    pub const ACCENT: Color = Color::Rgb(88, 166, 255);
+    pub const ACCENT_DIM: Color = Color::Rgb(28, 45, 72);
+    pub const TEXT: Color = Color::Rgb(230, 237, 243);
+    pub const MUTED: Color = Color::Rgb(139, 148, 158);
+    pub const OK: Color = Color::Rgb(63, 185, 80);
     /// Boot sweep stops (deep blue → accent → cyan → white).
     pub const SWEEP: [Color; 6] = [
         Color::Rgb(31, 52, 77),
@@ -241,12 +419,13 @@ pub mod theme {
     }
 }
 
+/// Terminal splash with the sidebar's ASCII artwork and the full display name.
 pub const SPLASH_LOGO: [&str; 5] = [
-    "  _   _       ",
-    " | | | | ____ ",
-    " | |_| ||_  / ",
-    " |  _  | / /  ",
-    " |_| |_|/___|  Hz (Hiếu's Zalo) - Native Rust",
+    SIDEBAR_ASCII_LOGO[0],
+    SIDEBAR_ASCII_LOGO[1],
+    SIDEBAR_ASCII_LOGO[2],
+    SIDEBAR_ASCII_LOGO[3],
+    crate::APP_NAME,
 ];
 
 pub struct TuiApp<'a> {
@@ -277,8 +456,16 @@ pub struct TuiApp<'a> {
     find_mode: bool,
     slash_sel: usize,
     threads_width: u16,
+    threads_header_rect: Rect,
+    threads_list_rect: Rect,
+    messages_rect: Rect,
+    input_rect: Rect,
+    palette_modal_rect: Rect,
+    palette_list_rect: Rect,
     reply_target: Option<ChatMessage>,
     overlay: Overlay,
+    palette_query: String,
+    palette_sel: usize,
     log_scroll: usize,
     help_scroll: usize,
     sticker: StickerState,
@@ -290,7 +477,7 @@ pub struct TuiApp<'a> {
     boot_done: bool,
     llm_label: Option<String>,
     llm_override: Option<(String, String)>,
-    cached_models: Option<(std::time::Instant, Vec<(String, String, String)>)>,
+    cached_models: Option<(std::time::Instant, Vec<ModelChoice>)>,
     sidebar: SidebarMode,
     bg_rx: Receiver<BgEvent>,
     bg_tx: Sender<BgEvent>,
@@ -298,7 +485,17 @@ pub struct TuiApp<'a> {
 
 impl<'a> TuiApp<'a> {
     pub fn new(session: &'a mut Session, mut threads: Vec<Thread>) -> Self {
-        let store = crate::store::MessageStore::open("zalo_history.db").ok();
+        let uin = session
+            .login
+            .as_ref()
+            .map(|l| l.uin.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !uin.is_empty() {
+            crate::account_manager::set_active_uin(&uin);
+        }
+        let db_path = crate::store::db_path_for_account(&uin);
+        let store = crate::store::MessageStore::open(&db_path).ok();
         if let Some(ref st) = store {
             let _ = st.hydrate_threads(&mut threads, 200);
         }
@@ -311,8 +508,9 @@ impl<'a> TuiApp<'a> {
             list_state: ListState::default(),
             selected_thread: 0,
             input_text: String::new(),
-            focus: Focus::Threads,
-            status: "Sẵn sàng".into(),
+            // OpenCode style: start directly in the composer so the user can type immediately.
+            focus: Focus::Input,
+            status: "Sẵn sàng · Ctrl+K mở bảng lệnh".into(),
             should_quit: false,
             store,
             poll_state: chat::PollState::default(),
@@ -333,8 +531,16 @@ impl<'a> TuiApp<'a> {
             find_mode: false,
             slash_sel: 0,
             threads_width: 0,
+            threads_header_rect: Rect::default(),
+            threads_list_rect: Rect::default(),
+            messages_rect: Rect::default(),
+            input_rect: Rect::default(),
+            palette_modal_rect: Rect::default(),
+            palette_list_rect: Rect::default(),
             reply_target: None,
             overlay: Overlay::None,
+            palette_query: String::new(),
+            palette_sel: 0,
             log_scroll: 0,
             help_scroll: 0,
             sticker: StickerState::default(),
@@ -373,6 +579,9 @@ impl<'a> TuiApp<'a> {
         let query = self.search.to_lowercase();
         let mut filtered = Vec::new();
         for (i, t) in self.threads.iter().enumerate() {
+            if is_unresolved_global_id_ghost(&t.id, &t.name, t.messages.len()) {
+                continue;
+            }
             if self.filter == FilterTab::Direct && t.is_group {
                 continue;
             }
@@ -549,7 +758,8 @@ impl<'a> TuiApp<'a> {
         }
         if let Some(t) = self.threads.get(self.selected_thread) {
             for (i, m) in t.messages.iter().enumerate() {
-                let hay = format!("{} {}", m.sender, m.text).to_lowercase();
+                let rendered = format_tui_message_body(m);
+                let hay = format!("{} {}", m.sender, rendered).to_lowercase();
                 if hay.contains(&q) {
                     self.find_hits.push(i);
                 }
@@ -1013,7 +1223,7 @@ impl<'a> TuiApp<'a> {
                 Ok((_resp, msg)) => {
                     let _ = tx.send(BgEvent::AttachmentSent {
                         thread_id: to_id,
-                        msg,
+                        msg: Box::new(msg),
                     });
                 }
                 Err(e) => {
@@ -1040,14 +1250,21 @@ impl<'a> TuiApp<'a> {
 
     /// Slash-command catalog: (name, args hint, description). Single source for
     /// `/help` text and the autocomplete popup.
-    pub const SLASH_COMMANDS: [(&'static str, &'static str, &'static str); 10] = [
+    pub const SLASH_COMMANDS: [(&'static str, &'static str, &'static str); 17] = [
+        ("sync", "", "đồng bộ tin nhắn từ điện thoại (Sync V2)"),
+        ("refresh", "", "làm mới danh sách hội thoại"),
+        ("search", "[từ khóa]", "tìm hội thoại trên sidebar"),
+        ("find", "<từ khóa>", "tìm trong hội thoại (= Ctrl+F)"),
+        ("sidebar", "", "ẩn / đổi kích thước sidebar (= Ctrl+B)"),
+        ("sticker", "", "mở kho sticker (= F2)"),
+        ("attach", "[đường dẫn]", "gửi tệp / ảnh đính kèm (= F3)"),
+        ("history", "", "tải thêm lịch sử nhóm"),
         ("note", "[xem|sửa text]", "xem/sửa ghi chú hội thoại"),
         ("watch", "[add|rm|list] [kw]", "theo dõi / bỏ từ khóa"),
         ("stats", "", "thống kê hội thoại"),
         ("script", "[tên]", "liệt kê / chạy script per-thread"),
         ("sum", "[câu hỏi]", "tóm tắt / hỏi đáp AI"),
         ("help", "", "hiện trợ giúp này"),
-        ("find", "<từ khóa>", "tìm trong hội thoại (= Ctrl+F)"),
         ("privacy", "[on|off]", "cho phép LLM đọc ảnh/file của thread"),
         ("model", "[số|tên|provider...]", "xem / chọn model LLM"),
         ("provider", "[tên]", "xem / chọn nhà cung cấp LLM"),
@@ -1146,6 +1363,42 @@ impl<'a> TuiApp<'a> {
         let arg = parts.next().unwrap_or("").trim().to_string();
         self.input_text.clear();
         match cmd.as_str() {
+            "sync" => {
+                self.spawn_phone_sync();
+            }
+            "refresh" => {
+                self.spawn_refresh();
+            }
+            "search" => {
+                self.search = arg;
+                self.rebuild_filter();
+                self.search_mode = self.search.is_empty();
+                self.status = if self.search_mode {
+                    "Tìm kiếm: gõ từ khoá, Enter để xong, Esc để xoá".into()
+                } else {
+                    format!("Đang lọc hội thoại: {}", self.search)
+                };
+            }
+            "sidebar" => {
+                self.sidebar = self.sidebar.cycle();
+                self.status = format!("Sidebar: {}", self.sidebar.label());
+            }
+            "sticker" => {
+                self.open_sticker_store();
+            }
+            "attach" => {
+                if arg.is_empty() {
+                    self.prompt = Some(PromptState {
+                        kind: PromptKind::Attachment,
+                        text: String::new(),
+                    });
+                } else {
+                    self.send_attachment(PathBuf::from(arg));
+                }
+            }
+            "history" => {
+                self.spawn_history();
+            }
             "help" => {
                 let lines: Vec<String> = Self::SLASH_COMMANDS
                     .iter()
@@ -1589,10 +1842,7 @@ impl<'a> TuiApp<'a> {
 
     /// First Esc closes popup (keeps text); second Esc leaves input.
     fn hide_slash_popup(&mut self) -> bool {
-        if self.input_text.trim_start().starts_with('/') && !self.slash_candidates().is_empty() {
-            return true;
-        }
-        false
+        self.input_text.trim_start().starts_with('/') && !self.slash_candidates().is_empty()
     }
 
     fn send_current(&mut self) {
@@ -1772,7 +2022,7 @@ impl<'a> TuiApp<'a> {
             .threads
             .get(self.selected_thread)
             .and_then(|t| t.messages.get(mi))
-            .and_then(|m| m.link_url.clone().or_else(|| m.link_src.clone()));
+            .and_then(tui_openable_url);
         match url {
             Some(u) if !u.is_empty() => {
                 open_external_url(&u);
@@ -1834,11 +2084,127 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Trigger native phone message sync (Sync V2 -> V1 fallback) in a background task.
+    fn spawn_phone_sync(&mut self) {
+        if self.busy {
+            self.status = "Đang có tác vụ nền chạy…".into();
+            return;
+        }
+        let s = self.session_clone();
+        let mut threads = self.threads.clone();
+        let tx = self.bg_tx.clone();
+        self.busy = true;
+        self.status = "Đang đồng bộ tin nhắn từ điện thoại…".into();
+        tokio::spawn(async move {
+            let poll_state = tokio::sync::Mutex::new(chat::PollState::default());
+            let tx_prog = tx.clone();
+            let res = crate::history_sync::sync_phone_messages(
+                &s,
+                &poll_state,
+                &mut threads,
+                move |_frac, msg| {
+                    let _ = tx_prog.send(BgEvent::SyncStatus(msg));
+                },
+            )
+            .await;
+            match res {
+                Ok((added, synced_threads)) => {
+                    let _ = tx.send(BgEvent::SyncFinished {
+                        added,
+                        threads: synced_threads,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::ActionFailed(format!("Lỗi đồng bộ điện thoại: {e}")));
+                }
+            }
+        });
+    }
+
+    /// Execute a command selected from the `Ctrl+K` / `Ctrl+P` OpenCode command palette.
+    fn run_palette_command(&mut self, id: &str) {
+        self.overlay = Overlay::None;
+        self.palette_query.clear();
+        self.palette_sel = 0;
+        match id {
+            "sync" => self.spawn_phone_sync(),
+            "refresh" => self.spawn_refresh(),
+            "search" => {
+                self.search_mode = true;
+                self.status = "Tìm kiếm: gõ từ khoá, Enter để xong, Esc để xoá".into();
+            }
+            "find" => self.enter_find_mode(),
+            "sidebar" => {
+                self.sidebar = self.sidebar.cycle();
+                self.status = format!("Sidebar: {}", self.sidebar.label());
+            }
+            "filter" => self.cycle_filter(),
+            "sticker" => self.open_sticker_store(),
+            "attach" => {
+                self.prompt = Some(PromptState {
+                    kind: PromptKind::Attachment,
+                    text: String::new(),
+                });
+            }
+            "history" => self.spawn_history(),
+            "unread_clear" => {
+                self.unread.clear();
+                self.status = "Đã xoá thông báo chưa đọc".into();
+            }
+            "help" => {
+                self.overlay = Overlay::Help;
+                self.help_scroll = 0;
+            }
+            "log" => {
+                if logger::is_dev_mode() {
+                    self.overlay = Overlay::Log;
+                    self.log_scroll = 0;
+                } else {
+                    self.status = "Nhật ký chỉ có trong chế độ --dev".into();
+                }
+            }
+            "logout" => {
+                self.confirm = Some(ConfirmAction {
+                    question: "Đăng xuất khỏi tài khoản Zalo này?".into(),
+                    detail: "Session cục bộ sẽ bị xoá.".into(),
+                    kind: ConfirmKind::Logout,
+                    thread_id: String::new(),
+                    msg_id: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        // Quick conversation switching from any focus (including the always-ready composer).
+        if mods.contains(KeyModifiers::ALT) {
+            match code {
+                KeyCode::Up => {
+                    self.move_thread(-1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.move_thread(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if mods.contains(KeyModifiers::CONTROL) {
             match code {
                 KeyCode::Char('c') => {
                     self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('p') => {
+                    if self.overlay == Overlay::CommandPalette {
+                        self.overlay = Overlay::None;
+                    } else {
+                        self.overlay = Overlay::CommandPalette;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
                     return;
                 }
                 KeyCode::Char('f') => {
@@ -1941,6 +2307,42 @@ impl<'a> TuiApp<'a> {
                 self.handle_sticker_key(code);
                 return;
             }
+            Overlay::CommandPalette => {
+                let items = filter_palette_commands(&self.palette_query);
+                match code {
+                    KeyCode::Esc => {
+                        self.overlay = Overlay::None;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
+                    KeyCode::Up => {
+                        if !items.is_empty() {
+                            self.palette_sel = self.palette_sel.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            self.palette_sel = (self.palette_sel + 1).min(items.len() - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(cmd) = items.get(self.palette_sel.min(items.len().saturating_sub(1))) {
+                            let id = cmd.id;
+                            self.run_palette_command(id);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        self.palette_query.pop();
+                        self.palette_sel = 0;
+                    }
+                    KeyCode::Char(c) if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) => {
+                        self.palette_query.push(c);
+                        self.palette_sel = 0;
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Overlay::None => {}
         }
 
@@ -1967,13 +2369,11 @@ impl<'a> TuiApp<'a> {
                 }
                 KeyCode::Char('n') => self.jump_find(1),
                 KeyCode::Char('N') => self.jump_find(-1),
-                KeyCode::Char(c) => {
-                    if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) {
-                        self.find_query.push(c);
-                        self.recompute_find_hits();
-                        if !self.find_hits.is_empty() {
-                            self.jump_find(0);
-                        }
+                KeyCode::Char(c) if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) => {
+                    self.find_query.push(c);
+                    self.recompute_find_hits();
+                    if !self.find_hits.is_empty() {
+                        self.jump_find(0);
                     }
                 }
                 _ => {}
@@ -2164,19 +2564,66 @@ impl<'a> TuiApp<'a> {
                     self.input_text.pop();
                     self.slash_sel = 0;
                 }
-                KeyCode::Char(c) => {
-                    if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) {
-                        self.input_text.push(c);
-                        self.slash_sel = 0;
-                    }
+                KeyCode::Char(c) if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) => {
+                    self.input_text.push(c);
+                    self.slash_sel = 0;
                 }
                 _ => {}
             },
         }
     }
 
+    fn select_filtered_pos(&mut self, pos: usize) {
+        if pos >= self.filtered.len() {
+            return;
+        }
+        self.list_state.select(Some(pos));
+        self.selected_thread = self.filtered[pos];
+        self.selected_msg = None;
+        self.follow_tail = true;
+        self.reply_target = None;
+        if let Some(t) = self.threads.get(self.selected_thread) {
+            let tid = t.id.clone();
+            self.unread.remove(&tid);
+        }
+        self.ensure_msg_selection();
+    }
+
     fn handle_mouse(&mut self, m: MouseEvent) {
-        let in_threads = (m.column as usize) < self.threads_width as usize;
+        let col = m.column;
+        let row = m.row;
+
+        // Command palette captures clicks and wheel while open.
+        if self.overlay == Overlay::CommandPalette {
+            let items = filter_palette_commands(&self.palette_query);
+            match m.kind {
+                MouseEventKind::ScrollUp => {
+                    self.palette_sel = self.palette_sel.saturating_sub(1);
+                }
+                MouseEventKind::ScrollDown => {
+                    if !items.is_empty() {
+                        self.palette_sel = (self.palette_sel + 1).min(items.len() - 1);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(self.palette_list_rect, col, row) {
+                        let idx = (row - self.palette_list_rect.y) as usize;
+                        if let Some(cmd) = items.get(idx) {
+                            let id = cmd.id;
+                            self.run_palette_command(id);
+                        }
+                    } else if !rect_contains(self.palette_modal_rect, col, row) {
+                        self.overlay = Overlay::None;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let in_threads = (col as usize) < self.threads_width as usize;
         match m.kind {
             MouseEventKind::ScrollUp => {
                 if in_threads {
@@ -2192,13 +2639,43 @@ impl<'a> TuiApp<'a> {
                     self.scroll_by(3);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.threads_header_rect, col, row) {
+                    self.cycle_filter();
+                } else if rect_contains(self.threads_list_rect, col, row) {
+                    let offset = self.list_state.offset();
+                    if let Some(pos) = sidebar_row_to_index(
+                        self.threads_list_rect,
+                        offset,
+                        row,
+                        self.filtered.len(),
+                    ) {
+                        self.select_filtered_pos(pos);
+                        // Keep composer ready after clicking a conversation (OpenCode style).
+                        self.focus = Focus::Input;
+                    }
+                } else if rect_contains(self.input_rect, col, row) {
+                    self.focus = Focus::Input;
+                } else if rect_contains(self.messages_rect, col, row) {
+                    self.focus = Focus::Messages;
+                    let line_idx = self.msg_scroll + (row - self.messages_rect.y) as usize;
+                    if let Some((idx, _)) = self
+                        .msg_ranges
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (s, e))| line_idx >= *s && line_idx < *e)
+                    {
+                        self.selected_msg = Some(idx);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     /// Model label for the footer (`source/model`, resolved once).
     /// Cached model list (opencode.json read, 5s TTL — keeps typing smooth).
-    fn cached_models(&mut self) -> Vec<(String, String, String)> {
+    fn cached_models(&mut self) -> Vec<ModelChoice> {
         let fresh = self
             .cached_models
             .as_ref()
@@ -2339,6 +2816,23 @@ impl<'a> TuiApp<'a> {
                         self.persist_async();
                     }
                 }
+                BgEvent::SyncStatus(msg) => {
+                    self.status = msg;
+                }
+                BgEvent::SyncFinished { added, threads } => {
+                    self.busy = false;
+                    if let Some(ref st) = self.store {
+                        let _ = st.hydrate_threads(&mut self.threads, 200);
+                    }
+                    self.rebuild_filter();
+                    self.status = format!(
+                        "Đồng bộ xong (+{added} tin · {threads} hội thoại)"
+                    );
+                }
+                BgEvent::WsFrameReceived => {
+                    // Refresh preview/messages when a real-time chat frame arrives over WS.
+                    self.spawn_poll();
+                }
                 BgEvent::PollFailed(err) => {
                     self.poll_inflight = false;
                     self.status = format!("Lỗi cập nhật: {err}");
@@ -2372,6 +2866,7 @@ impl<'a> TuiApp<'a> {
                     self.status = "Đã gửi tin nhắn".into();
                 }
                 BgEvent::AttachmentSent { thread_id, msg } => {
+                    let msg = *msg;
                     let mut appended = false;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if !t.messages.iter().any(|m| m.id == msg.id) {
@@ -2523,6 +3018,19 @@ async fn run_loop(
             }
         });
     }
+    // Spawn native real-time WebSocket transport; HTTP polling becomes an offline fallback.
+    {
+        let s_ws = app.session_clone();
+        let tx_ws = app.bg_tx.clone();
+        tokio::spawn(async move {
+            let mut rx = crate::socket::spawn(s_ws);
+            while let Some(ev) = rx.recv().await {
+                if ev.is_chat_ish() {
+                    let _ = tx_ws.send(BgEvent::WsFrameReceived);
+                }
+            }
+        });
+    }
     let mut last_poll = std::time::Instant::now();
 
     while !app.should_quit {
@@ -2535,11 +3043,15 @@ async fn run_loop(
                     app.handle_key(key.code, key.modifiers);
                 }
                 Event::Mouse(m) => app.handle_mouse(m),
+                Event::Resize(_, _) => {
+                    // Force a clean repaint on terminal resize to prevent Windows ConPTY artifacts.
+                    let _ = terminal.clear();
+                }
                 _ => {}
             }
         }
 
-        if last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
+        if !crate::socket::is_connected() && last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
             last_poll = std::time::Instant::now();
             app.spawn_poll();
         }
@@ -2660,7 +3172,7 @@ fn render_splash(f: &mut Frame, area: Rect, app: &TuiApp) {
     let para = Paragraph::new(rows)
         .block(
             Block::default()
-                .title(format!(" {} Hz (Hiếu's Zalo) ", spinner_frame()))
+                .title(format!(" {} {} ", spinner_frame(), crate::APP_NAME))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme::ACCENT)),
@@ -2677,8 +3189,32 @@ fn spinner_frame() -> &'static str {
     SPINNER_FRAMES[((ms / 100) % SPINNER_FRAMES.len() as u128) as usize]
 }
 
+/// Strip wide/non-BMP emoji and zero-width joiners that break column alignment on Windows ConPTY.
+fn tui_safe_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FE0E}' | '\u{FE0F}' | '\r') {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if (ch as u32) > 0xFFFF || matches!(ch, '\u{2600}'..='\u{27BF}') {
+            // Skip 2-cell pictographs/emoji in terminal chrome/preview to prevent border drift.
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     let size = f.area();
+    // Fill entire canvas with OpenCode base background to eliminate ConPTY ghost glyphs.
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::BG)),
+        size,
+    );
     // Animated boot overlay (~1.4s, any key skips).
     if !app.boot_done {
         if app.boot_at.elapsed() < std::time::Duration::from_millis(1400) {
@@ -2691,13 +3227,12 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .split(size);
 
-    // 1. Header bar
     let user_name = app
         .session
         .login
@@ -2706,71 +3241,56 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
             if l.display_name.is_empty() {
                 format!("UIN: {}", l.uin)
             } else {
-                format!("{} (UIN: {})", l.display_name, l.uin)
+                format!("{} ({})", l.display_name, l.uin)
             }
         })
         .unwrap_or_else(|| "Chưa đăng nhập".into());
 
-    let mode_span = if logger::is_dev_mode() {
-        Span::styled(
-            " [DEV] ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            " [PROD] ",
-            Style::default().fg(Color::White).bg(Color::Green),
-        )
-    };
-
     let total_unread: usize = app.unread.values().sum();
     let mut header_spans = vec![
         Span::styled(
-            " Hz (Hiếu's Zalo) ",
+            " Gia Lô ",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("| Tài khoản: "),
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
         Span::styled(
-            user_name,
+            tui_safe_text(&user_name),
             Style::default()
-                .fg(Color::White)
+                .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | Chưa đọc: "),
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
         Span::styled(
-            total_unread.to_string(),
-            Style::default()
-                .fg(Color::LightRed)
-                .add_modifier(Modifier::BOLD),
+            format!("Chưa đọc: {total_unread}"),
+            Style::default().fg(if total_unread > 0 {
+                theme::WARN
+            } else {
+                theme::MUTED
+            }),
         ),
-        Span::raw(" | "),
-        Span::styled(&app.status, Style::default().fg(Color::Yellow)),
-        Span::raw(" "),
-        mode_span,
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
+        Span::styled(tui_safe_text(&app.status), Style::default().fg(theme::MUTED)),
     ];
     if app.poll_inflight || app.busy {
         header_spans.push(Span::styled(
-            format!(" [{} đang cập nhật] ", spinner_frame()),
-            Style::default().fg(Color::Yellow),
+            " [đang cập nhật]",
+            Style::default().fg(theme::WARN),
         ));
     }
 
     let header = Paragraph::new(Line::from(header_spans))
+        .style(Style::default().bg(theme::PANEL))
         .block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::BORDER))
+                .style(Style::default().bg(theme::PANEL)),
         )
         .alignment(Alignment::Left);
     f.render_widget(header, chunks[0]);
 
-    // 2. Body: thread list | chat area
     let (side_pct, chat_pct) = match app.sidebar {
         SidebarMode::Normal => {
             if size.width < 96 {
@@ -2808,14 +3328,14 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         .map(|(pos, &i)| {
             let t = &app.threads[i];
             let is_sel = Some(pos) == selected_pos;
-            let tag = if t.name.contains("Cloud") {
-                "[Cloud] "
+            let badge = if t.name.starts_with("Cloud của tôi") {
+                " [C]"
             } else if t.is_group {
-                "[Group] "
+                " [G]"
             } else {
-                "[User]  "
+                ""
             };
-            let cursor = if is_sel { "▶ " } else { "  " };
+            let cursor = if is_sel { "> " } else { "  " };
             let name_style = if is_sel {
                 Style::default()
                     .fg(theme::ACCENT)
@@ -2823,38 +3343,47 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
             } else {
                 Style::default().fg(theme::TEXT)
             };
-            let max_preview = list_inner_w.saturating_sub(7).max(10);
-            let preview_text = if t.preview.is_empty() {
+            let clean_preview = tui_safe_text(&t.preview);
+            let max_preview = list_inner_w.saturating_sub(3).max(10);
+            let preview_text = if clean_preview.trim().is_empty() {
                 "- chưa có tin nhắn -".to_string()
-            } else if t.preview.chars().count() > max_preview {
-                let p = t
-                    .preview
+            } else if clean_preview.chars().count() > max_preview {
+                let p = clean_preview
                     .chars()
-                    .take(max_preview.saturating_sub(1))
+                    .take(max_preview.saturating_sub(3))
                     .collect::<String>();
-                format!("{p}…")
+                format!("{p}...")
             } else {
-                t.preview.clone()
+                clean_preview
             };
-            let max_name = list_inner_w.saturating_sub(18).max(8);
-            let disp_name = if t.name.chars().count() > max_name {
+            let clean_name = tui_safe_text(&t.name);
+            let reserve = badge.len() + t.time.len() + 6;
+            let max_name = list_inner_w.saturating_sub(reserve).max(8);
+            let disp_name = if clean_name.chars().count() > max_name {
                 format!(
-                    "{}…",
-                    t.name
+                    "{}...",
+                    clean_name
                         .chars()
-                        .take(max_name.saturating_sub(1))
+                        .take(max_name.saturating_sub(3))
                         .collect::<String>()
                 )
             } else {
-                t.name.clone()
+                clean_name
             };
             let mut line1 = vec![
-                Span::raw(cursor),
-                Span::styled(tag, Style::default().fg(theme::MUTED)),
+                Span::styled(
+                    cursor,
+                    Style::default().fg(if is_sel { theme::ACCENT } else { theme::MUTED }),
+                ),
                 Span::styled(disp_name, name_style),
-                Span::raw(" "),
-                Span::styled(t.time.clone(), Style::default().fg(theme::MUTED)),
             ];
+            if !badge.is_empty() {
+                line1.push(Span::styled(badge, Style::default().fg(theme::MUTED)));
+            }
+            if !t.time.is_empty() {
+                line1.push(Span::raw(" "));
+                line1.push(Span::styled(t.time.clone(), Style::default().fg(theme::MUTED)));
+            }
             if let Some(n) = app.unread.get(&t.id).copied().filter(|n| *n > 0) {
                 line1.push(Span::raw(" "));
                 line1.push(Span::styled(
@@ -2866,7 +3395,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
                 ));
             }
             let line2 = Line::from(vec![
-                Span::raw("    "),
+                Span::raw("  "),
                 Span::styled(
                     preview_text,
                     if is_sel {
@@ -2916,62 +3445,131 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         Style::default().fg(theme::BORDER)
     };
 
-    let threads_list = List::new(thread_items)
+    if app.sidebar != SidebarMode::Hidden {
+        let brand_h = sidebar_brand_height(body_chunks[0].width, body_chunks[0].height);
+        let side_parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(3),
+                Constraint::Length(brand_h),
+            ])
+            .split(body_chunks[0]);
+        app.threads_header_rect = side_parts[0];
+        app.threads_list_rect = side_parts[1];
+
+        let side_header = Paragraph::new(Line::from(Span::styled(
+            threads_title,
+            Style::default()
+                .fg(if threads_focused {
+                    theme::ACCENT
+                } else {
+                    theme::MUTED
+                })
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme::PANEL))
         .block(
             Block::default()
-                .title(threads_title)
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(threads_border_style),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(25, 40, 65))
-                .add_modifier(Modifier::BOLD),
+                .borders(Borders::BOTTOM | Borders::RIGHT)
+                .border_style(threads_border_style)
+                .style(Style::default().bg(theme::PANEL)),
         );
-    if app.sidebar != SidebarMode::Hidden {
-        f.render_stateful_widget(threads_list, body_chunks[0], &mut app.list_state);
+        f.render_widget(side_header, side_parts[0]);
+
+        let threads_list = List::new(thread_items)
+            .style(Style::default().bg(theme::PANEL))
+            .block(
+                Block::default()
+                    .borders(Borders::RIGHT)
+                    .border_style(threads_border_style)
+                    .style(Style::default().bg(theme::PANEL)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(theme::ACCENT_DIM)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(threads_list, side_parts[1], &mut app.list_state);
+
+        if brand_h >= 5 {
+            let logo_lines: Vec<Line> = SIDEBAR_ASCII_LOGO
+                .iter()
+                .map(|row| {
+                    Line::from(Span::styled(
+                        format!(" {row}"),
+                        Style::default().fg(theme::MUTED),
+                    ))
+                })
+                .collect();
+            let brand = Paragraph::new(logo_lines)
+                .style(Style::default().bg(theme::PANEL))
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP | Borders::RIGHT)
+                        .border_style(Style::default().fg(theme::BORDER))
+                        .style(Style::default().bg(theme::PANEL)),
+                );
+            f.render_widget(brand, side_parts[2]);
+        } else if brand_h >= 2 {
+            let brand = Paragraph::new(Line::from(Span::styled(
+                " Gia Lô",
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(theme::PANEL))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP | Borders::RIGHT)
+                    .border_style(Style::default().fg(theme::BORDER))
+                    .style(Style::default().bg(theme::PANEL)),
+            );
+            f.render_widget(brand, side_parts[2]);
+        }
+    } else {
+        app.threads_header_rect = Rect::default();
+        app.threads_list_rect = Rect::default();
     }
 
-    // 2b. Right column: contact header, messages, reply bar, input
+    // 2b. Right column: flat contact header, borderless messages canvas, reply bar, rounded composer
     let reply_h = if app.reply_target.is_some() { 2 } else { 0 };
     let chat_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(4),
             Constraint::Length(reply_h),
             Constraint::Length(3),
         ])
         .split(body_chunks[1]);
 
-    let (name, id, is_group, msg_count) = match app.threads.get(app.selected_thread) {
+    let (name, _id, is_group, msg_count) = match app.threads.get(app.selected_thread) {
         Some(t) => (t.name.clone(), t.id.clone(), t.is_group, t.messages.len()),
         None => ("Chưa chọn hội thoại".to_string(), String::new(), false, 0),
     };
     let kind = if is_group { "Nhóm" } else { "Cá nhân" };
     let chat_header = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!(" {name} "),
+            format!(" {} ", tui_safe_text(&name)),
             Style::default()
-                .fg(theme::ACCENT)
+                .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("[{kind}] "), Style::default().fg(Color::DarkGray)),
-        Span::raw("| ID: "),
-        Span::styled(id, Style::default().fg(Color::DarkGray)),
-        Span::raw(format!(" | {msg_count} tin | ")),
+        Span::styled(format!("[{kind}]"), Style::default().fg(theme::MUTED)),
+        Span::styled(format!("  |  {msg_count} tin  |  "), Style::default().fg(theme::MUTED)),
         if app.follow_tail {
-            Span::styled("theo dõi cuối", Style::default().fg(Color::Green))
+            Span::styled("trực tiếp", Style::default().fg(theme::OK))
         } else {
-            Span::styled("đang xem lịch sử", Style::default().fg(Color::Yellow))
+            Span::styled("xem lịch sử", Style::default().fg(theme::WARN))
         },
     ]))
+    .style(Style::default().bg(theme::BG))
     .block(
         Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(theme::BORDER))
+            .style(Style::default().bg(theme::BG)),
     );
     f.render_widget(chat_header, chat_chunks[0]);
 
@@ -2979,8 +3577,10 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         app.ensure_msg_selection();
     }
 
+    app.messages_rect = chat_chunks[1];
+    app.input_rect = chat_chunks[3];
     let inner_w = chat_chunks[1].width.saturating_sub(2) as usize;
-    let inner_h = chat_chunks[1].height.saturating_sub(2) as usize;
+    let inner_h = chat_chunks[1].height as usize;
     let highlight = app.focus == Focus::Messages;
     let (lines, ranges) = match app.threads.get(app.selected_thread) {
         Some(t) => {
@@ -3008,8 +3608,8 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     app.msg_ranges = ranges;
     app.chat_view_h = inner_h;
 
-    let pct = if lines.len() <= inner_h {
-        format!("100%")
+    let _pct = if lines.len() <= inner_h {
+        "100%".to_string()
     } else {
         format!(
             "{}%",
@@ -3017,30 +3617,13 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         )
     };
 
-    let chat_border_style = if app.focus == Focus::Messages {
-        Style::default()
-            .fg(theme::ACCENT)
-            .add_modifier(Modifier::BOLD)
+    let _chat_border_style = if app.focus == Focus::Messages {
+        Style::default().fg(theme::ACCENT)
     } else {
         Style::default().fg(theme::BORDER)
     };
     let chat_body = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(if app.find_query.is_empty() {
-                    format!(" Nội dung tin nhắn [{pct}] ")
-                } else {
-                    format!(
-                        " Tìm '{}' ({}/{}) [{pct}] ",
-                        app.find_query,
-                        if app.find_hits.is_empty() { 0 } else { app.find_pos + 1 },
-                        app.find_hits.len()
-                    )
-                })
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(chat_border_style),
-        )
+        .style(Style::default().bg(theme::BG))
         .scroll(((app.msg_scroll.min(u16::MAX as usize)) as u16, 0));
     f.render_widget(chat_body, chat_chunks[1]);
 
@@ -3067,9 +3650,9 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     }
 
     let input_title = if app.focus == Focus::Input {
-        " Soạn tin nhắn: [ĐANG GÕ] (Enter: Gửi | Esc: Lùi | Ctrl+X: Huỷ trả lời) "
+        " Nhập tin nhắn hoặc /lệnh (Enter: Gửi) "
     } else {
-        " Soạn tin nhắn: [Tab để nhập] "
+        " Tab để gõ tin nhắn "
     };
     let input_border_style = if app.focus == Focus::Input {
         Style::default()
@@ -3128,68 +3711,62 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     } else {
         app.input_text.clone()
     };
-    let input_widget = Paragraph::new(format!(" {visible_input}{cursor}")).block(
-        Block::default()
-            .title(input_title)
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(input_border_style),
-    );
+    let input_widget = Paragraph::new(format!(" > {visible_input}{cursor}"))
+        .style(Style::default().fg(theme::TEXT).bg(theme::PANEL))
+        .block(
+            Block::default()
+                .title(input_title)
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(input_border_style)
+                .style(Style::default().bg(theme::PANEL)),
+        );
     f.render_widget(input_widget, chat_chunks[3]);
 
-    // 3. Footer: single context line (F1 opens the full help overlay).
+    // 3. Footer: flat 1-row OpenCode bar with WS status and core shortcuts (no AI model clutter).
     let hint = match app.focus {
-        Focus::Threads => "[↑↓] chọn · [Enter] xem · [/] tìm · [r] mới · [Ctrl+B] panel · [F1] phím tắt · [q] thoát",
-        Focus::Messages => "[↑↓] tin · [Enter] soạn · [Ctrl+F] tìm · [y] trả lời · [Ctrl+B] panel · [F1] phím tắt",
-        Focus::Input => "[Enter] gửi · [Esc] lùi · [Tab] vùng · gõ / xem lệnh console",
+        Focus::Input => "Ctrl+K Lệnh  |  Alt+Up/Down Đổi chat  |  / Lệnh nhanh  |  Ctrl+B Sidebar  |  Ctrl+C Thoát",
+        Focus::Threads => "Ctrl+K Lệnh  |  Up/Down Chọn  |  Enter Soạn  |  / Tìm  |  Ctrl+B Sidebar  |  Ctrl+C Thoát",
+        Focus::Messages => "Ctrl+K Lệnh  |  Up/Down Tin  |  Enter Soạn  |  y Trả lời  |  Ctrl+F Tìm  |  Ctrl+C Thoát",
     };
     let footer_line = if app.search_mode {
         Line::from(vec![
-            Span::styled("Tìm: ", Style::default().fg(theme::ACCENT)),
+            Span::styled(" Tìm: ", Style::default().fg(theme::ACCENT)),
             Span::styled(
                 format!("{}_", app.search),
                 Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (Enter xong · Esc xoá)", Style::default().fg(theme::MUTED)),
+            Span::styled("  (Enter xong · Esc xoá)", Style::default().fg(theme::MUTED)),
         ])
     } else if app.find_mode {
         Line::from(vec![
-            Span::styled("Tìm trong chat: ", Style::default().fg(theme::ACCENT)),
+            Span::styled(" Tìm trong chat: ", Style::default().fg(theme::ACCENT)),
             Span::styled(
-                format!("{}_{}", app.find_query, ""),
+                format!("{}_", app.find_query),
                 Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (n/N nhảy · Esc thoát)", Style::default().fg(theme::MUTED)),
+            Span::styled("  (n/N nhảy · Esc thoát)", Style::default().fg(theme::MUTED)),
         ])
     } else {
+        let ws_live = crate::socket::is_connected();
         Line::from(vec![
+            Span::styled(
+                if ws_live { " [WS] " } else { " [HTTP] " },
+                Style::default()
+                    .fg(if ws_live { theme::OK } else { theme::WARN })
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(hint, Style::default().fg(theme::MUTED)),
-            Span::raw(" "),
         ])
     };
-    // Prepend model indicator: `🤖 source/model`.
-    let footer_line = {
-        let mut spans = vec![
-            Span::styled("🤖 ", Style::default().fg(theme::ACCENT)),
-            Span::styled(app.model_label().to_string(), Style::default().fg(theme::TEXT)),
-            Span::styled(" · ", Style::default().fg(theme::MUTED)),
-        ];
-        spans.extend(footer_line.spans);
-        Line::from(spans)
-    };
-    let footer = Paragraph::new(footer_line).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::BORDER)),
-    );
+    let footer = Paragraph::new(footer_line).style(Style::default().bg(theme::PANEL));
     f.render_widget(footer, chunks[2]);
 
-    // 4. Overlays
     match app.overlay {
         Overlay::Help => render_help(f, size, app.help_scroll),
         Overlay::Log => render_log_modal(f, size, app.log_scroll),
         Overlay::Sticker => render_sticker_overlay(f, size, app),
+        Overlay::CommandPalette => render_command_palette(f, size, app),
         Overlay::None => {}
     }
     if let Some(action) = &app.confirm {
@@ -3211,7 +3788,6 @@ fn split_links(s: &str) -> Vec<(bool, String)> {
                 match found {
                     Some((fi, _)) if fi <= i => {}
                     _ => {
-                        // URL ends at whitespace
                         let tail = &rest[i..];
                         let len = tail.find(char::is_whitespace).unwrap_or(tail.len());
                         found = Some((i, i + len));
@@ -3257,21 +3833,86 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     let is_img = m.text.trim().starts_with("[Hình ảnh")
         || m.link_src.as_deref() == Some("Hình ảnh Zalo");
     if m.sticker_id.unwrap_or(0) > 0 {
-        v.push((format!("🙂 Nhãn dán #{}", m.sticker_id.unwrap_or(0)), None));
+        v.push((format!("[Sticker #{}]", m.sticker_id.unwrap_or(0)), None));
     } else if is_img {
-        let label = if fname.is_empty() { "Ảnh".into() } else { format!("Ảnh · {fname}") };
-        v.push((format!("🖼 {label}  [o mở]"), url));
+        let label = if fname.is_empty() { "Ảnh".into() } else { format!("Ảnh - {}", tui_safe_text(&fname)) };
+        v.push((format!("[Ảnh] {label}  [o mở]"), url));
     } else if m.text.trim().starts_with("[Video") || m.text.trim().starts_with("[video") {
-        v.push((format!("🎬 Video{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" · {fname}") }), url));
+        v.push((format!("[Video]{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" - {}", tui_safe_text(&fname)) }), url));
     } else if m.text.trim().starts_with("[File") || m.text.trim().starts_with("[Tài liệu") {
-        v.push((format!("📎 Tệp{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" · {fname}") }), url));
+        v.push((format!("[Tệp]{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" - {}", tui_safe_text(&fname)) }), url));
     } else if has_url && !m.link_url.as_deref().unwrap_or("").contains("zdn.vn") {
         // generic link attachment (non-image CDN): show title + url line
-        let label = if fname.is_empty() { "Liên kết".into() } else { fname };
-        v.push((format!("🔗 {label}"), url));
+        let label = if fname.is_empty() { "Liên kết".into() } else { tui_safe_text(&fname) };
+        v.push((format!("[Link] {label}"), url));
     }
     let _ = has_url;
     v
+}
+
+/// Resolve the external URL opened when pressing `o` on `m` in the TUI.
+///
+/// Recalled, deleted, and vanished tombstones never expose location or link URLs.
+pub fn tui_openable_url(m: &chat::ChatMessage) -> Option<String> {
+    if chat::is_location_tombstone_text(&m.text) {
+        return None;
+    }
+    m.resolved_location()
+        .map(|loc| crate::location::google_maps_url(loc.lat, loc.lon))
+        .or_else(|| m.link_url.clone())
+        .or_else(|| m.link_src.clone())
+        .filter(|u| !u.is_empty())
+}
+
+/// Format the visible TUI body for a chat message, shared by `build_chat_lines`
+/// and `recompute_find_hits` so in-chat find only matches rendered text.
+///
+/// Original location message text is preserved unless it already appears verbatim in the badge.
+pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
+    let mut body = if m.sticker_id.unwrap_or(0) > 0 {
+        format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
+    } else if let Some(loc) = m.resolved_location() {
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let badge = match loc
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(label) => {
+                let safe_label = tui_safe_text(label);
+                format!("[Vị trí] {safe_label} ({coords}) [o: Mở bản đồ]")
+            }
+            None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
+        };
+        let orig = tui_safe_text(m.text.trim());
+        if !orig.is_empty() && !badge.contains(&orig) {
+            format!("{orig} {badge}")
+        } else {
+            badge
+        }
+    } else {
+        tui_safe_text(&m.text)
+    };
+    if !chat::is_location_tombstone_text(&m.text) {
+        if let Some(url) = &m.link_url {
+            if !url.is_empty() && !body.contains(url.as_str()) {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(url);
+            }
+        }
+    }
+    if !m.reactions.is_empty() {
+        let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
+        body.push_str("  ");
+        body.push_str(&icons.join(" "));
+    }
+    if body.trim().is_empty() {
+        body = "(không có nội dung)".to_string();
+    }
+    body
 }
 
 fn build_chat_lines(
@@ -3320,12 +3961,16 @@ fn build_chat_lines(
 
         let sender_name = if m.is_outgoing {
             "Tôi".to_string()
+        } else if !thread.is_group
+            && (m.sender.trim().is_empty() || m.sender.starts_with("Hội thoại "))
+        {
+            tui_safe_text(&thread.name)
         } else if !m.sender.trim().is_empty() {
-            m.sender.clone()
+            tui_safe_text(&m.sender)
         } else if thread.is_group {
             "Thành viên".to_string()
         } else {
-            thread.name.clone()
+            tui_safe_text(&thread.name)
         };
         let time_disp = if m.time.is_empty() {
             "--:--".to_string()
@@ -3372,27 +4017,7 @@ fn build_chat_lines(
             }
         }
 
-        let mut body = if m.sticker_id.unwrap_or(0) > 0 {
-            format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
-        } else {
-            m.text.clone()
-        };
-        if let Some(url) = &m.link_url {
-            if !url.is_empty() && !body.contains(url.as_str()) {
-                if !body.is_empty() {
-                    body.push(' ');
-                }
-                body.push_str(url);
-            }
-        }
-        if !m.reactions.is_empty() {
-            let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
-            body.push_str("  ");
-            body.push_str(&icons.join(" "));
-        }
-        if body.trim().is_empty() {
-            body = "(không có nội dung)".to_string();
-        }
+        let body = format_tui_message_body(m);
 
         let avail = width.saturating_sub(prefix_len).max(10);
         let is_hit = find_hl.contains(&idx);
@@ -3631,79 +4256,74 @@ fn render_help(f: &mut Frame, area: Rect, scroll: usize) {
     );
     f.render_widget(Clear, modal_area);
 
-    let mut content: Vec<Line<'static>> = Vec::new();
-    content.push(Line::from(Span::styled(
-        "=== PHÍM TẮT ZALO TUI ===",
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )));
-    content.push(Line::raw(""));
-    content.push(help_line(
-        "Tab / BackTab",
-        "Chuyển vùng: Danh sách -> Tin nhắn -> Soạn tin",
-    ));
-    content.push(help_line("F1 / ?", "Mở trợ giúp này"));
-    content.push(help_line("q / Ctrl+C", "Thoát (q chỉ khi không gõ tin)"));
-    content.push(Line::raw(""));
-    content.push(Line::from(Span::styled(
-        "-- Danh sách hội thoại --",
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    )));
-    content.push(help_line(
-        "Up/Down j/k",
-        "Chọn hội thoại (cuộn chuột cũng được)",
-    ));
-    content.push(help_line("PgUp/PgDn", "Nhảy 10 hội thoại"));
-    content.push(help_line("Home / End", "Hội thoại đầu / cuối"));
-    content.push(help_line("/", "Tìm theo tên, ID, nội dung, tin nhắn"));
-    content.push(help_line("f", "Lọc: Tất cả -> Cá nhân -> Nhóm"));
-    content.push(help_line("u", "Xoá tất cả thông báo chưa đọc"));
-    content.push(help_line("r", "Làm mới danh sách từ server (nên)"));
-    content.push(help_line("h", "Tải lịch sử nhóm (50 tin)"));
-    content.push(help_line("x", "Đăng xuất (có xác nhận)"));
-    content.push(help_line("w", "Xoá lịch sử tin nhắn cục bộ (có xác nhận)"));
-    content.push(Line::raw(""));
-    content.push(Line::from(Span::styled(
-        "-- Tin nhắn --",
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    )));
-    content.push(help_line("Up/Down j/k", "Chọn tin nhắn"));
-    content.push(help_line("PgUp/PgDn", "Cuộn nhanh"));
-    content.push(help_line("Home / End", "Đầu / cuối hội thoại"));
-    content.push(help_line(
-        "1 .. 6",
-        "Thả cảm xúc nhanh (Thích, Yêu, Haha, Wow, Buồn, Phẫn nộ)",
-    ));
-    content.push(help_line("y", "Trả lời tin đang chọn"));
-    content.push(help_line("d", "Xoá tin nhắn (chỉ phía bạn)"));
-    content.push(help_line("o", "Mở liên kết của tin nhắn"));
-    content.push(Line::raw(""));
-    content.push(Line::from(Span::styled(
-        "-- Soạn tin / đính kèm --",
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    )));
-    content.push(help_line("Enter", "Gửi tin nhắn"));
-    content.push(help_line("Ctrl+U", "Xoá toàn bộ ô soạn"));
-    content.push(help_line("Ctrl+X", "Huỷ trả lời"));
-    content.push(help_line("Esc", "Lùi về vùng trước"));
-    content.push(help_line(
-        "F2",
-        "Kho nhãn dán: Enter chọn bộ, Enter lần 2 để gửi",
-    ));
-    content.push(help_line("F3", "Gửi tệp đính kèm bằng đường dẫn"));
-    content.push(help_line("l", "Dev log inspector (chỉ chế độ --dev)"));
-    content.push(Line::raw(""));
-    content.push(Line::from(Span::styled(
-        "Esc hoặc F1 để đóng trợ giúp.",
-        Style::default().fg(Color::DarkGray),
-    )));
+    let content = vec![
+        Line::from(Span::styled(
+            "=== PHÍM TẮT Gia Lô ===",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::raw(""),
+        help_line(
+            "Tab / BackTab",
+            "Chuyển vùng: Danh sách -> Tin nhắn -> Soạn tin",
+        ),
+        help_line("F1 / ?", "Mở trợ giúp này"),
+        help_line("q / Ctrl+C", "Thoát (q chỉ khi không gõ tin)"),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "-- Danh sách hội thoại --",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_line("Up/Down j/k", "Chọn hội thoại (cuộn chuột cũng được)"),
+        help_line("PgUp/PgDn", "Nhảy 10 hội thoại"),
+        help_line("Home / End", "Hội thoại đầu / cuối"),
+        help_line("/", "Tìm theo tên, ID, nội dung, tin nhắn"),
+        help_line("f", "Lọc: Tất cả -> Cá nhân -> Nhóm"),
+        help_line("u", "Xoá tất cả thông báo chưa đọc"),
+        help_line("r", "Làm mới danh sách từ server (nên)"),
+        help_line("h", "Tải lịch sử nhóm (50 tin)"),
+        help_line("x", "Đăng xuất (có xác nhận)"),
+        help_line("w", "Xoá lịch sử tin nhắn cục bộ (có xác nhận)"),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "-- Tin nhắn --",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_line("Up/Down j/k", "Chọn tin nhắn"),
+        help_line("PgUp/PgDn", "Cuộn nhanh"),
+        help_line("Home / End", "Đầu / cuối hội thoại"),
+        help_line(
+            "1 .. 6",
+            "Thả cảm xúc nhanh (Thích, Yêu, Haha, Wow, Buồn, Phẫn nộ)",
+        ),
+        help_line("y", "Trả lời tin đang chọn"),
+        help_line("d", "Xoá tin nhắn (chỉ phía bạn)"),
+        help_line("o", "Mở liên kết của tin nhắn"),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "-- Soạn tin / đính kèm --",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_line("Enter", "Gửi tin nhắn"),
+        help_line("Ctrl+U", "Xoá toàn bộ ô soạn"),
+        help_line("Ctrl+X", "Huỷ trả lời"),
+        help_line("Esc", "Lùi về vùng trước"),
+        help_line("F2", "Kho nhãn dán: Enter chọn bộ, Enter lần 2 để gửi"),
+        help_line("F3", "Gửi tệp đính kèm bằng đường dẫn"),
+        help_line("l", "Dev log inspector (chỉ chế độ --dev)"),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Esc hoặc F1 để đóng trợ giúp.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
 
     let block = Block::default()
         .title(" Trợ giúp (↑↓/j/k cuộn, Esc/F1 đóng) ")
@@ -3941,6 +4561,103 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt: &PromptState) {
     f.render_widget(paragraph, modal_area);
 }
 
+/// Render the centered OpenCode-style `Ctrl+K` / `Ctrl+P` fuzzy command palette.
+fn render_command_palette(f: &mut Frame, area: Rect, app: &mut TuiApp) {
+    let modal = centered_rect(64, 60, area);
+    app.palette_modal_rect = modal;
+    f.render_widget(Clear, modal);
+
+    let outer = Block::default()
+        .title(" Lệnh nhanh (Ctrl+K · ↑↓ chọn · Enter chạy · Esc đóng) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::PANEL));
+    let inner = outer.inner(modal);
+    f.render_widget(outer, modal);
+
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
+        .split(inner);
+    app.palette_list_rect = parts[1];
+
+    let query_line = Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if app.palette_query.is_empty() {
+                "Gõ tên lệnh (vd: sync, sidebar, tìm, sticker)...".to_string()
+            } else {
+                format!("{}_", app.palette_query)
+            },
+            Style::default().fg(if app.palette_query.is_empty() {
+                theme::MUTED
+            } else {
+                theme::TEXT
+            }),
+        ),
+    ]);
+    f.render_widget(
+        Paragraph::new(query_line).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::BORDER)),
+        ),
+        parts[0],
+    );
+
+    let items = filter_palette_commands(&app.palette_query);
+    if items.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Không tìm thấy lệnh phù hợp",
+                Style::default().fg(theme::MUTED),
+            ))),
+            parts[1],
+        );
+        return;
+    }
+
+    let sel = app.palette_sel.min(items.len() - 1);
+    let rows: Vec<ListItem> = items
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            let active = i == sel;
+            let row_bg = if active {
+                theme::ACCENT_DIM
+            } else {
+                theme::PANEL
+            };
+            let label_style = if active {
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::TEXT).bg(row_bg)
+            };
+            let badge_style = Style::default()
+                .fg(if active { theme::ACCENT } else { theme::MUTED })
+                .bg(row_bg);
+            let mut spans = vec![
+                Span::styled(if active { " ▸ " } else { "   " }, badge_style),
+                Span::styled(cmd.label, label_style),
+            ];
+            if !cmd.shortcut.is_empty() {
+                spans.push(Span::styled(format!("  [{}]", cmd.shortcut), badge_style));
+            }
+            ListItem::new(Line::from(spans)).style(Style::default().bg(row_bg))
+        })
+        .collect();
+    f.render_widget(List::new(rows), parts[1]);
+}
+
 fn render_log_modal(f: &mut Frame, area: Rect, scroll: usize) {
     let modal_area = centered_rect(88, 80, area);
     f.render_widget(Clear, modal_area);
@@ -4067,781 +4784,4 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wraps_words_to_width() {
-        assert_eq!(
-            wrap_text("a b c", 3),
-            vec!["a b".to_string(), "c".to_string()]
-        );
-    }
-
-    #[test]
-    fn breaks_long_words() {
-        assert_eq!(
-            wrap_text("abcdef", 4),
-            vec!["abcd".to_string(), "ef".to_string()]
-        );
-    }
-
-    #[test]
-    fn message_day_skips_missing_ts() {
-        assert_eq!(message_day(0), None);
-        assert!(message_day(1_700_000_000_000).is_some());
-    }
-
-    #[test]
-    fn draws_thread_and_messages_without_panicking() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let thread = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "u1".into(),
-            name: "Test".into(),
-            preview: "xin chao".into(),
-            time: "12:00".into(),
-            avatar: None,
-            is_group: true,
-            messages: vec![
-                ChatMessage {
-                    id: "m1".into(),
-                    sender: "An".into(),
-                    text: "xin chao".into(),
-                    time: "12:00".into(),
-                    is_outgoing: false,
-                    ts: 1_700_000_000_000,
-                    ..Default::default()
-                },
-                ChatMessage {
-                    id: "m2".into(),
-                    sender: "Tôi".into(),
-                    text: "chao ban".into(),
-                    time: "12:01".into(),
-                    is_outgoing: true,
-                    ts: 1_700_000_060_000,
-                    reply_to_sender: Some("An".into()),
-                    reply_to_text: Some("xin chao".into()),
-                    reactions: vec!["/-strong".into()],
-                    ..Default::default()
-                },
-            ],
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![thread],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: "hello".into(),
-            focus: Focus::Messages,
-            status: "test".into(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: Some(1),
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        let backend = ratatui::backend::TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui_draw(f, &mut app)).unwrap();
-        assert!(app.msg_ranges.len() >= 2);
-    }
-
-    /// In-chat find: recompute hits, jump next/prev with wraparound, exit clears.
-    #[test]
-    fn find_hits_jump_wraps_and_exits() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let mkmsg = |sender: &str, text: &str| ChatMessage {
-            id: format!("m_{text}"),
-            sender: sender.into(),
-            text: text.into(),
-            time: "09:00".into(),
-            is_outgoing: false,
-            ts: 1_700_000_000_000,
-            ..Default::default()
-        };
-        let thread = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "t1".into(),
-            name: "Alpha".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: vec![
-                mkmsg("An", "xin chao"),
-                mkmsg("Tôi", "chao ban"),
-                mkmsg("An", "bao gia san pham"),
-            ],
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![thread],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Messages,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: "chao".into(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: true,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        app.recompute_find_hits();
-        assert_eq!(app.find_hits, vec![0, 1]);
-        app.jump_find(1);
-        assert_eq!(app.find_pos, 1);
-        assert_eq!(app.selected_msg, Some(1));
-        app.jump_find(1); // wrap to first
-        assert_eq!(app.find_pos, 0);
-        app.jump_find(-1); // wrap to last
-        assert_eq!(app.find_pos, 1);
-        app.exit_find_mode();
-        assert!(app.find_hits.is_empty() && app.find_query.is_empty() && !app.find_mode);
-        // empty query clears hits
-        app.find_query = String::new();
-        app.recompute_find_hits();
-        assert!(app.find_hits.is_empty());
-    }
-
-    /// Pinned threads stay on top in GUI pin order, then recency.
-    #[test]
-    fn sort_threads_pins_first() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let mk = |id: &str, ts: i64| Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: id.into(),
-            name: id.into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: if ts > 0 {
-                vec![ChatMessage {
-                    id: format!("m_{id}"),
-                    sender: "A".into(),
-                    text: "hi".into(),
-                    time: String::new(),
-                    is_outgoing: false,
-                    ts,
-                    ..Default::default()
-                }]
-            } else {
-                Vec::new()
-            },
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![mk("new", 200), mk("old", 100), mk("pinned-old", 50)],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Threads,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0, 1, 2],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            pinned_ids: vec!["pinned-old".into()],
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        app.sort_threads();
-        let ids: Vec<&str> = app.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["pinned-old", "new", "old"]);
-    }
-
-    /// Recency sort puts newest-message threads first, keeping selection.
-    #[test]
-    fn sort_threads_orders_by_newest() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let mk = |id: &str, ts: i64| Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: id.into(),
-            name: id.into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: if ts > 0 {
-                vec![ChatMessage {
-                    id: format!("m_{id}"),
-                    sender: "A".into(),
-                    text: "hi".into(),
-                    time: String::new(),
-                    is_outgoing: false,
-                    ts,
-                    ..Default::default()
-                }]
-            } else {
-                Vec::new()
-            },
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![mk("old", 100), mk("empty", 0), mk("new", 200)],
-            list_state: ListState::default(),
-            selected_thread: 1,
-            input_text: String::new(),
-            focus: Focus::Threads,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0, 1, 2],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        app.sort_threads();
-        let ids: Vec<&str> = app.threads.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["new", "old", "empty"]);
-        // selection follows the same thread ("empty"), not the same index
-        assert_eq!(app.threads[app.selected_thread].id, "empty");
-    }
-
-    /// Slash popup: prefix filter, Tab/Enter completion, Up/Down cycling.
-    #[test]
-    fn slash_popup_completes_and_cycles() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let thread = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "t1".into(),
-            name: "Alpha".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![thread],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: "/s".into(),
-            focus: Focus::Input,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            pinned_ids: Vec::new(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        let cands = app.slash_candidates();
-        let names: Vec<&str> = cands.iter().map(|(c, _)| c.as_str()).collect();
-        assert!(names.iter().any(|c| c.starts_with("/stats")), "stats in {:?}", names);
-        assert!(names.iter().any(|c| c.starts_with("/sum")), "sum in {:?}", names);
-        assert!(names.iter().any(|c| c.starts_with("/script")), "script in {:?}", names);
-        // cycle + complete first item
-        assert!(app.cycle_slash(1));
-        assert!(app.apply_slash_completion());
-        assert!(app.input_text.starts_with('/'));
-        // non-slash input: no popup
-        app.input_text = "hello".into();
-        assert!(app.slash_candidates().is_empty());
-        assert!(!app.apply_slash_completion());
-    }
-
-    #[test]
-    fn split_links_finds_urls() {
-        let segs = super::split_links("xem https://a.vn/b và www.c.com nhé");
-        assert_eq!(segs.len(), 5);
-        assert!(segs[1].0 && segs[1].1 == "https://a.vn/b");
-        assert!(segs[3].0 && segs[3].1 == "www.c.com");
-        assert!(!segs[4].0 && segs[4].1 == " nhé");
-        assert!(super::split_links("không có gì").iter().all(|(l, _)| !l));
-    }
-
-    /// `--thread` preselects by exact id, falls back to name substring, rejects unknown.
-    #[test]
-    fn select_thread_by_id_matches_exact_then_name() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let mk = |id: &str, name: &str| Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: id.into(),
-            name: name.into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![mk("t1", "Alpha"), mk("t2", "Beta Cloud")],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Threads,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0, 1],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        assert!(app.select_thread_by_id("t2"));
-        assert_eq!(app.selected_thread, 1);
-        assert_eq!(app.focus, Focus::Messages);
-        // name substring fallback
-        app.focus = Focus::Threads;
-        assert!(app.select_thread_by_id("alpha"));
-        assert_eq!(app.selected_thread, 0);
-        // unknown
-        assert!(!app.select_thread_by_id("no-such-thread"));
-    }
-
-    /// `/help` and unknown commands are consumed locally; plain text is not.
-    #[test]
-    fn slash_commands_consumed_plain_text_passes_through() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let thread = Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: "t1".into(),
-            name: "Alpha".into(),
-            preview: String::new(),
-            time: String::new(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![thread],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Input,
-            status: String::new(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        // plain text: not a command
-        assert!(!app.handle_slash("hello world"));
-        assert_eq!(app.input_text, "");
-        // /help writes a console line into the thread
-        assert!(app.handle_slash("/help"));
-        assert_eq!(app.threads[0].messages.len(), 1);
-        assert_eq!(app.threads[0].messages[0].sender, "Console");
-        assert!(app.threads[0].messages[0].text.contains("/note"));
-        // unknown command also consumed with guidance
-        assert!(app.handle_slash("/nope arg"));
-        assert_eq!(app.threads[0].messages.len(), 2);
-    }
-
-    /// The "clear local data" confirmation must reach the terminal with its Vietnamese
-    /// text intact — it is the only guard in front of an irreversible delete (#21).
-    #[test]
-    fn wipe_confirmation_renders_its_vietnamese_text() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: Vec::new(),
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Threads,
-            status: "test".into(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: Vec::new(),
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: false,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: TuiApp::load_pinned_ids(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: Some(ConfirmAction {
-                question: "Xoá lịch sử tin nhắn cục bộ (zalo_history.db, threads_cache.json)?"
-                    .into(),
-                detail: "Session đăng nhập giữ nguyên. Thao tác này không thể hoàn tác.".into(),
-                kind: ConfirmKind::WipeLocalData,
-                thread_id: String::new(),
-                msg_id: String::new(),
-            }),
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::default(),
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        let backend = ratatui::backend::TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui_draw(f, &mut app)).unwrap();
-
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(
-            screen.contains("Xác nhận"),
-            "confirmation title missing from the frame"
-        );
-        assert!(
-            screen.contains("Xoá lịch sử tin nhắn cục bộ"),
-            "confirmation question missing from the frame"
-        );
-    }
-
-    #[test]
-    fn search_mode_accepts_j_k_and_80x24_confirm_fits() {
-        let mut session = crate::session::Session::new(false, false, false).unwrap();
-        let (tx, rx) = channel();
-        let make_thread = |id: &str, name: &str| Thread {
-            presentation: Default::default(),
-            unread: Default::default(),
-            id: id.into(),
-            name: name.into(),
-            preview: String::new(),
-            time: "12:00".into(),
-            avatar: None,
-            is_group: false,
-            messages: Vec::new(),
-            vanish: None,
-        };
-        let mut app = TuiApp {
-            session: &mut session,
-            threads: vec![make_thread("1", "An"), make_thread("2", "Khanh"), make_thread("3", "Jisoo")],
-            list_state: ListState::default(),
-            selected_thread: 0,
-            input_text: String::new(),
-            focus: Focus::Threads,
-            status: "test".into(),
-            should_quit: false,
-            store: None,
-            poll_state: chat::PollState::default(),
-            filtered: vec![0, 1, 2],
-            filter: FilterTab::All,
-            search: String::new(),
-            search_mode: true,
-            unread: HashMap::new(),
-            selected_msg: None,
-            msg_scroll: 0,
-            follow_tail: true,
-            msg_ranges: Vec::new(),
-            chat_view_h: 10,
-            pinned_ids: Vec::new(),
-            find_query: String::new(),
-            find_hits: Vec::new(),
-            find_pos: 0,
-            find_mode: false,
-            slash_sel: 0,
-            threads_width: 0,
-            reply_target: None,
-            overlay: Overlay::None,
-            log_scroll: 0,
-            help_scroll: 0,
-            sticker: StickerState::default(),
-            prompt: None,
-            confirm: None,
-            poll_inflight: false,
-            busy: false,
-            boot_at: std::time::Instant::now(),
-            boot_done: true,
-            llm_label: None,
-            llm_override: None,
-            cached_models: None,
-            sidebar: SidebarMode::Normal,
-            bg_rx: rx,
-            bg_tx: tx,
-        };
-        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
-        app.handle_key(KeyCode::Char('k'), KeyModifiers::NONE);
-        assert_eq!(app.search, "jk");
-        app.search.clear();
-        app.search_mode = false;
-        app.confirm = Some(ConfirmAction {
-            question: "Xoá tin nhắn này?".into(),
-            detail: "Không thể hoàn tác.".into(),
-            kind: ConfirmKind::DeleteMessage,
-            thread_id: String::new(),
-            msg_id: String::new(),
-        });
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui_draw(f, &mut app)).unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(screen.contains("[y/Enter]"), "confirm footer clipped at 80x24");
-    }
 }

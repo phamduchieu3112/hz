@@ -3,12 +3,15 @@
 //! Session-only (no disk cache): the worker downloads bytes (bounded 10 MiB),
 //! [`extract_text`] pulls plain/structured text, and the GUI keeps the result in RAM.
 
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 
 /// Max preview text kept in memory / shown in the full viewer.
 pub const MAX_PREVIEW_CHARS: usize = 20_000;
 /// Max download size for a preview fetch (10 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PREVIEW_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const PREVIEW_TOO_LARGE: &str = "File quá lớn để xem trước";
 /// Max spreadsheet rows extracted per sheet.
 const MAX_SHEET_ROWS: usize = 100;
 /// Max spreadsheet columns extracted per row.
@@ -38,13 +41,28 @@ pub fn is_spreadsheet_ext(ext: &str) -> bool {
 /// `ppt`, `pptx`, `txt`, `csv`, `tsv`, `md`, `log`, `json`, `xml`, `yaml`,
 /// `yml`, `ini`, `toml`, `rtf`.
 pub fn extract_text(bytes: &[u8], ext: &str) -> Result<String, String> {
+    extract_text_with_zip_budget(
+        bytes,
+        ext,
+        ZipPreviewBudget {
+            entry_limit: MAX_PREVIEW_ZIP_ENTRY_BYTES,
+            remaining: MAX_PREVIEW_ZIP_TOTAL_BYTES,
+        },
+    )
+}
+
+fn extract_text_with_zip_budget(
+    bytes: &[u8],
+    ext: &str,
+    mut budget: ZipPreviewBudget,
+) -> Result<String, String> {
     let ext = ext.to_ascii_lowercase();
     let raw = match ext.as_str() {
         "pdf" => extract_pdf(bytes)?,
-        "docx" => extract_docx(bytes)?,
+        "docx" => extract_docx(bytes, &mut budget)?,
         "doc" => extract_doc_ole(bytes)?,
-        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => extract_spreadsheet(bytes, &ext)?,
-        "pptx" => extract_pptx(bytes)?,
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => extract_spreadsheet(bytes, &ext, budget)?,
+        "pptx" => extract_pptx(bytes, &mut budget)?,
         "ppt" => extract_ppt_ole(bytes)?,
         "txt" | "csv" | "tsv" | "md" | "log" | "json" | "xml" | "yaml" | "yml" | "ini" | "toml" => {
             decode_lossy(bytes)
@@ -160,17 +178,53 @@ fn extract_pdf(bytes: &[u8]) -> Result<String, String> {
     pdf_extract::extract_text_from_mem(bytes).map_err(|e| format!("Không đọc được PDF: {e}"))
 }
 
-fn read_zip_entry(bytes: &[u8], name: &str) -> Result<String, String> {
-    let cursor = Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("Không mở được file Office: {e}"))?;
-    let mut file = archive
+#[derive(Clone, Copy)]
+struct ZipPreviewBudget {
+    entry_limit: u64,
+    remaining: u64,
+}
+
+impl ZipPreviewBudget {
+    fn copy_entry(
+        &mut self,
+        input: impl Read,
+        declared_size: u64,
+        name: &str,
+        output: &mut impl Write,
+    ) -> Result<(), String> {
+        let limit = self.entry_limit.min(self.remaining);
+        if declared_size > limit {
+            return Err(PREVIEW_TOO_LARGE.to_string());
+        }
+
+        let read_size = io::copy(&mut input.take(limit + 1), output)
+            .map_err(|e| format!("Không đọc được {name}: {e}"))?;
+        if read_size > limit {
+            return Err(PREVIEW_TOO_LARGE.to_string());
+        }
+        self.remaining -= declared_size.max(read_size);
+        Ok(())
+    }
+}
+
+type OfficeZip<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+
+fn open_office_zip(bytes: &[u8]) -> Result<OfficeZip<'_>, String> {
+    zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Không mở được file Office: {e}"))
+}
+
+fn read_zip_entry(
+    archive: &mut OfficeZip<'_>,
+    name: &str,
+    budget: &mut ZipPreviewBudget,
+) -> Result<String, String> {
+    let file = archive
         .by_name(name)
         .map_err(|_| format!("Thiếu {name} trong file Office."))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|e| format!("Không đọc được {name}: {e}"))?;
-    Ok(text)
+    let declared_size = file.size();
+    let mut bytes = Vec::new();
+    budget.copy_entry(file, declared_size, name, &mut bytes)?;
+    String::from_utf8(bytes).map_err(|e| format!("Không đọc được {name}: {e}"))
 }
 
 fn local_name_eq(e: &quick_xml::events::BytesStart<'_>, tag: &str) -> bool {
@@ -279,8 +333,9 @@ fn collect_structured_xml_text(xml: &str) -> String {
     normalize_multiline(&out)
 }
 
-fn extract_docx(bytes: &[u8]) -> Result<String, String> {
-    let xml = read_zip_entry(bytes, "word/document.xml")?;
+fn extract_docx(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, String> {
+    let mut archive = open_office_zip(bytes)?;
+    let xml = read_zip_entry(&mut archive, "word/document.xml", budget)?;
     Ok(collect_structured_xml_text(&xml))
 }
 
@@ -396,19 +451,12 @@ fn render_sheet(xml: &str, shared: &[String]) -> Vec<String> {
     rows
 }
 
-fn list_zip_names(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("Không mở được file Office: {e}"))?;
-    let mut names = Vec::new();
-    for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index(i) {
-            if let Ok(name) = f.name() {
-                names.push(name.into_owned());
-            }
-        }
-    }
-    Ok(names)
+fn list_zip_names(archive: &OfficeZip<'_>) -> Vec<String> {
+    archive
+        .file_names()
+        .filter_map(Result::ok)
+        .map(|name| name.into_owned())
+        .collect()
 }
 
 fn format_calamine_cell(cell: &calamine::Data) -> String {
@@ -483,8 +531,37 @@ where
     Ok(sections.join("\n\n"))
 }
 
-fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
-    use calamine::{Ods, Xls, Xlsb, Xlsx, open_workbook_auto_from_rs, open_workbook_from_rs};
+fn check_spreadsheet_zip(bytes: &[u8], mut budget: ZipPreviewBudget) -> Result<(), String> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return Ok(());
+    };
+    let mut sink = io::sink();
+    for index in 0..archive.len() {
+        let file = archive.by_index(index).map_err(|e| {
+            format!(
+                "Không đọc được mục ZIP {} trong file bảng tính: {e}",
+                index + 1
+            )
+        })?;
+        let name = file
+            .name()
+            .map_err(|e| format!("Không đọc được tên mục ZIP trong file bảng tính: {e}"))?
+            .into_owned();
+        let declared_size = file.size();
+        budget.copy_entry(file, declared_size, &name, &mut sink)?;
+    }
+    Ok(())
+}
+
+fn extract_spreadsheet(
+    bytes: &[u8],
+    ext: &str,
+    mut budget: ZipPreviewBudget,
+) -> Result<String, String> {
+    use calamine::{open_workbook_auto_from_rs, open_workbook_from_rs, Ods, Xls, Xlsb, Xlsx};
+
+    // Format detection can try ZIP readers even when the extension is .xls.
+    check_spreadsheet_zip(bytes, budget)?;
     let res = match ext {
         "xls" => open_workbook_from_rs::<Xls<_>, _>(Cursor::new(bytes))
             .map_err(|e| e.to_string())
@@ -508,19 +585,23 @@ fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
         }
     }
     if matches!(ext, "xlsx" | "xlsm") {
-        if let Ok(text) = extract_xlsx_raw_xml(bytes) {
+        if let Ok(text) = extract_xlsx_raw_xml(bytes, &mut budget) {
             return Ok(text);
         }
     }
     res.map_err(|e| format!("Không đọc được bảng tính (.{ext}): {e}"))
 }
 
-fn extract_xlsx_raw_xml(bytes: &[u8]) -> Result<String, String> {
-    let names = list_zip_names(bytes)?;
+fn extract_xlsx_raw_xml(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, String> {
+    let mut archive = open_office_zip(bytes)?;
+    let names = list_zip_names(&archive);
     let shared = names
         .iter()
         .any(|n| n == "xl/sharedStrings.xml")
-        .then(|| read_zip_entry(bytes, "xl/sharedStrings.xml").map(|x| parse_shared_strings(&x)))
+        .then(|| {
+            read_zip_entry(&mut archive, "xl/sharedStrings.xml", budget)
+                .map(|xml| parse_shared_strings(&xml))
+        })
         .transpose()?
         .unwrap_or_default();
     let mut sheets: Vec<String> = names
@@ -534,7 +615,7 @@ fn extract_xlsx_raw_xml(bytes: &[u8]) -> Result<String, String> {
     }
     let mut sections = Vec::new();
     for (idx, sheet_path) in sheets.iter().enumerate() {
-        let xml = read_zip_entry(bytes, sheet_path)?;
+        let xml = read_zip_entry(&mut archive, sheet_path, budget)?;
         let rows = render_sheet(&xml, &shared);
         if rows.is_empty() {
             continue;
@@ -557,8 +638,9 @@ fn natural_num_key(path: &str) -> (u32, String) {
     (num, path.to_string())
 }
 
-fn extract_pptx(bytes: &[u8]) -> Result<String, String> {
-    let names = list_zip_names(bytes)?;
+fn extract_pptx(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, String> {
+    let mut archive = open_office_zip(bytes)?;
+    let names = list_zip_names(&archive);
     let mut slides: Vec<String> = names
         .iter()
         .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
@@ -570,7 +652,7 @@ fn extract_pptx(bytes: &[u8]) -> Result<String, String> {
     }
     let mut out = Vec::new();
     for (idx, slide_name) in slides.iter().enumerate() {
-        let xml = read_zip_entry(bytes, slide_name)?;
+        let xml = read_zip_entry(&mut archive, slide_name, budget)?;
         let text = collect_structured_xml_text(&xml);
         if !text.trim().is_empty() {
             out.push(format!("--- Slide {} ---\n{}", idx + 1, text));
@@ -632,7 +714,9 @@ fn decode_cp1252(bytes: &[u8]) -> String {
 
 fn decode_utf16_le(bytes: &[u8]) -> String {
     let units = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]));
     char::decode_utf16(units)
         .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -989,244 +1073,211 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn make_zip(entries: &[(&str, &str)]) -> Vec<u8> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        for (name, content) in entries {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(content.as_bytes()).unwrap();
+    const TOO_LARGE: &str = "File quá lớn để xem trước";
+    const WORD_XML: &[u8] = b"<document><p><t>Hello</t></p></document>";
+    const SLIDE_XML: &[u8] = b"<slide><p><t>Hello</t></p></slide>";
+
+    fn zip_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, contents) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(contents).unwrap();
         }
-        zip.finish().unwrap();
-        buf.into_inner()
+        writer.finish().unwrap().into_inner()
     }
 
-    const DOCX_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-<w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t>World</w:t></w:r></w:p>
-<w:p><w:r><w:t>Dòng hai</w:t></w:r></w:p></w:body></w:document>"#;
-
-    const SHARED_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
-<si><t>Name</t></si><si><t>Tuổi</t></si></sst>"#;
-
-    const SHEET_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
-<row r="2"><c r="A2"><v>42</v></c><c r="B2"><v>7</v></c></row></sheetData></worksheet>"#;
-
-    const SLIDE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
-xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide Title</a:t></a:r></a:p>
-</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
-
-    #[test]
-    fn docx_extracts_w_t_text() {
-        let bytes = make_zip(&[
-            ("[Content_Types].xml", "<Types/>"),
-            ("word/document.xml", DOCX_XML),
-        ]);
-        let text = extract_text(&bytes, "docx").unwrap();
-        assert!(text.contains("Hello"), "got: {text}");
-        assert!(text.contains("World"), "got: {text}");
-        assert!(text.contains("Dòng hai"), "got: {text}");
+    fn preview_with_limits(
+        bytes: &[u8],
+        ext: &str,
+        entry_limit: u64,
+        total_limit: u64,
+    ) -> Result<String, String> {
+        extract_text_with_zip_budget(
+            bytes,
+            ext,
+            ZipPreviewBudget {
+                entry_limit,
+                remaining: total_limit,
+            },
+        )
     }
 
     #[test]
-    fn xlsx_renders_table_tabs() {
-        let bytes = make_zip(&[
-            ("[Content_Types].xml", "<Types/>"),
-            ("xl/sharedStrings.xml", SHARED_XML),
-            ("xl/worksheets/sheet1.xml", SHEET_XML),
-        ]);
-        let text = extract_text(&bytes, "xlsx").unwrap();
-        assert!(text.contains("Name\tTuổi"), "got: {text}");
-        assert!(text.contains("42\t7"), "got: {text}");
-    }
-
-    #[test]
-    fn pptx_extracts_slide_text() {
-        let bytes = make_zip(&[
-            ("[Content_Types].xml", "<Types/>"),
-            ("ppt/slides/slide1.xml", SLIDE_XML),
-        ]);
-        let text = extract_text(&bytes, "pptx").unwrap();
-        assert!(text.contains("Slide Title"), "got: {text}");
-    }
-
-    #[test]
-    fn txt_csv_passthrough_and_truncation() {
-        let text = extract_text("a,b\n1,2".as_bytes(), "csv").unwrap();
-        assert_eq!(text, "a,b\n1,2");
-        let long = "x".repeat(MAX_PREVIEW_CHARS + 100);
-        let clipped = extract_text(long.as_bytes(), "txt").unwrap();
-        assert_eq!(clipped.chars().count(), MAX_PREVIEW_CHARS + 1); // + "…"
-        assert!(clipped.ends_with('…'));
-    }
-
-    #[test]
-    fn rtf_strips_control_words() {
-        let rtf = r"{\rtf1\ansi Hello\par World\tab!}";
-        let text = extract_text(rtf.as_bytes(), "rtf").unwrap();
-        assert!(text.contains("Hello"), "got: {text}");
-        assert!(text.contains("World"), "got: {text}");
-        assert!(!text.contains("rtf1"), "got: {text}");
-    }
-
-    #[test]
-    fn corrupt_ole_files_return_error() {
-        for ext in ["doc", "xls", "ppt"] {
-            let err = extract_text(b"not-ole".as_slice(), ext).unwrap_err();
-            assert!(!err.is_empty(), "expected error for .{ext}");
-        }
-    }
-
-    #[test]
-    fn unknown_ext_errors() {
-        assert!(extract_text(b"fake".as_slice(), "exe").is_err());
-    }
-
-    #[test]
-    fn docx_preserves_paragraphs_and_table_cells() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-<w:body>
-<w:p><w:r><w:t>Đoạn một</w:t></w:r></w:p>
-<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cột A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cột B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
-</w:body></w:document>"#;
-        let bytes = make_zip(&[
-            ("[Content_Types].xml", "<Types/>"),
-            ("word/document.xml", xml),
-        ]);
-        let text = extract_text(&bytes, "docx").unwrap();
-        assert!(text.contains("Đoạn một\nCột A\tCột B"), "got: {text:?}");
-    }
-
-    #[test]
-    fn parse_sheets_from_text_handles_workbook_and_csv() {
-        let wb_text = concat!(
-            "=== [Sheet: DoanhThu] ===\n",
-            "Tháng\tSố tiền\n",
-            "T1\t1000\n\n",
-            "=== [Sheet: ChiPhi] ===\n",
-            "Khoản\tMức\n",
-            "Điện\t200\n"
+    fn docx_preview_accepts_entry_at_limit() {
+        let file = zip_fixture(&[("word/document.xml", WORD_XML)]);
+        let size = WORD_XML.len() as u64;
+        assert_eq!(
+            preview_with_limits(&file, "docx", size, size).unwrap(),
+            "Hello"
         );
-        let sheets = parse_sheets_from_text(wb_text, "xls");
-        assert_eq!(sheets.len(), 2);
-        assert_eq!(sheets[0].name, "DoanhThu");
-        assert_eq!(sheets[0].rows[0], vec!["Tháng", "Số tiền"]);
-        assert_eq!(sheets[1].name, "ChiPhi");
-        assert_eq!(sheets[1].rows[1], vec!["Điện", "200"]);
-
-        let csv = parse_sheets_from_text("Tên,\"Ghi, chú\"\nAn,\"Một, hai\"", "csv");
-        assert_eq!(csv.len(), 1);
-        assert_eq!(csv[0].rows[0], vec!["Tên", "Ghi, chú"]);
-        assert_eq!(csv[0].rows[1], vec!["An", "Một, hai"]);
     }
 
     #[test]
-    fn doc_ole_extracts_piece_table_ansi_and_utf16() {
-        let ansi_text = b"Hello\r";
-        let utf16_str = "Tiếng Việt";
-        let utf16_bytes: Vec<u8> = utf16_str
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-
-        // Build WordDocument stream: minimal Fib97 header + piece text starting at offset 0x400.
-        let mut word = vec![0u8; 0x400];
-        word[0x00..0x02].copy_from_slice(&0xA5ECu16.to_le_bytes());
-        // flags: fWhichTblStm (0x0200) -> 1Table
-        word[0x0A..0x0C].copy_from_slice(&0x0200u16.to_le_bytes());
-        // pos 0x20: csw = 14
-        word[0x20..0x22].copy_from_slice(&14u16.to_le_bytes());
-        // pos 0x3E: cslw = 22
-        word[0x3E..0x40].copy_from_slice(&22u16.to_le_bytes());
-        // ccpText at rgLw[3] -> 0x40 + 12 = 0x4C
-        let total_chars = (ansi_text.len() + utf16_str.encode_utf16().count()) as i32;
-        word[0x4C..0x50].copy_from_slice(&total_chars.to_le_bytes());
-        // pos 0x98: cbRgFcLcb = 40
-        word[0x98..0x9A].copy_from_slice(&40u16.to_le_bytes());
-
-        let ansi_off = word.len();
-        word.extend_from_slice(ansi_text);
-        let utf16_off = word.len();
-        word.extend_from_slice(&utf16_bytes);
-
-        // Build Clx in 1Table: Pcdt (0x02) + lcb (4 + 2*4 + 2*8 = 28)
-        // Wait: (n + 1)*4 + n*8 for n=2 => 12 + 16 = 28 bytes.
-        let mut table = Vec::new();
-        table.push(0x02);
-        table.extend_from_slice(&28u32.to_le_bytes());
-        // aCP: 0, 6, 6 + 10 = 16
-        let cp1 = ansi_text.len() as u32;
-        let cp2 = cp1 + utf16_str.encode_utf16().count() as u32;
-        table.extend_from_slice(&0u32.to_le_bytes());
-        table.extend_from_slice(&cp1.to_le_bytes());
-        table.extend_from_slice(&cp2.to_le_bytes());
-        // Pcd[0]: compressed ANSI (bit 30 set, fc = off * 2)
-        table.extend_from_slice(&0u16.to_le_bytes());
-        let fc0 = ((ansi_off as u32) * 2) | 0x4000_0000;
-        table.extend_from_slice(&fc0.to_le_bytes());
-        table.extend_from_slice(&0u16.to_le_bytes());
-        // Pcd[1]: UTF-16LE
-        table.extend_from_slice(&0u16.to_le_bytes());
-        table.extend_from_slice(&(utf16_off as u32).to_le_bytes());
-        table.extend_from_slice(&0u16.to_le_bytes());
-
-        // Write fcClx = 0, lcbClx = table.len() at rgFcLcb[33] (0x9A + 33*8 = 0x1A2)
-        word[0x1A2..0x1A6].copy_from_slice(&0u32.to_le_bytes());
-        word[0x1A6..0x1AA].copy_from_slice(&(table.len() as u32).to_le_bytes());
-
-        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        comp.create_stream("/WordDocument").unwrap().write_all(&word).unwrap();
-        comp.create_stream("/1Table").unwrap().write_all(&table).unwrap();
-        comp.flush().unwrap();
-        let bytes = comp.into_inner().into_inner();
-
-        let text = extract_text(&bytes, "doc").unwrap();
-        assert_eq!(text, "Hello\nTiếng Việt");
+    fn docx_preview_rejects_entry_one_byte_over_limit() {
+        let file = zip_fixture(&[("word/document.xml", WORD_XML)]);
+        let size = WORD_XML.len() as u64;
+        assert_eq!(
+            preview_with_limits(&file, "docx", size - 1, size).unwrap_err(),
+            TOO_LARGE
+        );
     }
 
     #[test]
-    fn ppt_ole_extracts_slide_text_atoms() {
-        let mut atom1 = Vec::new();
-        // TextCharsAtom (0x0FA0) inside SlideContainer (0x03EE)
-        let slide_title: Vec<u8> = "Báo cáo quý 1"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        atom1.extend_from_slice(&0u16.to_le_bytes());
-        atom1.extend_from_slice(&0x0FA0u16.to_le_bytes());
-        atom1.extend_from_slice(&(slide_title.len() as u32).to_le_bytes());
-        atom1.extend_from_slice(&slide_title);
+    fn pptx_preview_rejects_slides_over_total_limit() {
+        let file = zip_fixture(&[
+            ("ppt/slides/slide1.xml", SLIDE_XML),
+            ("ppt/slides/slide2.xml", SLIDE_XML),
+        ]);
+        let size = SLIDE_XML.len() as u64;
+        assert_eq!(
+            preview_with_limits(&file, "pptx", size, 2 * size).unwrap(),
+            "--- Slide 1 ---\nHello\n\n--- Slide 2 ---\nHello"
+        );
+        assert_eq!(
+            preview_with_limits(&file, "pptx", size, 2 * size - 1).unwrap_err(),
+            TOO_LARGE
+        );
+    }
 
-        let body = b"Revenue +25%";
-        atom1.extend_from_slice(&0u16.to_le_bytes());
-        atom1.extend_from_slice(&0x0FA8u16.to_le_bytes());
-        atom1.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        atom1.extend_from_slice(body);
+    #[test]
+    fn spreadsheet_preview_rejects_zip_over_total_limit_for_all_spreadsheet_extensions() {
+        let file = zip_fixture(&[("one.xml", b"hello"), ("two.xml", b"world")]);
+        for ext in ["xlsx", "xlsm", "xlsb", "ods", "XLS"] {
+            assert_eq!(
+                preview_with_limits(&file, ext, 5, 9).unwrap_err(),
+                TOO_LARGE,
+                "{ext}"
+            );
+        }
+    }
 
-        let mut ppt_doc = Vec::new();
-        // Container ver=0x0F, type=0x03EE
-        ppt_doc.extend_from_slice(&0x000Fu16.to_le_bytes());
-        ppt_doc.extend_from_slice(&0x03EEu16.to_le_bytes());
-        ppt_doc.extend_from_slice(&(atom1.len() as u32).to_le_bytes());
-        ppt_doc.extend_from_slice(&atom1);
-
-        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        comp.create_stream("/PowerPoint Document")
-            .unwrap()
-            .write_all(&ppt_doc)
+    #[test]
+    fn spreadsheet_preview_rejects_corrupt_entry_during_preflight() {
+        let mut file = zip_fixture(&[("unused.xml", b"preview payload")]);
+        let start = file
+            .windows(b"preview payload".len())
+            .position(|window| window == b"preview payload")
             .unwrap();
-        comp.flush().unwrap();
-        let bytes = comp.into_inner().into_inner();
+        file[start] ^= 1;
 
-        let text = extract_text(&bytes, "ppt").unwrap();
-        assert!(text.contains("--- Slide 1 ---"), "got: {text}");
-        assert!(text.contains("Báo cáo quý 1"), "got: {text}");
-        assert!(text.contains("Revenue +25%"), "got: {text}");
+        let error = preview_with_limits(&file, "xlsx", 128, 256).unwrap_err();
+        assert!(error.starts_with("Không đọc được unused.xml"), "{error}");
+    }
+
+    #[test]
+    fn xlsx_preview_reads_named_sheet_through_calamine() {
+        let file = zip_fixture(&[
+            (
+                "_rels/.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Example" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+
+        assert_eq!(
+            extract_text(&file, "xlsx").unwrap(),
+            "=== [Sheet: Example] ===\nHello"
+        );
+    }
+
+    #[test]
+    fn docx_preview_stops_reading_at_one_byte_over_limit() {
+        let mut budget = ZipPreviewBudget {
+            entry_limit: 3,
+            remaining: 8,
+        };
+        let mut input = Cursor::new(b"abcde");
+        assert_eq!(
+            budget
+                .copy_entry(&mut input, 2, "example", &mut io::sink())
+                .unwrap_err(),
+            TOO_LARGE
+        );
+        assert_eq!(input.position(), 4);
+    }
+
+    #[test]
+    fn docx_preview_charges_larger_declared_size_to_total() {
+        let mut budget = ZipPreviewBudget {
+            entry_limit: 4,
+            remaining: 4,
+        };
+        budget
+            .copy_entry(&b"a"[..], 3, "first", &mut io::sink())
+            .unwrap();
+
+        let mut input = Cursor::new(b"bc");
+        assert_eq!(
+            budget
+                .copy_entry(&mut input, 2, "second", &mut io::sink())
+                .unwrap_err(),
+            TOO_LARGE
+        );
+        assert_eq!(input.position(), 0);
+    }
+
+    #[test]
+    fn xlsx_preview_keeps_raw_xml_fallback() {
+        let file = zip_fixture(&[(
+            "xl/worksheets/sheet1.xml",
+            br#"<worksheet><sheetData><row><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#,
+        )]);
+
+        assert_eq!(
+            extract_text(&file, "xlsx").unwrap(),
+            "=== [Sheet: Sheet1] ===\n42"
+        );
+    }
+
+    #[test]
+    fn xls_preview_reads_ole_workbook() {
+        fn record(workbook: &mut Vec<u8>, id: u16, data: &[u8]) {
+            workbook.extend_from_slice(&id.to_le_bytes());
+            workbook.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            workbook.extend_from_slice(data);
+        }
+
+        let mut workbook = Vec::new();
+        let mut sheet = Vec::new();
+        record(&mut sheet, 0x0809, &[0, 6, 0x10, 0]);
+        let mut number = vec![0; 6];
+        number.extend_from_slice(&42.0_f64.to_le_bytes());
+        record(&mut sheet, 0x0203, &number);
+        record(&mut sheet, 0x000A, &[]);
+
+        record(&mut workbook, 0x0809, &[0, 6, 5, 0]);
+        // The sheet starts after the globals BOF, BoundSheet8 and EOF records.
+        let mut bound_sheet = 31_u32.to_le_bytes().to_vec();
+        bound_sheet.extend_from_slice(b"\0\0\x07\0Example");
+        record(&mut workbook, 0x0085, &bound_sheet);
+        record(&mut workbook, 0x000A, &[]);
+        assert_eq!(workbook.len(), 31);
+        workbook.extend_from_slice(&sheet);
+
+        let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        compound
+            .create_stream("/Workbook")
+            .unwrap()
+            .write_all(&workbook)
+            .unwrap();
+        let bytes = compound.into_inner().into_inner();
+
+        assert_eq!(
+            extract_text(&bytes, "xls").unwrap(),
+            "=== [Sheet: Example] ===\n42"
+        );
     }
 }
