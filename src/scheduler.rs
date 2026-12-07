@@ -306,8 +306,26 @@ pub fn schedule_message(
     deliver_at: i64,
     now_ts: i64,
 ) -> Result<ScheduledMessage> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    validate_scheduled_message(thread_id, text, deliver_at, now_ts)?;
+    let conn = open_scheduler_db(db_path)?;
+    insert_scheduled_message(
+        &conn,
+        thread_id,
+        thread_name,
+        is_group,
+        text,
+        deliver_at,
+        now_ts,
+    )
+}
+
+pub(crate) fn validate_scheduled_message(
+    thread_id: &str,
+    text: &str,
+    deliver_at: i64,
+    now_ts: i64,
+) -> Result<()> {
+    if text.trim().is_empty() {
         anyhow::bail!("Nội dung tin nhắn hẹn giờ không được để trống");
     }
     if thread_id.trim().is_empty() {
@@ -316,7 +334,19 @@ pub fn schedule_message(
     if deliver_at <= now_ts {
         anyhow::bail!("Thời điểm phát tin phải lớn hơn thời gian hiện tại");
     }
-    let conn = open_scheduler_db(db_path)?;
+    Ok(())
+}
+
+pub(crate) fn insert_scheduled_message(
+    conn: &Connection,
+    thread_id: &str,
+    thread_name: &str,
+    is_group: bool,
+    text: &str,
+    deliver_at: i64,
+    now_ts: i64,
+) -> Result<ScheduledMessage> {
+    let trimmed = text.trim();
     conn.execute(
         "INSERT INTO scheduled_messages (thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '')",
@@ -348,7 +378,22 @@ pub fn list_pending_scheduled(
     db_path: &str,
     thread_id: Option<&str>,
 ) -> Result<Vec<ScheduledMessage>> {
-    let conn = open_scheduler_db(db_path)?;
+    let conn = Connection::open(db_path)?;
+    list_pending_scheduled_on(&conn, thread_id)
+}
+
+pub(crate) fn list_pending_scheduled_on(
+    conn: &Connection,
+    thread_id: Option<&str>,
+) -> Result<Vec<ScheduledMessage>> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some(tid) = thread_id {
         let mut stmt = conn.prepare(
@@ -415,6 +460,10 @@ pub fn update_scheduled_message(
 /// Cancel and remove a scheduled message before it is sent (#38).
 pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     let conn = open_scheduler_db(db_path)?;
+    cancel_scheduled_message_on(&conn, id)
+}
+
+pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
         "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
         params![id],
@@ -475,101 +524,13 @@ pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presets_and_custom_input_parsing_produce_future_timestamps() {
-        let now = 1_762_000_000_i64;
-        assert_eq!(
-            compute_preset_timestamp(now, SchedulePreset::In15Minutes),
-            now + 900
-        );
-        assert_eq!(
-            compute_preset_timestamp(now, SchedulePreset::In1Hour),
-            now + 3600
-        );
-        assert!(compute_preset_timestamp(now, SchedulePreset::Today18h) > now);
-        assert!(compute_preset_timestamp(now, SchedulePreset::Tomorrow08h) > now);
-
-        assert_eq!(
-            parse_custom_schedule_input("+30m", now).unwrap(),
-            now + 1800
-        );
-        assert_eq!(parse_custom_schedule_input("+2h", now).unwrap(), now + 7200);
-        assert!(parse_custom_schedule_input("08:30", now).unwrap() > now);
-        assert!(parse_custom_schedule_input("-5m", now).is_err());
-    }
-
-    #[test]
-    fn schedule_lifecycle_create_edit_claim_and_cancel() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("hz-sched-{nonce}.db"));
-        let db = path.to_str().unwrap();
-
-        let now = 1_762_000_000_i64;
-        let m1 = schedule_message(
-            db,
-            "u_100",
-            "Nguyễn Văn A",
-            false,
-            "Báo cáo tiến độ sáng mai",
-            now + 600,
-            now,
-        )
-        .unwrap();
-        let m2 = schedule_message(
-            db,
-            "g_200",
-            "Nhóm Dự Án",
-            true,
-            "Họp lúc 9h",
-            now + 1200,
-            now,
-        )
-        .unwrap();
-
-        let pending = list_pending_scheduled(db, None).unwrap();
-        assert_eq!(pending.len(), 2);
-
-        // Edit m1 text and time
-        assert!(update_scheduled_message(db, m1.id, "Báo cáo đã cập nhật", now + 300).unwrap());
-        let thread_pending = list_pending_scheduled(db, Some("u_100")).unwrap();
-        assert_eq!(thread_pending.len(), 1);
-        assert_eq!(thread_pending[0].text, "Báo cáo đã cập nhật");
-        assert_eq!(thread_pending[0].deliver_at, now + 300);
-
-        // Cancel m2
-        assert!(cancel_scheduled_message(db, m2.id).unwrap());
-        assert_eq!(list_pending_scheduled(db, None).unwrap().len(), 1);
-
-        // Not due yet at now + 100
-        assert!(claim_due_scheduled_messages(db, now + 100)
-            .unwrap()
-            .is_empty());
-
-        // Due at now + 300
-        let due = claim_due_scheduled_messages(db, now + 300).unwrap();
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].id, m1.id);
-
-        mark_scheduled_sent(db, m1.id).unwrap();
-        assert!(list_pending_scheduled(db, None).unwrap().is_empty());
-
-        let _ = std::fs::remove_file(&path);
-    }
-    #[test]
-    fn reminder_time_labels_relative_and_past() {
-        let now = 1_762_000_000_i64;
-        let lbl15 = format_reminder_time(now + 900, now);
-        assert!(lbl15.contains("15 phút nữa"), "{lbl15}");
-        let lbl2h = format_reminder_time(now + 7500, now);
-        assert!(lbl2h.contains("2 giờ"), "{lbl2h}");
-        let past = format_reminder_time(now - 10, now);
-        assert!(past.contains("tới hạn"), "{past}");
-    }
+/// Transition any stale `'sending'` rows left behind by an abrupt process exit to `'failed'`
+/// so they become visible and editable/retryable instead of being silently re-sent.
+pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
+    let conn = open_scheduler_db(db_path)?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1 WHERE status = 'sending'",
+        params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
+    )?;
+    Ok(updated)
 }

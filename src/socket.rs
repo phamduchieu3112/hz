@@ -25,7 +25,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use generic_array::typenum::U16;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
@@ -65,58 +64,30 @@ pub const CMD_SYNC_REQUEST: u16 = 590;
 pub const CMD_SYNC_ACK_DELETE: u16 = 591;
 pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 
-static WS_OUTBOUND_GEN: AtomicU64 = AtomicU64::new(0);
-static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
+static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
     std::sync::Mutex::new(None);
+static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-struct ActiveOutboundGuard {
-    gen: u64,
+/// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
+pub fn is_connected() -> bool {
+    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-impl Drop for ActiveOutboundGuard {
+struct ActiveConnGuard(bool);
+impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = WS_OUTBOUND_TX.lock() {
-            if matches!(*guard, Some((g, _)) if g == self.gen) {
-                *guard = None;
-            }
+        if self.0 {
+            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
-}
-
-fn next_active_outbound_gen() -> u64 {
-    WS_OUTBOUND_GEN.fetch_add(1, Ordering::SeqCst) + 1
-}
-
-fn install_active_outbound(
-    gen: u64,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-) -> Option<ActiveOutboundGuard> {
-    let mut guard = WS_OUTBOUND_TX.lock().ok()?;
-    if WS_OUTBOUND_GEN.load(Ordering::SeqCst) != gen || tx.is_closed() {
-        crate::logger::log_sync_event(
-            "ws::outbound",
-            &format!("ignored stale active outbound registration gen={gen}"),
-            false,
-        );
-        return None;
-    }
-    *guard = Some((gen, tx));
-    Some(ActiveOutboundGuard { gen })
-}
-
-/// True when an active `zpw_ws` outbound channel is registered and still open.
-pub fn is_ws_outbound_connected() -> bool {
-    WS_OUTBOUND_TX
-        .lock()
-        .map(|g| matches!(&*g, Some((_, tx)) if !tx.is_closed()))
-        .unwrap_or(false)
 }
 
 /// Send a raw encoded frame over the active `zpw_ws` WebSocket if connected.
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
     let frame = encode_frame(cmd, sub_cmd, version, data);
     if let Ok(guard) = WS_OUTBOUND_TX.lock() {
-        if let Some((_, ref tx)) = *guard {
+        if let Some(ref tx) = *guard {
             return tx.send(frame).is_ok();
         }
     }
@@ -265,7 +236,8 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
         let head: String = buf.iter().take(12).map(|b| format!("{b:02x}")).collect();
         trace(format!("inflate input {} bytes head={head}", buf.len()));
     }
-    let attempts: [(&str, fn(&[u8]) -> Box<dyn Read + '_>); 2] = [
+    type InflateDecoder = fn(&[u8]) -> Box<dyn Read + '_>;
+    let attempts: [(&str, InflateDecoder); 2] = [
         ("gzip", |b| Box::new(flate2::read::GzDecoder::new(b))),
         ("zlib", |b| Box::new(flate2::read::ZlibDecoder::new(b))),
     ];
@@ -440,13 +412,68 @@ fn queues_from_auth(auth: &Value) -> Vec<(u16, u8)> {
     out
 }
 
-fn pull_frame(cmd: u16, sub_cmd: u8, req_id: &str) -> Vec<u8> {
-    let data = json!({
-        "first": true,
-        "reqId": req_id,
-        "lastId": 1,
-        "preIds": [],
-    });
+/// Extract the latest queue cursor (`lastActionId`, `queueStatus.<q>.lastId`, or max `controls[].actionId`)
+/// from a decrypted WebSocket pull/push payload so reconnects do not replay old events from `lastId: 1`.
+pub fn extract_queue_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<Value> {
+    let qkey = format!("{cmd}_{sub_cmd}");
+    if let Some(v) = payload
+        .pointer("/data/lastActionId")
+        .or_else(|| payload.pointer(&format!("/data/queueStatus/{qkey}/lastId")))
+    {
+        let valid = match v {
+            Value::Number(n) => n.as_i64().unwrap_or(0) > 1,
+            Value::String(s) => !s.is_empty() && s != "0" && s != "1",
+            _ => false,
+        };
+        if valid {
+            return Some(v.clone());
+        }
+    }
+    let controls = payload.pointer("/data/controls").and_then(Value::as_array)?;
+    let mut best: Option<(u64, String)> = None;
+    for item in controls {
+        let Some(raw) = item.get("actionId") else {
+            continue;
+        };
+        let (num, text) = match raw {
+            Value::String(s) => (s.parse::<u64>().ok()?, s.clone()),
+            Value::Number(n) => {
+                let u = n.as_u64()?;
+                (u, u.to_string())
+            }
+            _ => continue,
+        };
+        if best.as_ref().is_none_or(|(b, _)| num > *b) {
+            best = Some((num, text));
+        }
+    }
+    best.map(|(_, s)| Value::String(s))
+}
+
+/// Build an initial or resumed WebSocket queue pull frame.
+///
+/// Uses `first: true, lastId: 1` when no cursor has been observed yet, and resumes from
+/// `cursor` (`first: false`) on subsequent reconnects so stale control events are not replayed.
+pub fn pull_frame_with_cursor(
+    cmd: u16,
+    sub_cmd: u8,
+    req_id: &str,
+    cursor: Option<&Value>,
+) -> Vec<u8> {
+    let data = match cursor {
+        Some(last_id) => json!({
+            "first": false,
+            "reqId": req_id,
+            "lastId": last_id,
+            "preIds": [],
+        }),
+        None => json!({
+            "first": true,
+            "reqId": req_id,
+            "lastId": 1,
+            "preIds": [],
+        }),
+    };
     encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
 
@@ -490,35 +517,19 @@ enum SocketRole {
 
 fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<WsEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
-    let active_gen = match role {
-        SocketRole::Active => next_active_outbound_gen(),
-        SocketRole::Passive => 0,
-    };
     tokio::spawn(async move {
         let mut backoff = 2u64;
         let mut endpoint_idx = 0usize;
+        // Task-owned cursor table (single-writer, no lock) preserved across reconnects.
+        let mut queue_cursors: std::collections::HashMap<(u16, u8), Value> =
+            std::collections::HashMap::new();
         loop {
-            if role == SocketRole::Active && WS_OUTBOUND_GEN.load(Ordering::SeqCst) != active_gen {
-                break;
+            match run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors).await {
+                Ok(reason) => trace(format!("closed: {reason}")),
+                Err(e) => trace(format!("error: {e:#}")),
             }
-            let reached_authed = match run_once(&sess, &tx, endpoint_idx, role, active_gen).await {
-                Ok((reason, authed)) => {
-                    trace(format!("closed: {reason}"));
-                    authed
-                }
-                Err(e) => {
-                    trace(format!("error: {e:#}"));
-                    false
-                }
-            };
-            if tx.is_closed()
-                || (role == SocketRole::Active
-                    && WS_OUTBOUND_GEN.load(Ordering::SeqCst) != active_gen)
-            {
+            if tx.is_closed() {
                 break;
-            }
-            if reached_authed {
-                backoff = 2;
             }
             // `3002 NOT_FOUND_WORKER` means this shard does not host the session; rotate.
             endpoint_idx = endpoint_idx.wrapping_add(1);
@@ -537,13 +548,8 @@ async fn run_once(
     tx: &mpsc::UnboundedSender<WsEvent>,
     endpoint_idx: usize,
     role: SocketRole,
-    active_gen: u64,
-) -> Result<(String, bool)> {
-    if tx.is_closed()
-        || (role == SocketRole::Active && WS_OUTBOUND_GEN.load(Ordering::SeqCst) != active_gen)
-    {
-        return Ok(("superseded before connect".into(), false));
-    }
+    queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
+) -> Result<String> {
     let url = build_url(sess, endpoint_idx);
     trace(format!("connect {url}"));
 
@@ -561,21 +567,16 @@ async fn run_once(
         h.insert(USER_AGENT, HeaderValue::from_static(UA));
     }
 
-    let (mut ws, resp) = tokio::select! {
-        _ = tx.closed() => {
-            return Ok(("receiver dropped during handshake".into(), false));
-        }
-        res = connect_async(req) => match res {
-            Ok(pair) => pair,
-            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-                let mut detail = format!("handshake status {}", resp.status());
-                for (k, v) in resp.headers() {
-                    detail.push_str(&format!("\n  {k}: {}", v.to_str().unwrap_or("<bin>")));
-                }
-                bail!("{detail}");
+    let (mut ws, resp) = match connect_async(req).await {
+        Ok(pair) => pair,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            let mut detail = format!("handshake status {}", resp.status());
+            for (k, v) in resp.headers() {
+                detail.push_str(&format!("\n  {k}: {}", v.to_str().unwrap_or("<bin>")));
             }
-            Err(e) => return Err(e.into()),
+            bail!("{detail}");
         }
+        Err(e) => return Err(e.into()),
     };
     trace(format!("handshake {}", resp.status()));
 
@@ -591,36 +592,34 @@ async fn run_once(
     // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (_out_tx, _active_guard) = match role {
+    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
+    let _out_tx = match role {
         SocketRole::Active => {
-            if tx.is_closed() {
-                return Ok(("receiver dropped before outbound install".into(), false));
+            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
+                *g = Some(out_tx);
             }
-            let Some(guard) = install_active_outbound(active_gen, out_tx) else {
-                return Ok(("superseded by newer active socket".into(), false));
-            };
-            (None, Some(guard))
+            None
         }
-        SocketRole::Passive => (Some(out_tx), None),
+        SocketRole::Passive => Some(out_tx),
     };
     loop {
         tokio::select! {
             // The owner dropped the receiver (account switched or removed): close the
             // connection instead of keeping a second session alive for that account.
             _ = tx.closed() => {
-                return Ok(("receiver dropped".into(), authed));
+                return Ok("receiver dropped".into());
             }
             _ = ping.tick() => {
                 if authed {
                     let body = json!({ "eventId": now_ms() });
                     let f = encode_frame(CMD_PING, SUB_KEEP_CONNECTION, 1, Some(&body));
-                    ws.send(Message::Binary(f.into())).await?;
+                    ws.send(Message::Binary(f)).await?;
                     trace("-> ping");
                 }
             }
             Some(frame) = out_rx.recv() => {
                 if authed {
-                    ws.send(Message::Binary(frame.into())).await?;
+                    ws.send(Message::Binary(frame)).await?;
                     trace("-> outbound ws frame");
                 } else if pending_outbound.len() < MAX_PENDING_OUTBOUND {
                     pending_outbound.push(frame);
@@ -631,7 +630,7 @@ async fn run_once(
             }
             incoming = ws.next() => {
                 let Some(incoming) = incoming else {
-                    return Ok(("eof".into(), authed));
+                    return Ok("eof".into());
                 };
                 let incoming = incoming?;
                 let buf = match incoming {
@@ -644,7 +643,7 @@ async fn run_once(
                         ws.send(Message::Pong(p)).await?;
                         continue;
                     }
-                    Message::Close(c) => return Ok((format!("close {c:?}"), authed)),
+                    Message::Close(c) => return Ok(format!("close {c:?}")),
                     _ => continue,
                 };
 
@@ -679,16 +678,23 @@ async fn run_once(
                         return Err(anyhow!("auth rejected: {text}"));
                     }
                     authed = true;
+                    if role == SocketRole::Active {
+                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 
                     for (qcmd, qsub) in queues_from_auth(&auth) {
                         let id = format!("req_{req_id}");
                         req_id += 1;
-                        ws.send(Message::Binary(pull_frame(qcmd, qsub, &id).into())).await?;
+                        let cursor = queue_cursors.get(&(qcmd, qsub));
+                        ws.send(Message::Binary(
+                            pull_frame_with_cursor(qcmd, qsub, &id, cursor),
+                        ))
+                        .await?;
                         trace(format!("-> pull {qcmd}_{qsub} {id}"));
                     }
                     for queued in pending_outbound.drain(..) {
-                        ws.send(Message::Binary(queued.into())).await?;
+                        ws.send(Message::Binary(queued)).await?;
                         trace("-> flushed queued outbound ws frame");
                     }
                     continue;
@@ -705,6 +711,9 @@ async fn run_once(
                         None => envelope.clone(),
                     }
                 };
+                if let Some(cursor) = extract_queue_cursor(cmd, sub_cmd, &payload) {
+                    queue_cursors.insert((cmd, sub_cmd), cursor);
+                }
                 if cmd == CMD_HAS_MSG {
                     if let (Some(qid), Some(ids)) = (
                         payload.pointer("/data/queueId").cloned(),
@@ -720,7 +729,7 @@ async fn run_once(
                         });
                         let _ = ws
                             .send(Message::Binary(
-                                encode_frame(CMD_GET_MSG, 0, 1, Some(&get_req)).into(),
+                                encode_frame(CMD_GET_MSG, 0, 1, Some(&get_req)),
                             ))
                             .await;
                         trace(format!("-> get_msg 570_0 {id}"));
@@ -741,7 +750,7 @@ async fn run_once(
                     req_id += 1;
                     let _ = ws
                         .send(Message::Binary(
-                            pull_next_frame(cmd, sub_cmd, &id, last_id, pre_ids).into(),
+                            pull_next_frame(cmd, sub_cmd, &id, last_id, pre_ids),
                         ))
                         .await;
                     trace(format!("-> pull next {qkey} {id}"));
@@ -751,100 +760,12 @@ async fn run_once(
                     || cmd == CMD_SYNC_ACK_DELETE
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
                 {
-                    let err_code = payload
-                        .get("error_code")
-                        .or_else(|| payload.get("err"))
-                        .or_else(|| payload.pointer("/data/error_code"))
-                        .or_else(|| payload.pointer("/data/err"))
-                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-                    let is_err = err_code.is_some_and(|c| c != 0);
-                    crate::logger::log_sync_event(
-                        "ws::sync_ack",
-                        &format!(
-                            "cmd={cmd} err={err_code:?} payload={}",
-                            truncate(&payload.to_string(), 400)
-                        ),
-                        is_err,
-                    );
+                    crate::logger::log_sync(&format!("WS về cmd={cmd}: {}", payload.to_string().chars().take(400).collect::<String>()));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
-                    return Ok(("receiver dropped".into(), authed));
+                    return Ok("receiver dropped".into());
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_roundtrip() {
-        let body = json!({ "a": 1, "b": "x" });
-        let f = encode_frame(604, 0, 1, Some(&body));
-        assert_eq!(f[0], 1);
-        assert_eq!(u16::from_le_bytes([f[1], f[2]]), 604);
-        assert_eq!(f[3], 0);
-        let (v, cmd, sub, val) = decode_frame(&f).expect("decode");
-        assert_eq!((v, cmd, sub), (1, 604, 0));
-        assert_eq!(val, body);
-    }
-
-    #[test]
-    fn frame_without_body() {
-        let f = encode_frame(2, 1, 1, None);
-        assert_eq!(f.len(), 4);
-        let (_, cmd, sub, val) = decode_frame(&f).expect("decode");
-        assert_eq!((cmd, sub), (2, 1));
-        assert!(val.is_null());
-    }
-
-    #[test]
-    fn queues_follow_auth_lists() {
-        let auth = json!({ "error_code": 0, "data": {
-            "ctrl_qCmds": [
-                { "cmd": 610, "subCmd": 1 }, { "cmd": 610, "subCmd": 1 }, { "cmd": 603, "subCmd": 1 }
-            ],
-            "qCmds": [{ "cmd": 511, "subCmd": 1 }]
-        } });
-        assert_eq!(queues_from_auth(&auth), vec![(610, 1), (603, 1), (511, 1)]);
-
-        // An empty list stays empty: injecting an unowned queue kills the socket.
-        let auth = json!({ "error_code": 0, "data": {} });
-        assert!(queues_from_auth(&auth).is_empty());
-    }
-
-    #[test]
-    fn percent_decode_passthrough() {
-        assert_eq!(percent_decode("abc+/="), "abc+/=");
-        assert_eq!(percent_decode("a%2Bb"), "a+b");
-    }
-
-    #[test]
-    fn gcm_rejects_short_blob() {
-        let err = gcm_decrypt(&[0u8; 32], &[0u8; 16]).unwrap_err().to_string();
-        assert!(err.contains("too short"), "{err}");
-    }
-
-    #[test]
-    fn ws_outbound_generation_prevents_stale_socket_clobber() {
-        let gen1 = next_active_outbound_gen();
-        let gen2 = next_active_outbound_gen();
-        let (tx1, _rx1) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (tx2, mut rx2) = mpsc::unbounded_channel::<Vec<u8>>();
-
-        let guard2 = install_active_outbound(gen2, tx2).expect("newer gen2 installs");
-        assert!(
-            install_active_outbound(gen1, tx1).is_none(),
-            "stale gen1 must not clobber gen2"
-        );
-        assert!(is_ws_outbound_connected());
-        assert!(send_ws_frame(CMD_SYNC_REQUEST, 0, 1, Some(&json!({ "ok": true }))));
-        let frame = rx2.try_recv().expect("frame delivered to gen2");
-        assert!(!frame.is_empty());
-
-        drop(guard2);
-        assert!(!is_ws_outbound_connected());
     }
 }

@@ -1,0 +1,18 @@
+[book]
+title = "Gia Lô"
+description = "Tài liệu người dùng Gia Lô — Zalo desktop client viết bằng Rust"
+authors = ["Phạm Đức Hiếu"]
+language = "vi"
+src = "docs"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "dark"
+site-url = "/docs/"
+git-repository-url = "https://github.com/phamduchieu3112/hz"
+edit-url-template = "https://github.com/phamduchieu3112/hz/edit/main/docs/{path}"
+
+[output.html.search]
+enable = true

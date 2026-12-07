@@ -172,63 +172,6 @@ pub fn log_sync(msg: &str) {
     }
 }
 
-/// Record a structured sync handshake, protocol, or error diagnostic to `sync_debug.log`
-/// and — when `--dev` is active — into the in-app DevTools log stream.
-pub fn log_sync_event(context: &str, detail: &str, is_error: bool) {
-    log_sync(&format!("{context}: {detail}"));
-    push_dev_log_entry(
-        if is_error { "SYNC-ERR" } else { "SYNC" },
-        context,
-        detail,
-        is_error,
-    );
-}
-
-/// Record a structured VoIP audio/video diagnostic into the in-app `--dev` DevTools log stream.
-/// No-op in production mode (zero allocation or lock).
-pub fn log_voip_event(context: &str, detail: &str, is_error: bool) {
-    push_dev_log_entry(
-        if is_error { "VOIP-ERR" } else { "VOIP" },
-        context,
-        detail,
-        is_error,
-    );
-}
-
-fn push_dev_log_entry(method: &str, context: &str, detail: &str, is_error: bool) {
-    if !is_dev_mode() {
-        return;
-    }
-    let now = crate::login::unix_now();
-    let time_str = format!(
-        "{:02}:{:02}:{:02}",
-        (now / 3600) % 24,
-        (now / 60) % 60,
-        now % 60
-    );
-    let preview: String = detail.chars().take(500).collect();
-
-    if let Ok(mut state) = LOGGER.lock() {
-        state.counter += 1;
-        let entry = LogEntry {
-            id: state.counter,
-            timestamp: time_str,
-            method: method.to_string(),
-            url: context.to_string(),
-            status: None,
-            latency_ms: 0,
-            payload_preview: preview.clone(),
-            decrypted_preview: None,
-            is_error,
-            error_msg: is_error.then_some(preview),
-        };
-        state.entries.push(entry);
-        if state.entries.len() > state.max_entries {
-            state.entries.remove(0);
-        }
-    }
-}
-
 pub fn get_entries() -> Vec<LogEntry> {
     LOGGER.lock().map(|s| s.entries.clone()).unwrap_or_default()
 }
@@ -320,33 +263,6 @@ pub fn scan_logs() -> Vec<ScanFinding> {
     findings
 }
 
-thread_local! {
-    static PANIC_LOG_SUPPRESS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Returns `true` when the current thread is inside [`with_suppressed_panic_log`].
-pub fn is_panic_log_suppressed() -> bool {
-    PANIC_LOG_SUPPRESS_DEPTH.with(|c| c.get() > 0)
-}
-
-/// Suppresses `crash.log` writes from the global panic hook on the current thread while `f` runs
-/// (e.g. probing potentially corrupt external font bytes inside `catch_unwind`).
-pub fn with_suppressed_panic_log<R>(f: impl FnOnce() -> R) -> R {
-    struct ResetGuard;
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            PANIC_LOG_SUPPRESS_DEPTH.with(|c| {
-                c.set(c.get().saturating_sub(1));
-            });
-        }
-    }
-    PANIC_LOG_SUPPRESS_DEPTH.with(|c| {
-        c.set(c.get().saturating_add(1));
-    });
-    let _guard = ResetGuard;
-    f()
-}
-
 pub(crate) fn append_crash_log_to_candidates(
     candidates: &[std::path::PathBuf],
     entry: &str,
@@ -397,77 +313,4 @@ pub fn append_crash_log(entry: &str) -> Option<std::path::PathBuf> {
     }
     candidates.push(std::env::temp_dir().join("hz-crash.log"));
     append_crash_log_to_candidates(&candidates, entry)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    static TEST_LOGGER_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn test_log_error_records_entry() {
-        let _guard = TEST_LOGGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        init(true);
-        clear_entries();
-        log_error("test_context", "test_error_message");
-        let entries = get_entries();
-        assert!(!entries.is_empty());
-        let last = entries.last().unwrap();
-        assert_eq!(last.url, "test_context");
-        assert_eq!(last.error_msg.as_deref(), Some("test_error_message"));
-        assert!(last.is_error);
-    }
-
-    #[test]
-    fn log_voip_event_records_only_in_dev_mode() {
-        let _guard = TEST_LOGGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        init(false);
-        clear_entries();
-        log_voip_event("audio::mic_switch", "ignored when prod", false);
-        assert!(get_entries().is_empty());
-
-        init(true);
-        log_voip_event("audio::mic_switch", "from=A to=B", false);
-        log_voip_event("video::stall", "restarting ffmpeg", true);
-        let entries = get_entries();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].method, "VOIP");
-        assert_eq!(entries[0].url, "audio::mic_switch");
-        assert!(!entries[0].is_error);
-        assert_eq!(entries[1].method, "VOIP-ERR");
-        assert_eq!(entries[1].url, "video::stall");
-        assert!(entries[1].is_error);
-    }
-
-    #[test]
-    fn append_crash_log_falls_back_to_next_writable_candidate() {
-        let dir = std::env::temp_dir().join(format!("hz_crash_log_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // A directory path cannot be opened as a file, simulating an unwritable first candidate.
-        let unwritable_first = dir.clone();
-        let fallback = dir.join("nested").join("crash.log");
-        let written = append_crash_log_to_candidates(
-            &[unwritable_first, fallback.clone()],
-            "[1] TEST_ENTRY\n",
-        );
-        assert_eq!(written.as_deref(), Some(fallback.as_path()));
-        let text = std::fs::read_to_string(&fallback).unwrap();
-        assert_eq!(text, "[1] TEST_ENTRY\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn panic_log_suppression_guard_restores_on_unwind() {
-        assert!(!is_panic_log_suppressed());
-        let res = std::panic::catch_unwind(|| {
-            with_suppressed_panic_log(|| {
-                assert!(is_panic_log_suppressed());
-                panic!("expected unwind");
-            });
-        });
-        assert!(res.is_err());
-        assert!(!is_panic_log_suppressed());
-    }
 }

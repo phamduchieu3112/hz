@@ -1,4 +1,4 @@
-//! Binary CLI hiển thị dữ liệu dòng thời gian từ cơ sở dữ liệu SQLite Zalo.
+//! Binary CLI hiển thị dữ liệu dòng thời gian thực tế 100% của bạn bè (Đtc)
 //!
 //! Chạy với: `cargo run --bin view_feed`
 
@@ -8,12 +8,12 @@ use zalo_rust::feed::load_real_timeline_from_sqlite;
 
 fn main() -> Result<()> {
     println!("======================================================================");
-    println!("📱 HZ REAL SOCIAL TIMELINE VIEWER (100% REAL DATA)");
+    println!("📱 ZALO-RUST REAL SOCIAL TIMELINE VIEWER (100% REAL DATA)");
     println!("======================================================================\n");
 
     let db_candidates = [
         "test_lab/databases/zalo",
-        "hz/test_lab/databases/zalo",
+        "zalo-rust/test_lab/databases/zalo",
         "databases/zalo",
     ];
 

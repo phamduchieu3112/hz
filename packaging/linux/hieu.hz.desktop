@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Gia Lô
+GenericName=Instant Messaging Client
+Comment=Lightweight native instant messaging client written in Rust (Zero Node.js, Zero Electron)
+Exec=hz --gui
+Icon=hz
+Terminal=false
+Categories=Network;InstantMessaging;Chat;VideoConference;
+Keywords=zalo;chat;messenger;voip;rust;hz;
+StartupWMClass=hieu.hz

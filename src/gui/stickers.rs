@@ -16,8 +16,20 @@ pub(super) enum StickerTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ThreadFilter {
     All,
+    Other,
     Direct,
     Groups,
+}
+
+impl ThreadFilter {
+    pub(super) fn to_inbox_filter(self) -> crate::chat::InboxTabFilter {
+        match self {
+            Self::All => crate::chat::InboxTabFilter::AllOrPriority,
+            Self::Other => crate::chat::InboxTabFilter::Other,
+            Self::Direct => crate::chat::InboxTabFilter::Direct,
+            Self::Groups => crate::chat::InboxTabFilter::Groups,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -933,7 +945,6 @@ impl ZaloGuiApp {
             .show(ui, |ui| {
                 ui.set_height(animated_h);
 
-                // 1. Top Pack & Store Navigation Bar
                 ui.horizontal_wrapped(|ui| {
                     let store_count_lbl = if !self.sticker_store_packs.is_empty() {
                         format!("{} Kho Nhãn Dán ({})", lucide::STORE, self.sticker_store_packs.len())
@@ -1038,7 +1049,6 @@ impl ZaloGuiApp {
 
                 ui.add_space(4.0);
 
-                // 2. Tab Body
                 match self.sticker_tab {
                     StickerTab::Store => {
                         let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
@@ -1158,7 +1168,6 @@ impl ZaloGuiApp {
                                             Vec2::splat(44.0),
                                         );
                                         if let Some(tex) = self.sticker_textures.get(&icon_key) {
-                                            crate::gui::mark_texture_used(&icon_key);
                                             ui.painter().image(
                                                 tex.id(),
                                                 ic_rect,
@@ -1172,13 +1181,13 @@ impl ZaloGuiApp {
                                             ui.painter().rect_filled(
                                                 ic_rect,
                                                 Rounding::same(6.0),
-                                                pal.primary.linear_multiply(0.15),
+                                                pal.soft_tint(pal.primary),
                                             );
                                             draw_icon_sticker(
                                                 ui.painter(),
                                                 ic_rect.center(),
                                                 18.0,
-                                                pal.primary,
+                                                pal.primary_hover,
                                             );
                                         }
 
@@ -1437,7 +1446,6 @@ impl ZaloGuiApp {
                         }
 
                         if let Some(tex) = self.sticker_textures.get(&key) {
-                            crate::gui::mark_texture_used(&key);
                             let img_rect = cell_rect.shrink(4.0);
                             ui.painter().image(
                                 tex.id(),
@@ -1726,7 +1734,6 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(tex) = self.sticker_textures.get(&key) {
-                                                crate::gui::mark_texture_used(&key);
                                                 let [tw, th] = tex.size();
                                                 let tw_f = (tw.max(1)) as f32;
                                                 let th_f = (th.max(1)) as f32;

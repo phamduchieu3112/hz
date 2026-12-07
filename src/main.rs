@@ -10,10 +10,12 @@
 
 use anyhow::Result;
 use session::Session;
+use zalo_rust::APP_NAME;
 pub use zalo_rust::{
-    account_manager, agent, api_mcp, auth, audio, call, chat, clock, crypto, data_dir, endpoints, feed,
-    gui, history_sync, llm, logger, login, media, media_resources, message_model, param_cipher,
-    qr, reactions, scheduler, session, socket, store, tg_bridge, tui, ui, unread, updater, voip_log,
+    account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
+    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
+    param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
+    store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
 
 pub const POLL_SECS: u64 = 4;
@@ -26,7 +28,6 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
     rt.block_on(fut)
 }
 
-#[cfg(target_os = "windows")]
 fn is_cli_or_headless_args(args: &[String]) -> bool {
     args.iter().any(|a| {
         matches!(
@@ -35,6 +36,8 @@ fn is_cli_or_headless_args(args: &[String]) -> bool {
                 | "-V"
                 | "--check-update"
                 | "--print-data-dir"
+                | "--set-data-dir"
+                | "--reset-data-dir"
                 | "--tui"
                 | "--qr"
                 | "--logout"
@@ -73,9 +76,6 @@ fn show_windows_fatal_dialog(title: &str, body: &str) {
 
 fn install_early_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        if logger::is_panic_log_suppressed() {
-            return;
-        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -90,7 +90,11 @@ fn install_early_panic_hook() {
 fn main() -> Result<()> {
     install_early_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = run_main(&args) {
+    let headless = is_cli_or_headless_args(&args);
+    if let Err(err) = run_main(args) {
+        if headless {
+            return Err(err);
+        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -98,14 +102,14 @@ fn main() -> Result<()> {
         let log_line = format!("[{ts}] FATAL_ERR: {err:#}\n");
         let log_path = logger::append_crash_log(&log_line);
         #[cfg(target_os = "windows")]
-        if !is_cli_or_headless_args(&args) {
+        {
             let log_hint = log_path
                 .as_ref()
                 .map(|p| format!("\n\nNhật ký lỗi: {}", p.display()))
                 .unwrap_or_default();
             show_windows_fatal_dialog(
-                "Hz (Hiếu's Zalo) — Lỗi khởi động",
-                &format!("Không thể khởi chạy Hz:\n{err:#}{log_hint}"),
+                &format!("{APP_NAME} — Lỗi khởi động"),
+                &format!("Không thể khởi chạy {APP_NAME}:\n{err:#}{log_hint}"),
             );
         }
         #[cfg(not(target_os = "windows"))]
@@ -115,9 +119,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_main(args: &[String]) -> Result<()> {
+fn run_main(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("Hz (Hiếu's Zalo) v{}", env!("CARGO_PKG_VERSION"));
+        println!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|a| a == "--check-update") {
@@ -166,7 +170,11 @@ fn run_main(args: &[String]) -> Result<()> {
             }
         });
     }
-    let data_path = data_dir::initialize(args)?;
+    #[cfg(windows)]
+    if data_dir::set_persistent_directory(&args)? {
+        return Ok(());
+    }
+    let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
         return Ok(());
@@ -249,16 +257,7 @@ fn run_main(args: &[String]) -> Result<()> {
         .unwrap_or(10);
     let tg_dry = args.iter().any(|a| a == "--dry-run");
     let tg_media = args.iter().any(|a| a == "--media");
-    let api_port: Option<u16> = args
-        .iter()
-        .position(|a| a == "--api-port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u16>().ok())
-        .or_else(|| {
-            std::env::var("HZ_API_PORT")
-                .ok()
-                .and_then(|v| v.parse::<u16>().ok())
-        });
+    let api_port = data_dir::api_port(&args);
     let cli_proxy: Option<String> = args
         .iter()
         .position(|a| a == "--proxy")
@@ -268,6 +267,52 @@ fn run_main(args: &[String]) -> Result<()> {
                 .find_map(|a| a.strip_prefix("--proxy=").map(str::to_string))
         });
 
+    // Only flips a flag; set early so single-instance errors below are logged in dev mode.
+    logger::init(dev_mode);
+
+    // Checked before `--logout` so a second launch cannot delete the running GUI's session.
+    let launches_gui = LaunchFlags {
+        gui: force_gui,
+        tui: force_tui,
+        qr: force_qr,
+        logout: force_logout,
+        mcp: force_mcp,
+        agent: agent_mode,
+        tg_bridge,
+        headless_api: api_port.is_some() && args.iter().any(|a| a == "--api-only"),
+        phone: args.iter().any(|a| a.starts_with("--phone")),
+    }
+    .launches_gui();
+    // Held until exit; the kernel releases the lock when this process ends.
+    let mut instance_guard = None;
+    // `--logout` also probes the lock, even in a headless mode, so it never deletes the
+    // session of a GUI that is running on the same data folder.
+    if launches_gui || force_logout {
+        let here = std::path::Path::new(".");
+        match single_instance::acquire(here) {
+            // A probe-only launch drops the guard at once, releasing the lock.
+            Ok(single_instance::Acquired::Primary(guard)) => {
+                if launches_gui {
+                    instance_guard = Some(guard);
+                }
+            }
+            Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
+                eprintln!("{APP_NAME} đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
+                return Ok(());
+            }
+            Ok(single_instance::Acquired::AlreadyRunning) => {
+                // This process exits right away, so the in-memory log would lose it.
+                match single_instance::notify_running(here) {
+                    Ok(()) => println!("ℹ️ {APP_NAME} đang chạy, đã mở lại cửa sổ hiện có."),
+                    Err(err) => eprintln!("{APP_NAME}: không gọi được cửa sổ đang chạy: {err}"),
+                }
+                return Ok(());
+            }
+            // Fail open: a broken lock file must not keep the app from starting.
+            Err(err) => logger::log_error("main::single_instance", &err.to_string()),
+        }
+    }
+
     if force_logout {
         let _ = std::fs::remove_file("session.json");
         let _ = std::fs::remove_file("threads_cache.json");
@@ -276,8 +321,6 @@ fn run_main(args: &[String]) -> Result<()> {
             return Ok(());
         }
     }
-
-    logger::init(dev_mode);
 
     // MCP stdio mode: stdout is JSON-RPC only — human logs go to stderr.
     macro_rules! user_msg {
@@ -310,7 +353,7 @@ fn run_main(args: &[String]) -> Result<()> {
 
     // Attempt to restore persistent session from disk
     let session_restored = if !force_logout {
-        if let Ok(_) = s.load_from_file("session.json") {
+        if s.load_from_file("session.json").is_ok() {
             if let Some(li) = &s.login {
                 let name = if li.display_name.is_empty() {
                     "Zalo User"
@@ -348,11 +391,10 @@ fn run_main(args: &[String]) -> Result<()> {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
-        let data_dir = data_dir::initialize(args)?;
         return run_async(tg_bridge::run_bridge_loop_full(
             s,
             db,
-            data_dir,
+            data_path,
             tg_quota_gb * 1024 * 1024 * 1024,
             map,
             tg_owner,
@@ -392,12 +434,11 @@ fn run_main(args: &[String]) -> Result<()> {
         }
     }
 
-    // Determine launch mode:
     // If `--gui` is specified (or default when not `--tui` / `--qr` / `--phone`):
     // Open the native GUI window IMMEDIATELY without blocking on network requests!
     // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
-        println!("🚀 Đang khởi chạy giao diện đồ họa Hz (Hiếu's Zalo) (egui)…");
+        println!("🚀 Đang khởi chạy giao diện đồ họa {APP_NAME} (egui)…");
         #[cfg(target_os = "windows")]
         if dev_mode {
             #[link(name = "kernel32")]
@@ -413,7 +454,7 @@ fn run_main(args: &[String]) -> Result<()> {
             .with_decorations(false)
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([480.0, 360.0])
-            .with_title("Hz (Hiếu's Zalo)");
+            .with_title(APP_NAME);
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
@@ -437,10 +478,16 @@ fn run_main(args: &[String]) -> Result<()> {
         );
 
         let app_session = s;
+        // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
+        let show_target = instance_guard.as_mut();
         let res = eframe::run_native(
-            "Hz (Hiếu's Zalo)",
+            APP_NAME,
             native_options,
             Box::new(move |cc| {
+                if let Some(guard) = show_target {
+                    let ctx = cc.egui_ctx.clone();
+                    guard.spawn_show_listener(move || single_instance::show_window(&ctx));
+                }
                 Ok(Box::new(gui::ZaloGuiApp::new(
                     cc,
                     app_session,
@@ -450,12 +497,8 @@ fn run_main(args: &[String]) -> Result<()> {
             }),
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
-        if let Err(ref e) = res {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = logger::append_crash_log(&format!("[{ts}] EFRAME_EXIT_ERR: {e}\n"));
+        if res.is_ok() {
+            std::process::exit(0);
         }
         return res;
     }
@@ -620,4 +663,35 @@ fn run_main(args: &[String]) -> Result<()> {
 
     Ok(())
     })
+}
+
+/// Command-line modes that decide whether this launch ends in the GUI.
+#[derive(Debug, Default, Clone, Copy)]
+struct LaunchFlags {
+    gui: bool,
+    tui: bool,
+    qr: bool,
+    logout: bool,
+    mcp: bool,
+    agent: bool,
+    tg_bridge: bool,
+    /// `--api-only` with a port: the headless REST server, which returns before the GUI.
+    headless_api: bool,
+    phone: bool,
+}
+
+impl LaunchFlags {
+    /// Whether `main` reaches the GUI branch, so this launch must hold the single-instance
+    /// lock. Mirrors the early returns in `main`: agent, Telegram bridge, MCP and the
+    /// headless API server return first whatever `--gui` says; a bare `--logout` returns
+    /// after deleting the session.
+    fn launches_gui(self) -> bool {
+        if self.agent || self.tg_bridge || self.mcp || self.headless_api {
+            return false;
+        }
+        if self.logout && !self.gui && !self.tui && !self.qr {
+            return false;
+        }
+        self.gui || !(self.tui || self.qr || self.phone)
+    }
 }

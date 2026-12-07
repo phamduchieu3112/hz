@@ -1,0 +1,519 @@
+name: Gia Lô CI & Cross-Platform Release (.deb / .rpm / .AppImage / .tar.gz / .exe / .dmg)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (optional, must match Cargo.toml when provided)"
+        required: false
+        type: string
+      publish:
+        description: "Publish GitHub Release from this manual run"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  # 0. Single source of truth for the release version. Every build job consumes this output.
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve version and validate release tag
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "hz") | .version')
+          test -n "$version"
+
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            clean_input="${INPUT_VERSION#v}"
+            if [[ "$clean_input" != "$version" ]]; then
+              echo "::error::workflow_dispatch version '$INPUT_VERSION' does not match Cargo.toml version '$version'"
+              exit 1
+            fi
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v$version" >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "$tag_version" != "$version" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag commit $GITHUB_SHA is not on main"
+              exit 1
+            fi
+          fi
+
+  # Fast PR and push test suite without building all 9 OS release installers
+  test:
+    name: Cargo Test Suite (Linux x86_64)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
+            libgtk-3-dev
+      - name: Enforce repository invariants
+        run: python3 scripts/check_invariants.py
+      - name: Run test suite
+        run: cargo test --locked
+
+  # 1. Universal Linux packages built on Ubuntu 22.04 LTS (glibc 2.35, statically linked libopus + sqlite3 + rustls)
+  # Produces: .deb (Debian/Ubuntu/Mint/Kali/Pop!_OS), .rpm (Fedora/RHEL/Rocky/Alma/openSUSE), .AppImage (all distros), .tar.gz (Arch/Void/Gentoo/any distro)
+  linux-packages:
+    name: Linux Multi-Format (.deb / .rpm / .AppImage / .tar.gz)
+    needs: [prepare, test]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
+            libgtk-3-dev rpm file desktop-file-utils libfuse2
+      - name: Build release binary (static libopus & sqlite3)
+        run: |
+          cargo build --release --locked --bin hz
+          strip target/release/hz
+          chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh
+      - name: Package .deb (Debian / Ubuntu 22.04+ / Linux Mint / Kali / Pop!_OS / Zorin)
+        run: |
+          mkdir -p dist pkg_deb/DEBIAN pkg_deb/usr/bin pkg_deb/usr/share/applications pkg_deb/usr/share/icons/hicolor/256x256/apps
+          cp target/release/hz pkg_deb/usr/bin/hz
+          cp packaging/linux/hieu.hz.desktop pkg_deb/usr/share/applications/hieu.hz.desktop
+          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/hz.png
+          install -d pkg_deb/usr/share/doc/hz
+          install -m 644 LICENSE-MIT LICENSE-APACHE pkg_deb/usr/share/doc/hz/
+          cat > pkg_deb/DEBIAN/control << EOF
+          Package: hz
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libasound2 | libasound2t64, libx11-6, libxcb1, libxkbcommon0, libgl1
+          Recommends: ffmpeg, zenity, xclip, wl-clipboard, fonts-noto-core
+          Maintainer: Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>
+          Description: Gia Lô is a lightweight native Zalo PC client written in Rust
+          EOF
+          dpkg-deb --build --root-owner-group pkg_deb "dist/hz_${VERSION}_amd64.deb"
+      - name: Package .rpm (Fedora / RHEL / Rocky / AlmaLinux / CentOS / openSUSE)
+        run: |
+          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > rpmbuild/SPECS/hz.spec << 'EOF'
+          Name:           hz
+          Version:        @VERSION@
+          Release:        1
+          Summary:        Gia Lô - Native Rust Zalo Desktop Client
+          License:        MIT OR Apache-2.0
+          URL:            https://github.com/phamduchieu3112/hz
+          BuildArch:      x86_64
+          AutoReqProv:    no
+          Requires:       alsa-lib, libX11, libxcb, libxkbcommon
+
+          %description
+          Lightweight native Zalo Desktop Client written in Rust (eframe/egui + ratatui).
+
+          %install
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
+          install -m 755 %{_topdir}/../target/release/hz %{buildroot}/usr/bin/hz
+          install -m 644 %{_topdir}/../packaging/linux/hieu.hz.desktop %{buildroot}/usr/share/applications/hieu.hz.desktop
+          install -m 644 %{_topdir}/../src/assets/app_icon.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/hz.png
+
+          mkdir -p %{buildroot}%{_licensedir}/hz
+          install -m 644 %{_topdir}/../LICENSE-MIT %{_topdir}/../LICENSE-APACHE %{buildroot}%{_licensedir}/hz/
+
+          %files
+          %license %{_licensedir}/hz/LICENSE-MIT %{_licensedir}/hz/LICENSE-APACHE
+          /usr/bin/hz
+          /usr/share/applications/hieu.hz.desktop
+          /usr/share/icons/hicolor/256x256/apps/hz.png
+          EOF
+          sed -i "s/@VERSION@/${VERSION}/" rpmbuild/SPECS/hz.spec
+          rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/hz.spec
+          cp rpmbuild/RPMS/x86_64/*.rpm "dist/hz-${VERSION}-1.x86_64.rpm"
+      - name: Package .AppImage (Universal single-file executable for all Linux distros)
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/hz AppDir/usr/bin/hz
+          cp packaging/linux/hieu.hz.desktop AppDir/hieu.hz.desktop
+          cp packaging/linux/hieu.hz.desktop AppDir/usr/share/applications/hieu.hz.desktop
+          cp src/assets/app_icon.png AppDir/hz.png
+          cp src/assets/app_icon.png AppDir/.DirIcon
+          mkdir -p AppDir/usr/share/doc/hz
+          cp LICENSE-MIT LICENSE-APACHE AppDir/usr/share/doc/hz/
+          cp src/assets/app_icon.png AppDir/usr/share/icons/hicolor/256x256/apps/hz.png
+          cat > AppDir/AppRun << 'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          if [ $# -eq 0 ]; then
+              exec "${HERE}/usr/bin/hz" --gui
+          else
+              exec "${HERE}/usr/bin/hz" "$@"
+          fi
+          EOF
+          chmod +x AppDir/AppRun
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "dist/hz-${VERSION}-x86_64.AppImage"
+          chmod +x "dist/hz-${VERSION}-x86_64.AppImage"
+      - name: Package portable .tar.gz with universal install.sh (Arch / Manjaro / Gentoo / Void / any Linux)
+        run: |
+          STAGE="hz-${VERSION}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/hz "$STAGE/hz"
+          cp packaging/linux/install.sh "$STAGE/install.sh"
+          cp packaging/linux/uninstall.sh "$STAGE/uninstall.sh"
+          cp packaging/linux/hieu.hz.desktop "$STAGE/hieu.hz.desktop"
+          cp src/assets/app_icon.png "$STAGE/hz.png"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          install -d "$STAGE/docs/assets"
+          install -m 644 docs/assets/{app_icon_512.png,security-vi.svg,warning-vi.svg} "$STAGE/docs/assets/"
+          chmod +x "$STAGE/hz" "$STAGE/install.sh" "$STAGE/uninstall.sh"
+          tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hz-linux-packages
+          path: dist/*
+
+  # 2. Legacy Linux build on Debian 11 Bullseye (glibc 2.31) for older distros (Ubuntu 20.04, Debian 11, Mint 20, RHEL/Rocky 8.x/9.x)
+  linux-legacy-glibc231:
+    name: Linux Legacy glibc 2.31 (Debian 11 / Ubuntu 20.04+)
+    needs: [prepare, test]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    container:
+      image: rust:bullseye
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies & update Rust stable (Debian 11 Bullseye)
+        run: |
+          sed -i '/bullseye-security/d' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          apt-get update
+          apt-get install -y --no-upgrade build-essential cmake pkg-config \
+            libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
+            libgtk-3-dev
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bullseye-glibc231
+      - name: Build legacy release binary & .deb + .tar.gz
+        run: |
+          cargo build --release --locked --bin hz
+          strip target/release/hz
+          chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh
+          mkdir -p dist pkg_deb/DEBIAN pkg_deb/usr/bin pkg_deb/usr/share/applications pkg_deb/usr/share/icons/hicolor/256x256/apps
+          cp target/release/hz pkg_deb/usr/bin/hz
+          cp packaging/linux/hieu.hz.desktop pkg_deb/usr/share/applications/hieu.hz.desktop
+          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/hz.png
+          install -d pkg_deb/usr/share/doc/hz
+          install -m 644 LICENSE-MIT LICENSE-APACHE pkg_deb/usr/share/doc/hz/
+          cat > pkg_deb/DEBIAN/control << EOF
+          Package: hz
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.31), libasound2 | libasound2t64
+          Recommends: ffmpeg, zenity, xclip, wl-clipboard, fonts-noto-core
+          Maintainer: Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>
+          Description: Gia Lô is a lightweight native Zalo PC client written in Rust (glibc 2.31+ compatible)
+          EOF
+          dpkg-deb --build --root-owner-group pkg_deb "dist/hz_${VERSION}_legacy_glibc2.31_amd64.deb"
+
+          STAGE="hz-${VERSION}-linux-x86_64-legacy-glibc2.31"
+          mkdir -p "$STAGE"
+          cp target/release/hz "$STAGE/hz"
+          cp packaging/linux/install.sh "$STAGE/install.sh"
+          cp packaging/linux/uninstall.sh "$STAGE/uninstall.sh"
+          cp packaging/linux/hieu.hz.desktop "$STAGE/hieu.hz.desktop"
+          cp src/assets/app_icon.png "$STAGE/hz.png"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          install -d "$STAGE/docs/assets"
+          install -m 644 docs/assets/{app_icon_512.png,security-vi.svg,warning-vi.svg} "$STAGE/docs/assets/"
+          chmod +x "$STAGE/hz" "$STAGE/install.sh" "$STAGE/uninstall.sh"
+          tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hz-linux-legacy
+          path: dist/*
+
+  windows-exe:
+    name: Windows (MSVC x86_64 + .exe)
+    needs: [prepare, test]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce repository invariants
+        run: python scripts/check_invariants.py
+      - name: Run test suite
+        run: cargo test --locked
+      - name: Build release binary & installer
+        shell: pwsh
+        run: |
+          $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
+          if (-not $ffmpeg) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+          }
+          # Bundle the real executable when Chocolatey exposes a shim.
+          $chocoFfmpeg = Get-ChildItem "$env:ChocolateyInstall/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($chocoFfmpeg) { $ffmpeg = $chocoFfmpeg.FullName }
+          ./packaging/package-local.ps1 -FfmpegPath $ffmpeg
+          $portable = "hz-$($env:VERSION)-portable-windows-x86_64"
+          $archiveStage = Join-Path $env:RUNNER_TEMP $portable
+          New-Item -ItemType Directory -Force -Path "$archiveStage/docs/assets" | Out-Null
+          Copy-Item "dist/$portable.exe","README.md","LICENSE-MIT","LICENSE-APACHE" $archiveStage
+          Copy-Item "docs/assets/app_icon_512.png","docs/assets/security-vi.svg","docs/assets/warning-vi.svg" "$archiveStage/docs/assets"
+          Compress-Archive -Path "$archiveStage/*" -DestinationPath "dist/$portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hz-windows-exe
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  macos-dmg:
+    name: macOS (Apple Silicon arm64 + Intel x86_64 + Universal .dmg)
+    needs: [prepare, test]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-package')
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      LIBOPUS_STATIC: "1"
+      LIBOPUS_NO_PKG: "1"
+      OPUS_STATIC: "1"
+      OPUS_NO_PKG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure CMake is available (without Homebrew dynamic libopus)
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          cmake --version
+      - name: Run test suite
+        run: |
+          CMAKE_TOOLCHAIN_FILE="$PWD/packaging/macos/toolchain-arm64.cmake" \
+            cargo test --locked
+      - name: Build release binaries (Apple Silicon arm64 + Intel x86_64 + Universal) & .dmg packages
+        run: |
+          set -euo pipefail
+          VER="${VERSION:-0.0.3}"
+
+          echo "=== [1/4] Building Apple Silicon (aarch64-apple-darwin) ==="
+          CMAKE_TOOLCHAIN_FILE="$PWD/packaging/macos/toolchain-arm64.cmake" \
+            cargo build --release --locked --target aarch64-apple-darwin --bin hz
+
+          echo "=== [2/4] Building Mac Intel (x86_64-apple-darwin) ==="
+          CMAKE_TOOLCHAIN_FILE="$PWD/packaging/macos/toolchain-x86_64.cmake" \
+            cargo build --release --locked --target x86_64-apple-darwin --bin hz
+
+          echo "=== [3/4] Creating Universal Binary (arm64 + x86_64) via lipo ==="
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/hz \
+            target/x86_64-apple-darwin/release/hz \
+            -output target/universal-apple-darwin/release/hz
+          lipo -info target/universal-apple-darwin/release/hz
+
+          echo "=== Verifying zero Homebrew dynamic library dependencies ==="
+          otool -L target/aarch64-apple-darwin/release/hz
+          otool -L target/x86_64-apple-darwin/release/hz
+          if otool -L target/universal-apple-darwin/release/hz | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: Binary still links against Homebrew dylib!"
+            exit 1
+          fi
+
+          mkdir -p dist
+
+          package_dmg() {
+            local bin_path="$1"
+            local dmg_out="$2"
+            local vol_name="$3"
+            local stage_dir
+            stage_dir="$(mktemp -d)"
+            mkdir -p "$stage_dir/Gia Lô.app/Contents/MacOS"
+            mkdir -p "$stage_dir/Gia Lô.app/Contents/Resources"
+            cp "$bin_path" "$stage_dir/Gia Lô.app/Contents/MacOS/hz"
+            chmod +x "$stage_dir/Gia Lô.app/Contents/MacOS/hz"
+            case "$bin_path" in
+              target/aarch64-*) swift_targets="arm64-apple-macosx11.0" ;;
+              target/x86_64-*) swift_targets="x86_64-apple-macosx11.0" ;;
+              *) swift_targets="arm64-apple-macosx11.0,x86_64-apple-macosx11.0" ;;
+            esac
+            # Public builds deliberately omit externally licensed codec JS/WASM.
+            env -u HISTORY_CODEC_ASSETS SWIFT_TARGETS="$swift_targets" bash native/macos/build-native-helpers.sh "$stage_dir/Gia Lô.app"
+            helper_arches="$(lipo -archs "$bin_path" | xargs | tr ' ' ',')"
+            python3 packaging/macos/validate-native-bundle.py "$stage_dir/Gia Lô.app" --arches "$helper_arches"
+            cp packaging/macos/Info.plist "$stage_dir/Gia Lô.app/Contents/Info.plist"
+            plutil -replace CFBundleShortVersionString -string "$VER" "$stage_dir/Gia Lô.app/Contents/Info.plist"
+            printf 'APPL????' > "$stage_dir/Gia Lô.app/Contents/PkgInfo"
+            cp packaging/macos/AppIcon.icns LICENSE-MIT LICENSE-APACHE "$stage_dir/Gia Lô.app/Contents/Resources/"
+            xattr -cr "$stage_dir/Gia Lô.app" || true
+            codesign --force --sign - "$stage_dir/Gia Lô.app/Contents/Helpers/DailyNotifier.app"
+            codesign --force --deep --sign - "$stage_dir/Gia Lô.app"
+            codesign --verify --deep --strict "$stage_dir/Gia Lô.app"
+            ln -s /Applications "$stage_dir/Applications"
+
+            for attempt in 1 2 3 4 5; do
+              if hdiutil create -volname "$vol_name" -srcfolder "$stage_dir" -ov -fs HFS+ -format UDZO "$dmg_out"; then
+                break
+              fi
+              echo "hdiutil attempt $attempt failed, retrying in 3s..."
+              sleep 3
+            done
+            rm -rf "$stage_dir"
+            test -f "$dmg_out"
+          }
+
+          echo "=== [4/4] Packaging .dmg installers (Apple Silicon, Intel, Universal) ==="
+          package_dmg "target/aarch64-apple-darwin/release/hz" "dist/hz-${VER}-macos-arm64.dmg" "Gia Lô (Apple Silicon)"
+          package_dmg "target/x86_64-apple-darwin/release/hz" "dist/hz-${VER}-macos-x86_64.dmg" "Gia Lô (Intel)"
+          package_dmg "target/universal-apple-darwin/release/hz" "dist/hz-${VER}-macos.dmg" "Gia Lô"
+          python3 tests/native_packaging.py
+          ls -lh dist/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hz-macos-dmg
+          path: dist/*.dmg
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, test, linux-packages, linux-legacy-glibc231, windows-exe, macos-dmg]
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) && needs.prepare.result == 'success' && needs.test.result == 'success' && needs.linux-packages.result == 'success' && needs.linux-legacy-glibc231.result == 'success' && needs.windows-exe.result == 'success' && needs.macos-dmg.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt & latest.json update manifest
+        run: |
+          set -euo pipefail
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          VER="${VERSION}"
+          TAG="${TAG_NAME}"
+          python3 - << 'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          tag = os.environ["TAG_NAME"]
+          repo = "https://github.com/phamduchieu3112/hz"
+          assets = []
+          for line in Path("SHA256SUMS.txt").read_text().splitlines():
+              parts = line.strip().split(None, 1)
+              if len(parts) != 2:
+                  continue
+              sha256_hex, name = parts[0], parts[1].lstrip("*")
+              p = Path(name)
+              if not p.is_file():
+                  continue
+              assets.append({
+                  "name": name,
+                  "sha256": sha256_hex,
+                  "size": p.stat().st_size,
+                  "browser_download_url": f"{repo}/releases/download/{tag}/{name}",
+              })
+          manifest = {
+              "schema_version": 1,
+              "version": ver,
+              "tag_name": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "repository": repo,
+              "release_url": f"{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          cat SHA256SUMS.txt
+          cat latest.json
+      - name: Prepare release notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n\n' 'Xem [hướng dẫn cài đặt](https://github.com/phamduchieu3112/hz/blob/main/docs/CAI_DAT.md) và [tính năng & giới hạn](https://github.com/phamduchieu3112/hz/blob/main/docs/TINH_NANG.md).'
+            awk -v version="$VERSION" '
+              index($0, "## [" version "] - ") == 1 { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+              END { if (!found) exit 1 }
+            ' CHANGELOG.md
+          } > release-notes.md
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag_name }}
+          name: Gia Lô ${{ needs.prepare.outputs.tag_name }}
+          files: release_assets/*
+          body_path: release-notes.md
