@@ -71,6 +71,8 @@ Gói `.tar.gz` kèm sẵn `install.sh` và `uninstall.sh`.
 
 ## Windows (x64)
 
+Từ v0.1.5, bộ cài Windows x64 đi kèm thư viện Microsoft Visual C++ trong thư mục ứng dụng. Bạn có thể chạy bộ cài khi không có mạng và nâng cấp trực tiếp từ Hz v0.1.4, giữ nguyên phiên đăng nhập và dữ liệu cục bộ.
+
 - **Bộ cài đặt:** `hz-<version>-setup-windows-x86_64.exe` — chạy và làm theo hướng dẫn.
 - **Bản chạy ngay (Portable):** `hz-<version>-portable-windows-x86_64.exe` hoặc gói nén `hz-<version>-portable-windows-x86_64.zip` — không cần cài đặt.
 
