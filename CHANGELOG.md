@@ -5,6 +5,17 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-08
+
+### Sửa lỗi
+
+- Bản cài Windows được nhận diện theo thông tin cài đặt của Inno Setup. Trình cập nhật chọn bộ cài Setup để chuyển thư mục chương trình khi cần và cập nhật phiên bản trong danh sách ứng dụng Windows.
+- Gia Lô lưu thiết lập rồi thoát sau khi mở bộ cài, giúp tránh khóa tệp trong lúc nâng cấp. Bản portable tiếp tục cập nhật bằng cách thay thế tệp chương trình tại chỗ.
+
+### Lưu ý khi nâng cấp
+
+- Trình cập nhật trong v0.1.6 và các bản cũ có thể vẫn chọn tệp portable. Bộ cài Setup v0.1.7 hỗ trợ nâng cấp trực tiếp các bản cài đó.
+
 ## [0.1.6] - 2026-12-08
 
 ### Thay đổi
