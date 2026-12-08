@@ -7089,21 +7089,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 )
                                 .await
                                 {
-                                    Ok(restarting) => {
-                                        if restarting {
-                                            let _ = gui_tx_clone.send(
-                                                GuiEvent::UpdateAppliedAndRestarting(target_version),
-                                            );
-                                        } else {
-                                            let _ = gui_tx_clone.send(
-                                                GuiEvent::UpdateDownloadStatus {
-                                                    downloading: false,
-                                                    message: format!(
-                                                        "Đã tải và mở bộ cài đặt {asset_name} (v{target_version})"
-                                                    ),
-                                                },
-                                            );
-                                        }
+                                    Ok(UpdateOutcome::Restarting) => {
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::UpdateAppliedAndRestarting(target_version),
+                                        );
+                                    }
+                                    #[cfg(windows)]
+                                    Ok(UpdateOutcome::WindowsSetupOpened) => {
+                                        let _ = gui_tx_clone.send(
+                                            GuiEvent::UpdateWindowsSetupOpened(target_version),
+                                        );
+                                    }
+                                    Ok(UpdateOutcome::InstallerOpened) => {
+                                        let _ = gui_tx_clone.send(GuiEvent::UpdateDownloadStatus {
+                                            downloading: false,
+                                            message: format!(
+                                                "Đã tải và mở bộ cài đặt {asset_name} (v{target_version})"
+                                            ),
+                                        });
                                     }
                                     Err(e) => {
                                         let _ = gui_tx_clone.send(GuiEvent::UpdateDownloadStatus {
@@ -7614,12 +7617,19 @@ pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, S
         return Err("Không truy cập được máy chủ GitHub Releases API".into());
     };
 
-    let mut meta = crate::updater::parse_github_release_value(
+    #[cfg(windows)]
+    let windows_mode = tokio::task::spawn_blocking(crate::updater::windows_install_mode)
+        .await
+        .map_err(|err| format!("Không thể xác định kiểu cài đặt Windows: {err}"))?;
+    #[cfg(not(windows))]
+    let windows_mode = crate::updater::WindowsInstallMode::Portable;
+    let mut meta = crate::updater::parse_github_release_for_install_mode(
         &rel,
         &current_ver,
         GITHUB_REPO,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        windows_mode,
     );
 
     if meta.expected_sha256.is_none() {
@@ -7647,9 +7657,15 @@ pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, S
     })
 }
 
-/// Stream-download the release asset from GitHub Releases with real-time progress reporting,
-/// verify binary integrity (PE/ELF magic + SHA-256 checksum when provided) via [`crate::updater`],
-/// and atomically replace the running executable in-place with automatic rollback on failure.
+enum UpdateOutcome {
+    Restarting,
+    InstallerOpened,
+    #[cfg(windows)]
+    WindowsSetupOpened,
+}
+
+/// Stream-download a release asset with progress and validate its signature and checksum via [`crate::updater`],
+/// then open the installer or replace and relaunch a portable executable.
 async fn apply_github_release_update(
     download_url: &str,
     asset_name: &str,
@@ -7657,7 +7673,7 @@ async fn apply_github_release_update(
     expected_sha256: Option<&str>,
     gui_tx: &GuiTx,
     ctx: &egui::Context,
-) -> Result<bool, String> {
+) -> Result<UpdateOutcome, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("hz/{target_version}"))
         .timeout(Duration::from_secs(240))
@@ -7679,9 +7695,9 @@ async fn apply_github_release_update(
     .await?;
 
     let name_low = asset_name.to_lowercase();
-    let is_portable_bin =
-        (cfg!(target_os = "windows") && name_low.ends_with(".exe") && !name_low.contains("setup"))
-            || (cfg!(target_os = "linux") && name_low.ends_with(".appimage"));
+    let is_windows_setup = cfg!(windows) && crate::updater::is_windows_setup_executable(&name_low);
+    let is_portable_bin = (cfg!(windows) && name_low.ends_with(".exe") && !is_windows_setup)
+        || (cfg!(target_os = "linux") && name_low.ends_with(".appimage"));
 
     if is_portable_bin {
         let exe_path = std::env::current_exe().map(|exe| {
@@ -7712,7 +7728,7 @@ async fn apply_github_release_update(
                                 .spawn()
                                 .is_ok()
                             {
-                                return Ok(true);
+                                return Ok(UpdateOutcome::Restarting);
                             }
                             let _ = std::fs::rename(&old_path, &exe_path);
                         } else {
@@ -7738,7 +7754,7 @@ async fn apply_github_release_update(
                 )
                 .is_ok()
                 {
-                    return Ok(true);
+                    return Ok(UpdateOutcome::Restarting);
                 }
             }
         }
@@ -7763,10 +7779,12 @@ async fn apply_github_release_update(
         |installer_path| {
             #[cfg(target_os = "windows")]
             {
-                std::process::Command::new(installer_path)
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                let mut setup = std::process::Command::new(installer_path);
+                if let Some(directory) = installer_path.parent() {
+                    // Avoid holding the old install directory as Setup's working directory.
+                    setup.current_dir(directory);
+                }
+                setup.spawn().map(|_| ()).map_err(|e| e.to_string())
             }
             #[cfg(target_os = "macos")]
             {
@@ -7786,7 +7804,11 @@ async fn apply_github_release_update(
             }
         },
     )?;
-    Ok(false)
+    #[cfg(windows)]
+    if is_windows_setup {
+        return Ok(UpdateOutcome::WindowsSetupOpened);
+    }
+    Ok(UpdateOutcome::InstallerOpened)
 }
 
 /// Stream an HTTP response body chunk-by-chunk directly into a newly created unique file on disk,

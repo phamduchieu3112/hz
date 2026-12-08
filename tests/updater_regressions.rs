@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zalo_rust::updater::{
-    download_release, install_release, stage_portable_release, validate_asset_name, DownloadLimits,
-    DownloadRequest, InstallTarget,
+    download_release, install_release, parse_github_release_for_install_mode,
+    stage_portable_release, validate_asset_name, DownloadLimits, DownloadRequest, InstallTarget,
+    WindowsInstallMode,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -497,4 +498,86 @@ fn portable_target_rejects_root_appdir() {
         Some("/".into()),
     );
     assert_eq!(target, exe);
+}
+
+const WINDOWS_PORTABLE: &str = "hz-0.1.6-portable-windows-x86_64.exe";
+const WINDOWS_SETUP: &str = "hz-0.1.6-setup-windows-x86_64.exe";
+const WINDOWS_INSTALLER: &str = "Gia-Lo-0.1.6-INSTALLER-x86_64.EXE";
+
+fn windows_release(assets: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "tag_name": "v0.1.6",
+        "assets": assets.iter().enumerate().map(|(index, name)| serde_json::json!({
+            "name": name,
+            "browser_download_url": format!("https://example.test/{index}"),
+            "size": index + 1,
+            "digest": format!("sha256:{index:064x}"),
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[test]
+fn windows_install_selects_setup_metadata_even_when_portable_is_listed_first() {
+    let release = windows_release(&[WINDOWS_PORTABLE, WINDOWS_SETUP]);
+    let meta = parse_github_release_for_install_mode(
+        &release,
+        "0.1.5",
+        "owner/repo",
+        "windows",
+        "x86_64",
+        WindowsInstallMode::Installed,
+    );
+    assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_SETUP));
+    assert_eq!(meta.download_url.as_deref(), Some("https://example.test/1"));
+    assert_eq!(meta.asset_size, 2);
+    assert_eq!(meta.expected_sha256, Some(format!("{:064x}", 1)));
+}
+
+#[test]
+fn windows_portable_prefers_in_place_asset_even_when_setup_is_listed_first() {
+    let release = windows_release(&[WINDOWS_SETUP, WINDOWS_PORTABLE]);
+    let meta = parse_github_release_for_install_mode(
+        &release,
+        "0.1.5",
+        "owner/repo",
+        "windows",
+        "x86_64",
+        WindowsInstallMode::Portable,
+    );
+    assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_PORTABLE));
+}
+
+#[test]
+fn windows_install_prefers_compatible_installer_executable() {
+    let release = windows_release(&["hz-arm64-setup.exe", WINDOWS_PORTABLE, WINDOWS_INSTALLER]);
+    let meta = parse_github_release_for_install_mode(
+        &release,
+        "0.1.5",
+        "owner/repo",
+        "windows",
+        "x86_64",
+        WindowsInstallMode::Installed,
+    );
+    assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_INSTALLER));
+}
+
+#[test]
+fn windows_install_does_not_fall_back_to_portable_assets() {
+    for release in [
+        windows_release(&[WINDOWS_PORTABLE, "hz-arm64-setup.exe"]),
+        serde_json::json!({"version": "0.1.6", "sha256": "1".repeat(64)}),
+    ] {
+        let meta = parse_github_release_for_install_mode(
+            &release,
+            "0.1.5",
+            "owner/repo",
+            "windows",
+            "x86_64",
+            WindowsInstallMode::Installed,
+        );
+        assert!(meta.has_update);
+        assert_eq!(meta.asset_name, None);
+        assert_eq!(meta.download_url, None);
+        assert_eq!(meta.expected_sha256, None);
+    }
 }
