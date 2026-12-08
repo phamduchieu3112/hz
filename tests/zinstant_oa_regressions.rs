@@ -45,14 +45,8 @@ fn bundle_data_post_extracts_banner_title_desc_and_url_without_network() {
         card.banner_thumb.as_deref(),
         Some("https://fixture.zadn.vn/cover.jpg")
     );
-    assert_eq!(
-        card.title.as_deref(),
-        Some("📢 Bản tin minh họa")
-    );
-    assert_eq!(
-        card.description.as_deref(),
-        Some("✨ Nội dung minh họa.")
-    );
+    assert_eq!(card.title.as_deref(), Some("📢 Bản tin minh họa"));
+    assert_eq!(card.description.as_deref(), Some("✨ Nội dung minh họa."));
     assert_eq!(
         card.url.as_deref(),
         Some("https://example.invalid/post/demo")
@@ -183,7 +177,10 @@ fn effective_oa_card_upgrades_bare_cached_message_and_persists_in_store() {
         "customMsg": { "msg": { "vi": "✨ Nâng cao an toàn với Zalo" } }
     });
     let mut fields = BTreeMap::new();
-    fields.insert("content".to_string(), json!({ "params": params.to_string() }));
+    fields.insert(
+        "content".to_string(),
+        json!({ "params": params.to_string() }),
+    );
     let msg = ChatMessage {
         kind: MessageKind::WebContent,
         wire_ref: WireMessageRef {
@@ -224,7 +221,9 @@ fn effective_oa_card_upgrades_bare_cached_message_and_persists_in_store() {
     let mut hydrated = upgraded.clone();
     hydrated.banner_thumb = Some("https://fixture.zadn.vn/upload/banner.webp".to_string());
     hydrated.title = Some("✨ Nâng cao an toàn cùng Zalo".to_string());
-    assert!(store.update_message_oa_card("msg_zinst_1", &hydrated).unwrap());
+    assert!(store
+        .update_message_oa_card("msg_zinst_1", &hydrated)
+        .unwrap());
 
     let loaded = store.messages_for("995144610173421775", 10).unwrap();
     assert_eq!(loaded.len(), 1);

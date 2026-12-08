@@ -359,13 +359,14 @@ impl ChatMessage {
         let cur_oa_richness = self.oa_card.as_ref().map_or(0, OaRichCard::richness);
         let gained_oa_card = allows_media
             && incoming
-            .oa_card
-            .as_ref()
-            .is_some_and(|c| c.richness() > cur_oa_richness);
+                .oa_card
+                .as_ref()
+                .is_some_and(|c| c.richness() > cur_oa_richness);
         if gained_oa_card {
             self.oa_card = incoming.oa_card.clone();
         }
-        let gained_media_size = allows_media && self.media_size.is_none() && incoming.media_size.is_some();
+        let gained_media_size =
+            allows_media && self.media_size.is_none() && incoming.media_size.is_some();
         if gained_media_size {
             self.media_size = incoming.media_size;
         }
@@ -440,7 +441,11 @@ impl ChatMessage {
         if self.link_title.as_deref() == Some("sendBubbleMessage") {
             return None;
         }
-        if self.link_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+        if self
+            .link_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
             return None;
         }
         let banner_thumb = self
@@ -3093,7 +3098,10 @@ fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
             let mut nums = txt.lines().filter_map(|l| l.trim().parse::<f64>().ok());
             let w = nums.next().map(|v| v as u32).unwrap_or(0);
             let h = nums.next().map(|v| v as u32).unwrap_or(0);
-            let dur = nums.next().map(|v| (v * 1000.0).max(0.0) as u64).unwrap_or(0);
+            let dur = nums
+                .next()
+                .map(|v| (v * 1000.0).max(0.0) as u64)
+                .unwrap_or(0);
             if w > 0 || h > 0 || dur > 0 {
                 return (
                     dur,
@@ -3113,21 +3121,19 @@ fn generate_video_thumbnail_jpeg(
 ) -> Option<Vec<u8>> {
     for ss in ["00:00:00.5", "0"] {
         let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-y", "-ss", ss, "-i"])
-            .arg(video_path)
-            .args([
-                "-vframes",
-                "1",
-                "-vf",
-                "scale=640:-2",
-                "-f",
-                "image2",
-                "-vcodec",
-                "mjpeg",
-                "-q:v",
-                "4",
-                "pipe:1",
-            ]);
+        cmd.args(["-y", "-ss", ss, "-i"]).arg(video_path).args([
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "-f",
+            "image2",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "4",
+            "pipe:1",
+        ]);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -3140,7 +3146,11 @@ fn generate_video_thumbnail_jpeg(
         }
     }
 
-    let (tw, th) = if height > width { (270u32, 480u32) } else { (480u32, 270u32) };
+    let (tw, th) = if height > width {
+        (270u32, 480u32)
+    } else {
+        (480u32, 270u32)
+    };
     let mut img = image::RgbImage::from_pixel(tw, th, image::Rgb([24, 30, 42]));
     let cx = (tw / 2) as i32;
     let cy = (th / 2) as i32;
@@ -3157,7 +3167,10 @@ fn generate_video_thumbnail_jpeg(
     }
     let mut buf = Vec::new();
     image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+        .write_to(
+            &mut std::io::Cursor::new(&mut buf),
+            image::ImageFormat::Jpeg,
+        )
         .ok()?;
     Some(buf)
 }
@@ -3196,12 +3209,21 @@ async fn upload_video_thumbnail(
         s.common_params()
     );
     let up_raw = s
-        .post_multipart(&url, "chunkContent", "video_thumb.jpg", "image/jpeg", jpeg_bytes)
+        .post_multipart(
+            &url,
+            "chunkContent",
+            "video_thumb.jpg",
+            "image/jpeg",
+            jpeg_bytes,
+        )
         .await
         .ok()?;
     let dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
     let data_node = dec.get("data").unwrap_or(&dec);
-    pick_str(data_node, &["normalUrl", "thumbUrl", "hdUrl", "oriUrl", "url"])
+    pick_str(
+        data_node,
+        &["normalUrl", "thumbUrl", "hdUrl", "oriUrl", "url"],
+    )
 }
 
 /// Video metadata sent with a native attachment forward.
@@ -5571,14 +5593,9 @@ pub(crate) fn quote_preview_text(quoted: &ChatMessage) -> String {
                 .as_deref()
                 .is_some_and(is_zalo_photo_cdn_url)));
     if is_photo_like {
-        let cap = clean_media_quote_caption(Some(raw_text), false, &["Hình ảnh", "Photo"])
-            .or_else(|| {
-                clean_media_quote_caption(
-                    quoted.link_desc.as_deref(),
-                    true,
-                    &["Hình ảnh", "Photo"],
-                )
-            });
+        let cap = clean_media_quote_caption(Some(raw_text), false, &["Hình ảnh", "Photo"]).or_else(
+            || clean_media_quote_caption(quoted.link_desc.as_deref(), true, &["Hình ảnh", "Photo"]),
+        );
         return format_media_quote_label("[Hình ảnh]", Some("[Photo]"), cap);
     }
     if quoted.kind == crate::message_model::MessageKind::File
@@ -5586,7 +5603,8 @@ pub(crate) fn quote_preview_text(quoted: &ChatMessage) -> String {
         || raw_text == "[Tập tin]"
         || raw_text.starts_with("[Tập tin] ")
     {
-        if raw_text.starts_with("[Tập tin] ") && !raw_text.to_ascii_lowercase().contains("renewmedia")
+        if raw_text.starts_with("[Tập tin] ")
+            && !raw_text.to_ascii_lowercase().contains("renewmedia")
         {
             return raw_text.to_string();
         }
@@ -5736,10 +5754,11 @@ fn resolve_quote_text(q: &Value) -> Option<String> {
         .and_then(|o| quote_attach_str(o, &["action"]))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let attach_title_raw = meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
-    let attach_desc_raw = link_desc
-        .as_deref()
-        .or_else(|| meta_obj.and_then(|o| quote_attach_str(o, &["description", "caption", "desc"])));
+    let attach_title_raw =
+        meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
+    let attach_desc_raw = link_desc.as_deref().or_else(|| {
+        meta_obj.and_then(|o| quote_attach_str(o, &["description", "caption", "desc"]))
+    });
 
     if matches!(q_type.as_str(), "chat.undo" | "undo") {
         return Some("[Tin nhắn đã thu hồi]".to_string());
@@ -5841,7 +5860,8 @@ fn resolve_quote_text(q: &Value) -> Option<String> {
                 return Some(msg.to_string());
             }
         }
-        let title_for_file = meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
+        let title_for_file =
+            meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
         let owned_param_name = meta_obj
             .and_then(|o| o.get("params"))
             .and_then(parse_embedded_json)
@@ -5887,22 +5907,19 @@ fn resolve_quote_text(q: &Value) -> Option<String> {
 
     let is_oa_or_poll = matches!(
         q_type.as_str(),
-        "chat.webcontent"
-            | "chat.webcontent.v2"
-            | "chat.ecard"
-            | "chat.list.action"
-            | "group.poll"
+        "chat.webcontent" | "chat.webcontent.v2" | "chat.ecard" | "chat.list.action" | "group.poll"
     );
     if is_oa_or_poll {
         if let Some(msg) = raw_msg_str {
             return Some(msg);
         }
         if let Some(card) = extract_oa_rich_card(&q_type, meta_val) {
-            if let Some(t) = card
-                .title
-                .or(card.description)
-                .or_else(|| card.items.into_iter().find(|it| !it.title.is_empty()).map(|it| it.title))
-            {
+            if let Some(t) = card.title.or(card.description).or_else(|| {
+                card.items
+                    .into_iter()
+                    .find(|it| !it.title.is_empty())
+                    .map(|it| it.title)
+            }) {
                 return Some(t);
             }
         }
@@ -5932,18 +5949,19 @@ fn resolve_quote_text(q: &Value) -> Option<String> {
     ) || has_photo_media_url;
     if is_photo_quote {
         let cap = clean_media_quote_caption(raw_msg_str.as_deref(), false, &["Hình ảnh", "Photo"])
-            .or_else(|| {
-                clean_media_quote_caption(attach_desc_raw, true, &["Hình ảnh", "Photo"])
-            })
-            .or_else(|| {
-                clean_media_quote_caption(attach_title_raw, true, &["Hình ảnh", "Photo"])
-            });
+            .or_else(|| clean_media_quote_caption(attach_desc_raw, true, &["Hình ảnh", "Photo"]))
+            .or_else(|| clean_media_quote_caption(attach_title_raw, true, &["Hình ảnh", "Photo"]));
         return Some(format_media_quote_label("[Hình ảnh]", Some("[Photo]"), cap));
     }
 
     if let Some(o) = meta_obj {
         if o.get("action").and_then(Value::as_str) == Some("rtf") {
-            if let Some(title) = o.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(title) = o
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if let Some(params_s) = o.get("params").and_then(Value::as_str) {
                     let formatted = format_incoming_zalo_rtf(title, params_s);
                     if !formatted.trim().is_empty() {
@@ -6004,23 +6022,35 @@ pub(crate) fn extract_quote_thumb_url(q: &Value) -> Option<(String, bool)> {
     let q_type = normalize_quote_type(q_obj);
     if matches!(
         q_type.as_str(),
-        "chat.undo" | "undo" | "chat.deleted" | "chat.vanish" | "chat.sticker" | "sticker"
-            | "chat.voice" | "voice" | "chat.file" | "file" | "share.file"
+        "chat.undo"
+            | "undo"
+            | "chat.deleted"
+            | "chat.vanish"
+            | "chat.sticker"
+            | "sticker"
+            | "chat.voice"
+            | "voice"
+            | "chat.file"
+            | "file"
+            | "share.file"
     ) {
         return None;
     }
-    let attach_val = q_obj.get("attach").and_then(parse_embedded_json).or_else(|| {
-        q_obj
-            .get("msg")
-            .or_else(|| q_obj.get("content"))
-            .and_then(|v| {
-                if v.is_object() || v.is_array() {
-                    Some(v.clone())
-                } else {
-                    parse_embedded_json(v)
-                }
-            })
-    })?;
+    let attach_val = q_obj
+        .get("attach")
+        .and_then(parse_embedded_json)
+        .or_else(|| {
+            q_obj
+                .get("msg")
+                .or_else(|| q_obj.get("content"))
+                .and_then(|v| {
+                    if v.is_object() || v.is_array() {
+                        Some(v.clone())
+                    } else {
+                        parse_embedded_json(v)
+                    }
+                })
+        })?;
     if extract_sticker_info(&attach_val).is_some() || quote_has_voice_params(&attach_val) {
         return None;
     }
@@ -6075,7 +6105,10 @@ fn merge_reply_metadata(existing: &mut ChatMessage, incoming: &ChatMessage) {
         && !is_missing_or_raw_quote_text(incoming.reply_to_text.as_deref())
     {
         if existing.reply_to_id.is_none() || incoming.reply_to_id.is_some() {
-            existing.reply_to_id = incoming.reply_to_id.clone().or_else(|| existing.reply_to_id.clone());
+            existing.reply_to_id = incoming
+                .reply_to_id
+                .clone()
+                .or_else(|| existing.reply_to_id.clone());
         }
         if existing.reply_to_sender.is_none() || incoming.reply_to_sender.is_some() {
             existing.reply_to_sender = incoming
@@ -6104,11 +6137,11 @@ pub(crate) fn repair_thread_quote_replies(messages: &mut [ChatMessage]) {
             msg.reply_to_text = None;
         }
         if is_missing_or_raw_quote_text(msg.reply_to_text.as_deref()) {
-            let wire_q = msg
-                .wire_ref
-                .fields
-                .get("quote")
-                .or_else(|| msg.history_source.as_ref().and_then(|v| v.pointer("/meta/quote")));
+            let wire_q = msg.wire_ref.fields.get("quote").or_else(|| {
+                msg.history_source
+                    .as_ref()
+                    .and_then(|v| v.pointer("/meta/quote"))
+            });
             if let Some(q) = wire_q {
                 let (q_id, q_sender, q_text) = extract_quote_reply_fields(q);
                 if msg.reply_to_id.is_none() {
@@ -6556,7 +6589,6 @@ pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-
 /// Special reaction code sent to clear all of our own reactions on a message (`rType = -1`, `rIcon = ""`).
 pub const CLEAR_REACTION_CODE: &str = "/-remove";
 
@@ -6793,8 +6825,7 @@ pub(crate) fn build_recall_payload(
     };
     let cli_id = if let Some(id) = backup_client_id {
         id
-    } else if !msg.client_message_id.trim().is_empty() && msg.client_message_id.trim() != "0"
-    {
+    } else if !msg.client_message_id.trim().is_empty() && msg.client_message_id.trim() != "0" {
         msg.client_message_id.trim().to_string()
     } else if let Some(h_cli) = msg
         .history_source
@@ -6921,7 +6952,10 @@ pub async fn recall_message(
         if st < 0 {
             crate::logger::log_error(
                 "chat::recall_message",
-                &format!("rejected msgId={} group={is_group} status={st} resp={dec}", msg.id),
+                &format!(
+                    "rejected msgId={} group={is_group} status={st} resp={dec}",
+                    msg.id
+                ),
             );
             anyhow::bail!("máy chủ từ chối thu hồi (status={st})");
         }
@@ -8200,7 +8234,9 @@ fn extract_content_text(v: &Value) -> Option<String> {
                                 }
                             }
                         }
-                        Value::String(s) if s.trim().starts_with('{') || s.trim().starts_with('[') => {
+                        Value::String(s)
+                            if s.trim().starts_with('{') || s.trim().starts_with('[') =>
+                        {
                             if let Some(inner) = extract_content_text(nested) {
                                 if !inner.is_empty() {
                                     return Some(inner);
@@ -8330,8 +8366,8 @@ pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
     }
     // Direct image file extensions anywhere (kể cả jxl/heic/avif Zalo dùng, #118)
     if [
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".jfif", ".tif", ".tiff",
-        ".tga", ".qoi", ".jxl", ".heic", ".heif", ".avif", ".svg",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".jfif", ".tif", ".tiff", ".tga",
+        ".qoi", ".jxl", ".heic", ".heif", ".avif", ".svg",
     ]
     .iter()
     .any(|ext| path_part.ends_with(ext))
@@ -8412,7 +8448,10 @@ fn strip_trailing_size_suffix(s: &str) -> &str {
     };
     let num = num.trim();
     let unit = unit.trim();
-    let valid_unit = matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB");
+    let valid_unit = matches!(
+        unit,
+        "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB"
+    );
     let valid_num = !num.is_empty()
         && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && num.bytes().filter(|&b| b == b'.').count() <= 1
@@ -8507,7 +8546,10 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
 
 pub(crate) fn is_video_file_extension(ext: &str) -> bool {
     matches!(
-        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        ext.trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
         "mp4" | "mov" | "mkv" | "webm" | "avi"
     )
 }
@@ -8537,15 +8579,20 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
             // href là chính, nhưng nhiều payload ảnh/video chỉ có normalUrl/hdUrl/oriUrl/url/videoUrl
             // hoặc mỗi thumb (#118) — fallback theo thứ tự để không mất URL.
             let href = [
-                "href", "normalUrl", "hdUrl", "oriUrl", "url", "videoUrl", "playUrl", "thumb",
+                "href",
+                "normalUrl",
+                "hdUrl",
+                "oriUrl",
+                "url",
+                "videoUrl",
+                "playUrl",
+                "thumb",
                 "hd",
             ]
             .iter()
             .filter_map(|k| o.get(*k).and_then(Value::as_str))
             .map(str::trim)
-            .find(|h| {
-                !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://"))
-            })
+            .find(|h| !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://")))
             .map(str::to_string);
             let Some(url) = href else {
                 return (None, None, None, None, None);
@@ -8690,8 +8737,7 @@ fn parse_embedded_json(v: &Value) -> Option<Value> {
         Value::Object(_) | Value::Array(_) => Some(v.clone()),
         Value::String(s) => {
             let t = s.trim();
-            if (t.starts_with('{') && t.ends_with('}'))
-                || (t.starts_with('[') && t.ends_with(']'))
+            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
             {
                 serde_json::from_str::<Value>(t).ok()
             } else {
@@ -8722,9 +8768,7 @@ fn pick_action_url(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<
     keys.iter()
         .filter_map(|k| o.get(*k).and_then(Value::as_str))
         .map(str::trim)
-        .find(|s| {
-            s.starts_with("http://") || s.starts_with("https://") || s.starts_with("zalo://")
-        })
+        .find(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("zalo://"))
         .map(str::to_string)
 }
 
@@ -8937,7 +8981,11 @@ pub fn is_allowed_zinstant_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     host == "zadn.vn" || host.ends_with(".zadn.vn")
 }
 
@@ -8988,10 +9036,7 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
         .or(params_val.as_ref());
 
     if msg_type == "chat.ecard" {
-        let ecard_type = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let ecard_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
         if ecard_type == "7" || ecard_type == "client.onboarding" {
             return None;
         }
@@ -9090,7 +9135,8 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
         }
     }
 
-    let has_http_href = pick_http_url(obj, &["href", "normalUrl", "hdUrl", "oriUrl", "url"]).is_some();
+    let has_http_href =
+        pick_http_url(obj, &["href", "normalUrl", "hdUrl", "oriUrl", "url"]).is_some();
     let banner_thumb = pick_http_url(
         obj,
         &["thumb", "thumbUrl", "image", "banner", "cover", "icon"],
@@ -9111,7 +9157,9 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
                 .and_then(|m| pick_nonempty_str(m, &["title", "name"]))
         });
     let description = pick_nonempty_str(obj, &["description", "caption", "subTitle"])
-        .or_else(|| post_obj.and_then(|p| pick_nonempty_str(p, &["description", "desc", "caption"])))
+        .or_else(|| {
+            post_obj.and_then(|p| pick_nonempty_str(p, &["description", "desc", "caption"]))
+        })
         .or_else(|| meta_val.and_then(extract_custom_msg_text))
         .or_else(|| {
             meta_val
@@ -9149,7 +9197,9 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
     }
 
     let is_miniapp = action_str.contains("miniapp")
-        || url.as_deref().is_some_and(|u| u.starts_with("zalo://") || u.contains("mini.zalo.me"))
+        || url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("zalo://") || u.contains("mini.zalo.me"))
         || meta_val
             .and_then(Value::as_object)
             .is_some_and(|m| m.contains_key("appId") || m.contains_key("miniAppId"));
@@ -9255,7 +9305,9 @@ fn parse_zinstant_attr_theme_urls(html: &str) -> std::collections::HashMap<Strin
     let Some(rel_end) = html[json_start..].find("</zinstant-attr-theme>") else {
         return map;
     };
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&html[json_start..json_start + rel_end]) else {
+    let Ok(Value::Array(entries)) =
+        serde_json::from_str::<Value>(&html[json_start..json_start + rel_end])
+    else {
         return map;
     };
     for entry in entries {
@@ -9294,7 +9346,10 @@ fn find_first_class_url(
 }
 
 fn extract_zinstant_banner_url(html: &str) -> Option<String> {
-    if let Some(img_pos) = html.find("id=\"img_banner\"").or_else(|| html.find("id='img_banner'")) {
+    if let Some(img_pos) = html
+        .find("id=\"img_banner\"")
+        .or_else(|| html.find("id='img_banner'"))
+    {
         let tag_start = html[..img_pos].rfind('<').unwrap_or(img_pos);
         if let Some(tag_end_rel) = html[tag_start..].find('>') {
             let img_tag = &html[tag_start..tag_start + tag_end_rel + 1];
@@ -9309,14 +9364,23 @@ fn extract_zinstant_banner_url(html: &str) -> Option<String> {
                     for cls in classes.split_whitespace().rev() {
                         let selector = format!(".{cls} ");
                         let selector_brace = format!(".{cls}{{");
-                        if let Some(rule_pos) = style.find(&selector).or_else(|| style.find(&selector_brace)) {
-                            let rule_end = style[rule_pos..].find('}').map_or(style.len(), |r| rule_pos + r);
+                        if let Some(rule_pos) = style
+                            .find(&selector)
+                            .or_else(|| style.find(&selector_brace))
+                        {
+                            let rule_end = style[rule_pos..]
+                                .find('}')
+                                .map_or(style.len(), |r| rule_pos + r);
                             let rule = &style[rule_pos..rule_end];
                             if let Some(url_idx) = rule.find("url(") {
                                 let after = &rule[url_idx + 4..];
                                 if let Some(close_idx) = after.find(')') {
-                                    let candidate = after[..close_idx].trim().trim_matches(|c| c == '"' || c == '\'');
-                                    if candidate.starts_with("https://") || candidate.starts_with("http://") {
+                                    let candidate = after[..close_idx]
+                                        .trim()
+                                        .trim_matches(|c| c == '"' || c == '\'');
+                                    if candidate.starts_with("https://")
+                                        || candidate.starts_with("http://")
+                                    {
                                         return Some(candidate.to_string());
                                     }
                                 }
@@ -9426,7 +9490,10 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
         .filter(|s| !s.is_empty());
 
     let mut buttons = Vec::new();
-    if let Some(btn_pos) = html.find("id=\"buttons\"").or_else(|| html.find("id='buttons'")) {
+    if let Some(btn_pos) = html
+        .find("id=\"buttons\"")
+        .or_else(|| html.find("id='buttons'"))
+    {
         let tail = &html[btn_pos..];
         let end_rel = tail
             .find("id=\"buttons_wmen\"")
@@ -9446,9 +9513,16 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
                 .find("id=\"button_")
                 .map_or(btn_slice.len(), |n| block_start + n);
             let block = &btn_slice[block_start..next_btn];
-            let label = collect_p_paragraphs(block).into_iter().next().unwrap_or_default();
+            let label = collect_p_paragraphs(block)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let btn_url = find_first_class_url(btn_tag, &url_map);
-            if !label.is_empty() && !buttons.iter().any(|b: &OaCardButton| b.label == label && b.url == btn_url) {
+            if !label.is_empty()
+                && !buttons
+                    .iter()
+                    .any(|b: &OaCardButton| b.label == label && b.url == btn_url)
+            {
                 buttons.push(OaCardButton {
                     label,
                     url: btn_url,
@@ -9547,12 +9621,12 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Video Zalo".to_string());
     }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let wire_location =
-        if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
-            crate::location::extract_location_from_wire(raw_content_val, it, &msg_type)
-        } else {
-            None
-        };
+    let wire_location = if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none()
+    {
+        crate::location::extract_location_from_wire(raw_content_val, it, &msg_type)
+    } else {
+        None
+    };
     let is_explicit_non_location_card = matches!(
         msg_type.as_str(),
         "chat.list.action"
@@ -9632,9 +9706,9 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         if link_thumb.is_none() {
             link_thumb = link_url.clone();
         }
-        let is_raw_token_title = link_title.as_deref().is_some_and(|t| {
-            t.len() > 20 && !t.contains(' ') && !t.contains('.')
-        });
+        let is_raw_token_title = link_title
+            .as_deref()
+            .is_some_and(|t| t.len() > 20 && !t.contains(' ') && !t.contains('.'));
         if link_title.is_none() || is_raw_token_title {
             link_title = Some("Video".to_string());
         }
@@ -10016,9 +10090,7 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     } else if is_location_msg {
         crate::message_model::MessageKind::Location
     } else if msg_type == "chat.list.action"
-        || oa_card
-            .as_ref()
-            .is_some_and(|c| c.card_type == "oa_list")
+        || oa_card.as_ref().is_some_and(|c| c.card_type == "oa_list")
     {
         crate::message_model::MessageKind::Action
     } else if matches!(
@@ -12961,11 +13033,7 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
         "language": "vi"
     });
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/leave?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let url = format!("{}/api/group/leave?{}", s.domains.group, s.common_params());
     let resp = s.post_form(&url, format!("params={params}")).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
@@ -13136,7 +13204,9 @@ where
 
 fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
     match v? {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -13471,16 +13541,16 @@ pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedC
 /// # Errors
 /// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
 /// or Zalo responds with a non-zero `error_code`.
-pub async fn get_archived_chat_list(
-    s: &Session,
-    version: i64,
-) -> Result<ArchivedChatListSnapshot> {
+pub async fn get_archived_chat_list(s: &Session, version: i64) -> Result<ArchivedChatListSnapshot> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
     let body = build_archived_chat_list_params(version, &s.imei);
     let params = s.encoded_params(&body)?;
-    let path = format!("/api/archivedchat/list?{}&params={params}", s.common_params());
+    let path = format!(
+        "/api/archivedchat/list?{}&params={params}",
+        s.common_params()
+    );
     let resp = s.get_endpoint("label", &path).await?;
     let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     parse_archived_chat_list(&dec)
@@ -14063,11 +14133,7 @@ mod attachment_tests {
             "tiny.txt"
         );
         assert_eq!(
-            resolve_attachment_file_name(
-                Some("archive.tar.gz (2.0 GB)"),
-                "",
-                "",
-            ),
+            resolve_attachment_file_name(Some("archive.tar.gz (2.0 GB)"), "", "",),
             "archive.tar.gz"
         );
     }

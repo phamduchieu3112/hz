@@ -64,7 +64,12 @@ pub struct ReminderItem {
 }
 /// Loại `has:` trong search nâng cao (WaveA2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchHas { Link, File, Image, Voice }
+pub enum SearchHas {
+    Link,
+    File,
+    Image,
+    Voice,
+}
 
 /// Kết quả parse query search: operators + từ tự do (WaveA2, thuần, có test).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,10 +90,20 @@ pub struct SearchQuery {
 fn search_day_bound_ms(day: &str, end: bool) -> Option<i64> {
     use chrono::TimeZone;
     let mut it = day.split('-');
-    let (y, mo, d): (i32, u32, u32) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-    if it.next().is_some() { return None; }
+    let (y, mo, d): (i32, u32, u32) = (
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    );
+    if it.next().is_some() {
+        return None;
+    }
     let date = chrono::NaiveDate::from_ymd_opt(y, mo, d)?;
-    let dt = if end { date.and_hms_opt(23, 59, 59)? } else { date.and_hms_opt(0, 0, 0)? };
+    let dt = if end {
+        date.and_hms_opt(23, 59, 59)?
+    } else {
+        date.and_hms_opt(0, 0, 0)?
+    };
     let local = chrono::Local.from_local_datetime(&dt).single()?;
     Some(local.timestamp_millis())
 }
@@ -100,24 +115,40 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
     let mut cur = String::new();
     let mut in_q = false;
     for ch in raw.chars() {
-        if ch == '"' { in_q = !in_q; cur.push(ch); }
-        else if ch.is_whitespace() && !in_q {
-            if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
-        } else { cur.push(ch); }
+        if ch == '"' {
+            in_q = !in_q;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_q {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
     }
-    if !cur.is_empty() { tokens.push(cur); }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
     for tok in tokens {
         if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
-            let p = tok[1..tok.len()-1].trim();
-            if !p.is_empty() { q.phrases.push(p.to_string()); }
+            let p = tok[1..tok.len() - 1].trim();
+            if !p.is_empty() {
+                q.phrases.push(p.to_string());
+            }
             continue;
         }
         if let Some(v) = tok.strip_prefix("from:") {
-            let v = v.trim(); if !v.is_empty() { q.from = Some(v.to_string()); }
+            let v = v.trim();
+            if !v.is_empty() {
+                q.from = Some(v.to_string());
+            }
             continue;
         }
         if let Some(v) = tok.strip_prefix("in:") {
-            let v = v.trim(); if !v.is_empty() { q.in_thread = Some(v.to_string()); }
+            let v = v.trim();
+            if !v.is_empty() {
+                q.in_thread = Some(v.to_string());
+            }
             continue;
         }
         if let Some(v) = tok.strip_prefix("has:") {
@@ -131,13 +162,19 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
             continue;
         }
         if let Some(v) = tok.strip_prefix("before:") {
-            if let Some(ms) = search_day_bound_ms(v.trim(), true) { q.before_ms = Some(ms); }
-            else { q.words.push(tok.clone()); }
+            if let Some(ms) = search_day_bound_ms(v.trim(), true) {
+                q.before_ms = Some(ms);
+            } else {
+                q.words.push(tok.clone());
+            }
             continue;
         }
         if let Some(v) = tok.strip_prefix("after:") {
-            if let Some(ms) = search_day_bound_ms(v.trim(), false) { q.after_ms = Some(ms); }
-            else { q.words.push(tok.clone()); }
+            if let Some(ms) = search_day_bound_ms(v.trim(), false) {
+                q.after_ms = Some(ms);
+            } else {
+                q.words.push(tok.clone());
+            }
             continue;
         }
         if let Some(v) = tok.strip_prefix("is:") {
@@ -150,9 +187,14 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
         }
         if let Some(tag) = tok.strip_prefix('#') {
             let t = tag.trim_matches(|c: char| ".,;:!?()[]".contains(c));
-            if !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+            if !t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
                 q.hashtags.push(t.to_string());
-            } else { q.words.push(tok.clone()); }
+            } else {
+                q.words.push(tok.clone());
+            }
             continue;
         }
         q.words.push(tok);
@@ -177,7 +219,6 @@ pub struct StoredThread {
 /// treats `vanished: true` as authoritative: it never restores link/sticker
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
-
 
 const SCHEMA_VERSION: i64 = 7;
 
@@ -412,10 +453,9 @@ impl MessageStore {
             return Ok(false);
         };
         let existing_raw = first_row?.unwrap_or_default();
-        let mut meta = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-            existing_raw.trim(),
-        )
-        .unwrap_or_default();
+        let mut meta =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(existing_raw.trim())
+                .unwrap_or_default();
         meta.insert("oa_card".into(), serde_json::to_value(card)?);
         let updated_raw = serde_json::Value::Object(meta).to_string();
         let changed = self.conn.execute(
@@ -578,47 +618,47 @@ impl MessageStore {
     /// Thêm cột vanish / bảng `thread_vanish` cho DB cũ (pre-vanish slice).
     /// Chạy an toàn nhiều lần: dò `PRAGMA table_info` rồi mới `ALTER TABLE`.
     fn ensure_vanish_schema(conn: &Connection) -> Result<()> {
-    let mut cols: Vec<String> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(threads)") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-            for c in rows.flatten() {
-                cols.push(c);
+        let mut cols: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(threads)") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                for c in rows.flatten() {
+                    cols.push(c);
+                }
             }
         }
-    }
-    if !cols.iter().any(|c| c == "vanish_duration_sec") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN vanish_duration_sec INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "vanish_started_at_sec") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN vanish_started_at_sec INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "last_read_msg_id") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN last_read_msg_id TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-    }
-    if !cols.iter().any(|c| c == "contact_name") {
-        let _ = conn.execute(
-            "ALTER TABLE threads ADD COLUMN contact_name INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-    }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS thread_vanish (
+        if !cols.iter().any(|c| c == "vanish_duration_sec") {
+            let _ = conn.execute(
+                "ALTER TABLE threads ADD COLUMN vanish_duration_sec INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+        if !cols.iter().any(|c| c == "vanish_started_at_sec") {
+            let _ = conn.execute(
+                "ALTER TABLE threads ADD COLUMN vanish_started_at_sec INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+        if !cols.iter().any(|c| c == "last_read_msg_id") {
+            let _ = conn.execute(
+                "ALTER TABLE threads ADD COLUMN last_read_msg_id TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
+        if !cols.iter().any(|c| c == "contact_name") {
+            let _ = conn.execute(
+                "ALTER TABLE threads ADD COLUMN contact_name INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thread_vanish (
             thread_id TEXT PRIMARY KEY,
             duration_sec INTEGER NOT NULL,
             started_at_sec INTEGER NOT NULL
         );",
-    )?;
-    Ok(())
-}
+        )?;
+        Ok(())
+    }
 
     /// Tạo bảng workspace nhóm nếu DB cũ chưa có (group notes + keyword watch).
     /// Chạy an toàn nhiều lần: chỉ `CREATE TABLE IF NOT EXISTS`.
@@ -652,9 +692,9 @@ impl MessageStore {
             );
             CREATE INDEX IF NOT EXISTS idx_saved_thread ON saved_items(thread_id);
             CREATE INDEX IF NOT EXISTS idx_saved_due ON saved_items(due_at);",
-         )?;
-         Ok(())
-     }
+        )?;
+        Ok(())
+    }
     /// Tạo bảng nháp + nhắc tin (WaveA1). `drafts`: 1 row/thread; `message_reminders`:
     /// 1 row/lần nhắc, `due_at` epoch giây. Chạy an toàn nhiều lần.
     fn ensure_draft_reminder_schema(conn: &Connection) -> Result<()> {
@@ -677,7 +717,6 @@ impl MessageStore {
         )?;
         Ok(())
     }
-
 
     /// Tạo bảng lịch sử bản cũ của tin đã sửa (WaveA3). Mỗi lần sửa append 1 row
     /// `(msg_id, thread_id, old_text, edited_at)`. Chạy an toàn nhiều lần.
@@ -746,7 +785,6 @@ impl MessageStore {
         Ok(())
     }
 
-
     /// Lưu 1 bản cũ trước khi thay text mới. `edited_at`: epoch ms.
     pub fn save_message_edit(
         &mut self,
@@ -802,7 +840,9 @@ impl MessageStore {
         trigger_arg: &str,
         enabled: bool,
     ) -> Result<i64> {
-        if thread_id.is_empty() || name.trim().is_empty() { return Ok(0); }
+        if thread_id.is_empty() || name.trim().is_empty() {
+            return Ok(0);
+        }
         let _ = Self::ensure_script_schema(&self.conn);
         let now = crate::login::unix_now();
         self.conn.execute(
@@ -833,7 +873,16 @@ impl MessageStore {
         let rows = self.conn.execute(
             "UPDATE thread_scripts SET name = ?2, code = ?3, trigger = ?4, trigger_arg = ?5,
                 enabled = ?6, updated_at = ?7 WHERE id = ?1 AND thread_id = ?8",
-            params![id, name.trim(), code, trigger, trigger_arg, i64::from(enabled), now, thread_id],
+            params![
+                id,
+                name.trim(),
+                code,
+                trigger,
+                trigger_arg,
+                i64::from(enabled),
+                now,
+                thread_id
+            ],
         )?;
         Ok(rows > 0)
     }
@@ -861,7 +910,9 @@ impl MessageStore {
 
     /// Liệt kê script của 1 thread (mới → cũ theo id DESC).
     pub fn list_thread_scripts(&self, thread_id: &str) -> Vec<crate::thread_script::ThreadScript> {
-        if thread_id.is_empty() { return Vec::new(); }
+        if thread_id.is_empty() {
+            return Vec::new();
+        }
         let mut stmt = match self.conn.prepare(
             "SELECT id, thread_id, name, code, trigger, trigger_arg, enabled, created_at, updated_at
              FROM thread_scripts WHERE thread_id = ?1 ORDER BY id DESC",
@@ -889,8 +940,13 @@ impl MessageStore {
     }
 
     /// Liệt kê script đang bật của các thread cho trước (worker tick: chỉ thread có script mới chạy).
-    pub fn list_enabled_scripts_for(&self, thread_ids: &[String]) -> Vec<crate::thread_script::ThreadScript> {
-        if thread_ids.is_empty() { return Vec::new(); }
+    pub fn list_enabled_scripts_for(
+        &self,
+        thread_ids: &[String],
+    ) -> Vec<crate::thread_script::ThreadScript> {
+        if thread_ids.is_empty() {
+            return Vec::new();
+        }
         let placeholders = thread_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT id, thread_id, name, code, trigger, trigger_arg, enabled, created_at, updated_at
@@ -900,8 +956,10 @@ impl MessageStore {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let params_vec: Vec<&dyn rusqlite::ToSql> =
-            thread_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let params_vec: Vec<&dyn rusqlite::ToSql> = thread_ids
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
         stmt.query_map(params_vec.as_slice(), |r| {
             let enabled: i64 = r.get(6).unwrap_or(1);
             Ok(crate::thread_script::ThreadScript {
@@ -950,7 +1008,9 @@ impl MessageStore {
 
     /// Thread có script enabled nào khớp event tin nhắn không (gate rẻ cho on_message).
     pub fn thread_has_message_scripts(&self, thread_id: &str) -> bool {
-        if thread_id.is_empty() { return false; }
+        if thread_id.is_empty() {
+            return false;
+        }
         let mut stmt = match self.conn.prepare(
             "SELECT trigger, trigger_arg FROM thread_scripts
              WHERE thread_id = ?1 AND enabled != 0",
@@ -974,10 +1034,11 @@ impl MessageStore {
         })
     }
 
-
     /// Đọc 1 KV riêng của thread. Chưa có → `None`.
     pub fn thread_kv_get(&self, thread_id: &str, key: &str) -> Option<String> {
-        if thread_id.is_empty() || key.is_empty() { return None; }
+        if thread_id.is_empty() || key.is_empty() {
+            return None;
+        }
         self.conn
             .query_row(
                 "SELECT value_json FROM thread_data WHERE thread_id = ?1 AND key = ?2",
@@ -989,7 +1050,9 @@ impl MessageStore {
 
     /// Ghi 1 KV riêng của thread (upsert).
     pub fn thread_kv_set(&mut self, thread_id: &str, key: &str, value_json: &str) -> Result<()> {
-        if thread_id.is_empty() || key.is_empty() { return Ok(()); }
+        if thread_id.is_empty() || key.is_empty() {
+            return Ok(());
+        }
         let _ = Self::ensure_script_schema(&self.conn);
         let now = crate::login::unix_now();
         self.conn.execute(
@@ -1036,7 +1099,8 @@ impl MessageStore {
                 last_access: row.get(8)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::from)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::from)
     }
 
     /// Mark a TG message as bridge-originated (echo-guard).
@@ -1063,15 +1127,21 @@ impl MessageStore {
     /// Delete one bridge mapping (file itself removed by caller).
     pub fn bridge_file_delete(&mut self, msg_id: &str) -> Result<()> {
         let _ = Self::ensure_script_schema(&self.conn);
-        self.conn.execute("DELETE FROM bridge_files WHERE msg_id = ?1", rusqlite::params![msg_id])?;
+        self.conn.execute(
+            "DELETE FROM bridge_files WHERE msg_id = ?1",
+            rusqlite::params![msg_id],
+        )?;
         Ok(())
     }
 
     pub fn thread_kv_list(&self, thread_id: &str) -> Vec<String> {
-        if thread_id.is_empty() { return Vec::new(); }
-        let mut stmt = match self.conn.prepare(
-            "SELECT key FROM thread_data WHERE thread_id = ?1 ORDER BY key ASC",
-        ) {
+        if thread_id.is_empty() {
+            return Vec::new();
+        }
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT key FROM thread_data WHERE thread_id = ?1 ORDER BY key ASC")
+        {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -1082,8 +1152,16 @@ impl MessageStore {
     }
 
     /// Ghi 1 dòng log chạy script; giữ tối đa 200 dòng/thread (xoá cũ nhất).
-    pub fn push_script_log(&mut self, thread_id: &str, name: &str, level: &str, msg: &str) -> Result<()> {
-        if thread_id.is_empty() { return Ok(()); }
+    pub fn push_script_log(
+        &mut self,
+        thread_id: &str,
+        name: &str,
+        level: &str,
+        msg: &str,
+    ) -> Result<()> {
+        if thread_id.is_empty() {
+            return Ok(());
+        }
         let _ = Self::ensure_script_schema(&self.conn);
         let now = crate::login::unix_now();
         let short: String = msg.chars().take(2000).collect();
@@ -1102,8 +1180,14 @@ impl MessageStore {
     }
 
     /// Đọc log chạy script của 1 thread (mới nhất trước, tối đa `limit`).
-    pub fn list_script_logs(&self, thread_id: &str, limit: usize) -> Vec<crate::thread_script::ScriptLog> {
-        if thread_id.is_empty() { return Vec::new(); }
+    pub fn list_script_logs(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Vec<crate::thread_script::ScriptLog> {
+        if thread_id.is_empty() {
+            return Vec::new();
+        }
         let lim = limit.clamp(1, 200) as i64;
         let mut stmt = match self.conn.prepare(
             "SELECT thread_id, name, level, msg, ts FROM thread_script_logs
@@ -1128,7 +1212,9 @@ impl MessageStore {
 
     /// Xoá log của 1 thread (nút Xoá trong UI).
     pub fn clear_script_logs(&mut self, thread_id: &str) -> Result<()> {
-        if thread_id.is_empty() { return Ok(()); }
+        if thread_id.is_empty() {
+            return Ok(());
+        }
         let _ = Self::ensure_script_schema(&self.conn);
         self.conn.execute(
             "DELETE FROM thread_script_logs WHERE thread_id = ?1",
@@ -1168,8 +1254,15 @@ impl MessageStore {
 
     // ── Saved items toàn cục (WaveA2) ─────────────────────────────
     /// Lưu tin (star = saved, không note). Trả `true` nếu thêm mới.
-    pub fn save_message_item(&mut self, msg_id: &str, thread_id: &str, created_at: i64) -> Result<bool> {
-        if msg_id.is_empty() { return Ok(false); }
+    pub fn save_message_item(
+        &mut self,
+        msg_id: &str,
+        thread_id: &str,
+        created_at: i64,
+    ) -> Result<bool> {
+        if msg_id.is_empty() {
+            return Ok(false);
+        }
         let rows = self.conn.execute(
             "INSERT OR IGNORE INTO saved_items (msg_id, thread_id, note, due_at, created_at)
              VALUES (?1, ?2, '', 0, ?3)",
@@ -1180,25 +1273,44 @@ impl MessageStore {
 
     /// Bỏ lưu tin. Trả `true` nếu đã xoá.
     pub fn unsave_message_item(&mut self, msg_id: &str) -> Result<bool> {
-        if msg_id.is_empty() { return Ok(false); }
-        let rows = self.conn.execute("DELETE FROM saved_items WHERE msg_id = ?1", params![msg_id])?;
+        if msg_id.is_empty() {
+            return Ok(false);
+        }
+        let rows = self
+            .conn
+            .execute("DELETE FROM saved_items WHERE msg_id = ?1", params![msg_id])?;
         Ok(rows > 0)
     }
 
     /// Tin có đang lưu không?
     pub fn is_message_saved(&self, msg_id: &str) -> bool {
-        if msg_id.is_empty() { return false; }
-        self.conn.query_row(
-            "SELECT 1 FROM saved_items WHERE msg_id = ?1",
-            params![msg_id],
-            |_| Ok(()),
-        ).is_ok()
+        if msg_id.is_empty() {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM saved_items WHERE msg_id = ?1",
+                params![msg_id],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     /// Ghi chú / hạn cho tin đã lưu. Tin chưa lưu → upsert luôn.
-    pub fn set_saved_note_due(&mut self, msg_id: &str, thread_id: &str, note: &str, due_at: i64) -> Result<()> {
-        if msg_id.is_empty() { return Ok(()); }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    pub fn set_saved_note_due(
+        &mut self,
+        msg_id: &str,
+        thread_id: &str,
+        note: &str,
+        due_at: i64,
+    ) -> Result<()> {
+        if msg_id.is_empty() {
+            return Ok(());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         self.conn.execute(
             "INSERT INTO saved_items (msg_id, thread_id, note, due_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1219,21 +1331,36 @@ impl MessageStore {
              LEFT JOIN messages m ON m.msg_id = s.msg_id
              LEFT JOIN threads t ON t.thread_id = s.thread_id
              ORDER BY s.created_at DESC, s.msg_id DESC",
-        ) { Ok(s) => s, Err(_) => return Vec::new() };
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
         stmt.query_map([], |r| {
             let is_group: i64 = r.get(9).unwrap_or(0);
             Ok(SavedItem {
-                msg_id: r.get(0)?, thread_id: r.get(1)?, note: r.get(2)?,
-                due_at: r.get(3)?, created_at: r.get(4)?,
-                text: r.get(5)?, sender_name: r.get(6)?, ts: r.get(7)?,
-                thread_name: r.get(8)?, is_group: is_group != 0,
+                msg_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                note: r.get(2)?,
+                due_at: r.get(3)?,
+                created_at: r.get(4)?,
+                text: r.get(5)?,
+                sender_name: r.get(6)?,
+                ts: r.get(7)?,
+                thread_name: r.get(8)?,
+                is_group: is_group != 0,
             })
-        }).ok().map(|rows| rows.flatten().collect()).unwrap_or_default()
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// Tin đã lưu tới hạn (`due_at > 0 && due_at <= now`).
     pub fn due_saved_items(&self, now_sec: i64) -> Vec<SavedItem> {
-        self.list_saved_items().into_iter().filter(|s| s.due_at > 0 && s.due_at <= now_sec).collect()
+        self.list_saved_items()
+            .into_iter()
+            .filter(|s| s.due_at > 0 && s.due_at <= now_sec)
+            .collect()
     }
     // ── Drafts + message reminders (WaveA1) ─────────────────────────
     /// Lấy nháp composer của 1 thread. DB thiếu bảng → `None` (không crash tick nền).
@@ -1243,7 +1370,9 @@ impl MessageStore {
         }
         let mut stmt = self
             .conn
-            .prepare("SELECT thread_id, text, reply_ref, updated_at FROM drafts WHERE thread_id = ?1")
+            .prepare(
+                "SELECT thread_id, text, reply_ref, updated_at FROM drafts WHERE thread_id = ?1",
+            )
             .ok()?;
         stmt.query_row(params![thread_id], |r| {
             Ok(DraftEntry {
@@ -1257,15 +1386,22 @@ impl MessageStore {
     }
 
     /// Lưu/đè nháp composer của 1 thread (text rỗng + không reply → xoá row).
-    pub fn set_draft(&mut self, thread_id: &str, text: &str, reply_ref: &str, updated_at: i64) -> Result<()> {
+    pub fn set_draft(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        reply_ref: &str,
+        updated_at: i64,
+    ) -> Result<()> {
         if thread_id.is_empty() {
             return Ok(());
         }
         let _ = Self::ensure_draft_reminder_schema(&self.conn);
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
-            let _ = self
-                .conn
-                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread_id]);
+            let _ = self.conn.execute(
+                "DELETE FROM drafts WHERE thread_id = ?1",
+                params![thread_id],
+            );
             return Ok(());
         }
         self.conn.execute(
@@ -1284,17 +1420,19 @@ impl MessageStore {
             return Ok(());
         }
         let _ = Self::ensure_draft_reminder_schema(&self.conn);
-        let _ = self
-            .conn
-            .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread_id]);
+        let _ = self.conn.execute(
+            "DELETE FROM drafts WHERE thread_id = ?1",
+            params![thread_id],
+        );
         Ok(())
     }
 
     /// Liệt kê mọi thread đang có nháp (để vẽ badge "nháp" ở sidebar).
     pub fn list_draft_threads(&self) -> Vec<String> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT thread_id FROM drafts WHERE TRIM(text) != '' OR TRIM(reply_ref) != ''",
-        ) {
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT thread_id FROM drafts WHERE TRIM(text) != '' OR TRIM(reply_ref) != ''")
+        {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -1389,10 +1527,9 @@ impl MessageStore {
         let ids: Vec<i64> = due.iter().map(|r| r.id).collect();
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!("DELETE FROM message_reminders WHERE id IN ({placeholders})");
-        let _ = self.conn.execute(
-            &sql,
-            rusqlite::params_from_iter(ids.iter()),
-        );
+        let _ = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(ids.iter()));
         due
     }
 
@@ -1408,12 +1545,19 @@ impl MessageStore {
     // ── Search operators (WaveA2) ─────────────────────────────────
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
-    pub fn search_messages_advanced(&self, query: &crate::store::SearchQuery, limit: usize) -> Result<Vec<StoredMessage>> {
+    pub fn search_messages_advanced(
+        &self,
+        query: &crate::store::SearchQuery,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM messages WHERE 1 = 1",
         );
         /// Mỗi điều kiện thêm 1 placeholder `?` để rusqlite bind đúng thứ tự.
-        enum P { S(String), I(i64) }
+        enum P {
+            S(String),
+            I(i64),
+        }
         let mut args: Vec<P> = Vec::new();
         let like = |s: &str| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_"));
         if let Some(f) = &query.from {
@@ -1469,12 +1613,14 @@ impl MessageStore {
         while let Some(row) = rows.next()? {
             let is_outgoing_num: i64 = row.get(7)?;
             out.push(StoredMessage {
-                msg_id: row.get(0)?, thread_id: row.get(1)?,
+                msg_id: row.get(0)?,
+                thread_id: row.get(1)?,
                 sender_id: row.get(2).unwrap_or_default(),
                 sender_name: row.get(3).unwrap_or_default(),
                 text: row.get(4).unwrap_or_default(),
                 msg_type: row.get(5).unwrap_or_default(),
-                ts: row.get(6)?, is_outgoing: is_outgoing_num != 0,
+                ts: row.get(6)?,
+                is_outgoing: is_outgoing_num != 0,
                 raw_json: row.get(8).unwrap_or_default(),
             });
         }
@@ -1607,8 +1753,7 @@ impl MessageStore {
     /// restart restores the original content from the stale row (gui.rs:1908).
     pub fn upsert_message(&mut self, msg: &StoredMessage) -> Result<bool> {
         let trimmed = msg.text.trim();
-        let is_tombstone =
-            msg.raw_json.is_empty() && trimmed == crate::chat::VANISH_EXPIRED_TEXT;
+        let is_tombstone = msg.raw_json.is_empty() && trimmed == crate::chat::VANISH_EXPIRED_TEXT;
         let insert_raw_json = if is_tombstone {
             VANISH_TOMBSTONE_JSON
         } else {
@@ -1927,7 +2072,11 @@ impl MessageStore {
             ],
         )?;
         if vanish_from_user {
-            self.upsert_thread_vanish(&t.thread_id, t.vanish_duration_sec, t.vanish_started_at_sec)?;
+            self.upsert_thread_vanish(
+                &t.thread_id,
+                t.vanish_duration_sec,
+                t.vanish_started_at_sec,
+            )?;
         }
         Ok(())
     }
@@ -2202,7 +2351,10 @@ impl MessageStore {
                     } else if !existing.presentation.contact_name
                         && !crate::chat::is_placeholder_thread_name(&st.name, &st.thread_id)
                         && (existing.name.trim().is_empty()
-                            || crate::chat::is_placeholder_thread_name(&existing.name, &existing.id)
+                            || crate::chat::is_placeholder_thread_name(
+                                &existing.name,
+                                &existing.id,
+                            )
                             || crate::chat::is_generic_thread_name(&existing.name))
                     {
                         existing.name = st.name.clone();
@@ -2364,460 +2516,452 @@ impl MessageStore {
         let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
         let raw_rows = saved_msgs.len();
         for sm in saved_msgs {
-                let time = if sm.ts > 0 {
-                    crate::clock::message_time(sm.ts)
-                } else {
-                    crate::ui::clock()
-                };
-                let mut backup_wire = None;
-                let mut sticker_id = None;
-                let mut sticker_cate_id = None;
-                let mut sticker_type = None;
-                let mut reply_to_id = None;
-                let mut reply_to_sender = None;
-                let mut reply_to_text = None;
-                let mut reply_to_thumb = None;
-                let mut reactions = Vec::new();
-                let mut reaction_summaries = Vec::new();
-                let mut is_pinned = false;
-                let mut is_starred = false;
-                let mut is_edited = false;
-                let mut link_url = None;
-                let mut link_title = None;
-                let mut link_desc = None;
-                let mut link_thumb = None;
-                let mut photo_original_url = None;
-                let mut link_src = None;
-                let mut location: Option<crate::location::LocationData> = None;
-                let mut oa_card: Option<crate::chat::OaRichCard> = None;
-                let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
-                let mut media_size: Option<[u32; 2]> = None;
-                if !sm.raw_json.is_empty() {
-                    // Expiry tombstone (`{"vanished":true}`): authoritative —
-                    // keep the tombstone text, restore NO metadata, and never
-                    // let stored links resurrect expired content (#1908).
-                    let is_tombstone = sm.raw_json.trim() == VANISH_TOMBSTONE_JSON
-                        || serde_json::from_str::<serde_json::Value>(&sm.raw_json)
-                            .ok()
-                            .and_then(|v| v.get("vanished").and_then(|b| b.as_bool()))
-                            .unwrap_or(false);
-                    if is_tombstone {
-                        let cm = ChatMessage {
-                            id: sm.msg_id,
-                            sender: if !sm.sender_name.is_empty() {
-                                sm.sender_name
-                            } else {
-                                sm.sender_id
-                            },
-                            text: sm.text,
-                            time: if sm.ts > 0 {
-                                crate::clock::message_time(sm.ts)
-                            } else {
-                                crate::ui::clock()
-                            },
-                            is_outgoing: sm.is_outgoing,
-                            ts: sm.ts,
-                            ..Default::default()
-                        };
-                        if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                            (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                                || (existing.text == cm.text
-                                    && existing.is_outgoing == cm.is_outgoing
-                                    && (existing.ts == cm.ts
-                                        || (existing.ts != 0
-                                            && cm.ts != 0
-                                            && (existing.ts - cm.ts).abs() < 5000)))
-                        }) {
-                            existing.text = cm.text.clone();
-                            existing.translation = None;
-                            existing.link_url = None;
-                            existing.link_title = None;
-                            existing.link_desc = None;
-                            existing.link_thumb = None;
-                            existing.photo_original_url = None;
-                            existing.backup_media_ref = None;
-                            existing.link_src = None;
-                            existing.oa_card = None;
-                            existing.location = None;
-                            existing.media_group = None;
-                            existing.media_size = None;
-                            existing.sticker_id = None;
-                            existing.sticker_cate_id = None;
-                            existing.sticker_type = None;
+            let time = if sm.ts > 0 {
+                crate::clock::message_time(sm.ts)
+            } else {
+                crate::ui::clock()
+            };
+            let mut backup_wire = None;
+            let mut sticker_id = None;
+            let mut sticker_cate_id = None;
+            let mut sticker_type = None;
+            let mut reply_to_id = None;
+            let mut reply_to_sender = None;
+            let mut reply_to_text = None;
+            let mut reply_to_thumb = None;
+            let mut reactions = Vec::new();
+            let mut reaction_summaries = Vec::new();
+            let mut is_pinned = false;
+            let mut is_starred = false;
+            let mut is_edited = false;
+            let mut link_url = None;
+            let mut link_title = None;
+            let mut link_desc = None;
+            let mut link_thumb = None;
+            let mut photo_original_url = None;
+            let mut link_src = None;
+            let mut location: Option<crate::location::LocationData> = None;
+            let mut oa_card: Option<crate::chat::OaRichCard> = None;
+            let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
+            let mut media_size: Option<[u32; 2]> = None;
+            if !sm.raw_json.is_empty() {
+                // Expiry tombstone (`{"vanished":true}`): authoritative —
+                // keep the tombstone text, restore NO metadata, and never
+                // let stored links resurrect expired content (#1908).
+                let is_tombstone = sm.raw_json.trim() == VANISH_TOMBSTONE_JSON
+                    || serde_json::from_str::<serde_json::Value>(&sm.raw_json)
+                        .ok()
+                        .and_then(|v| v.get("vanished").and_then(|b| b.as_bool()))
+                        .unwrap_or(false);
+                if is_tombstone {
+                    let cm = ChatMessage {
+                        id: sm.msg_id,
+                        sender: if !sm.sender_name.is_empty() {
+                            sm.sender_name
                         } else {
-                            t.messages.push(cm);
-                            loaded_count += 1;
-                        }
-                        continue;
+                            sm.sender_id
+                        },
+                        text: sm.text,
+                        time: if sm.ts > 0 {
+                            crate::clock::message_time(sm.ts)
+                        } else {
+                            crate::ui::clock()
+                        },
+                        is_outgoing: sm.is_outgoing,
+                        ts: sm.ts,
+                        ..Default::default()
+                    };
+                    if let Some(existing) = t.messages.iter_mut().find(|existing| {
+                        (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
+                            || (existing.text == cm.text
+                                && existing.is_outgoing == cm.is_outgoing
+                                && (existing.ts == cm.ts
+                                    || (existing.ts != 0
+                                        && cm.ts != 0
+                                        && (existing.ts - cm.ts).abs() < 5000)))
+                    }) {
+                        existing.text = cm.text.clone();
+                        existing.translation = None;
+                        existing.link_url = None;
+                        existing.link_title = None;
+                        existing.link_desc = None;
+                        existing.link_thumb = None;
+                        existing.photo_original_url = None;
+                        existing.backup_media_ref = None;
+                        existing.link_src = None;
+                        existing.oa_card = None;
+                        existing.location = None;
+                        existing.media_group = None;
+                        existing.media_size = None;
+                        existing.sticker_id = None;
+                        existing.sticker_cate_id = None;
+                        existing.sticker_type = None;
+                    } else {
+                        t.messages.push(cm);
+                        loaded_count += 1;
                     }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
-                        backup_wire = val.get("backup_wire").cloned();
-                        sticker_id = val
-                            .get("stickerId")
-                            .or_else(|| val.get("id"))
-                            .and_then(|v| v.as_u64());
-                        sticker_cate_id = val
-                            .get("cateId")
-                            .or_else(|| val.get("catId"))
-                            .and_then(|v| v.as_u64());
-                        sticker_type = val.get("type").and_then(|v| v.as_u64()).map(|n| n as u32);
-                        reply_to_id = val
-                            .get("reply_to_id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        reply_to_sender = val
-                            .get("reply_to_sender")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        reply_to_text = val
-                            .get("reply_to_text")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        reply_to_thumb = val
-                            .get("reply_to_thumb")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        if let Some(arr) = val.get("reactions").and_then(|v| v.as_array()) {
-                            reactions = arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect();
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+                    backup_wire = val.get("backup_wire").cloned();
+                    sticker_id = val
+                        .get("stickerId")
+                        .or_else(|| val.get("id"))
+                        .and_then(|v| v.as_u64());
+                    sticker_cate_id = val
+                        .get("cateId")
+                        .or_else(|| val.get("catId"))
+                        .and_then(|v| v.as_u64());
+                    sticker_type = val.get("type").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    reply_to_id = val
+                        .get("reply_to_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    reply_to_sender = val
+                        .get("reply_to_sender")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    reply_to_text = val
+                        .get("reply_to_text")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    reply_to_thumb = val
+                        .get("reply_to_thumb")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if let Some(arr) = val.get("reactions").and_then(|v| v.as_array()) {
+                        reactions = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(sums) = val.get("reaction_summaries") {
+                        if let Ok(parsed_sums) = serde_json::from_value::<
+                            Vec<crate::reactions::ReactionSummary>,
+                        >(sums.clone())
+                        {
+                            reaction_summaries = parsed_sums;
                         }
-                        if let Some(sums) = val.get("reaction_summaries") {
-                            if let Ok(parsed_sums) = serde_json::from_value::<
-                                Vec<crate::reactions::ReactionSummary>,
-                            >(sums.clone())
+                    }
+                    if reaction_summaries.is_empty() && !reactions.is_empty() {
+                        reaction_summaries = reactions
+                            .iter()
+                            .map(|e| crate::reactions::ReactionSummary {
+                                emoji: e.clone(),
+                                count: 1,
+                                ..Default::default()
+                            })
+                            .collect();
+                    }
+                    is_pinned = val
+                        .get("is_pinned")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    is_starred = val
+                        .get("is_starred")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    is_edited = val
+                        .get("is_edited")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    link_url = val
+                        .get("link_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    link_title = val
+                        .get("link_title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    link_desc = val
+                        .get("link_desc")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    link_thumb = val
+                        .get("link_thumb")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    photo_original_url = val
+                        .get("photo_original_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    link_src = val
+                        .get("link_src")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    oa_card = val
+                        .get("oa_card")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    media_group = val
+                        .get("media_group")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    media_size = val
+                        .get("media_size")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let is_location_tombstone = crate::chat::is_location_tombstone_text(&sm.text);
+                    if !is_location_tombstone {
+                        if let Some(loc_val) = val.get("location") {
+                            if let Ok(parsed_loc) = serde_json::from_value::<
+                                crate::location::LocationData,
+                            >(loc_val.clone())
                             {
-                                reaction_summaries = parsed_sums;
-                            }
-                        }
-                        if reaction_summaries.is_empty() && !reactions.is_empty() {
-                            reaction_summaries = reactions
-                                .iter()
-                                .map(|e| crate::reactions::ReactionSummary {
-                                    emoji: e.clone(),
-                                    count: 1,
-                                    ..Default::default()
-                                })
-                                .collect();
-                        }
-                        is_pinned = val
-                            .get("is_pinned")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        is_starred = val
-                            .get("is_starred")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        is_edited = val
-                            .get("is_edited")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        link_url = val
-                            .get("link_url")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        link_title = val
-                            .get("link_title")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        link_desc = val
-                            .get("link_desc")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        link_thumb = val
-                            .get("link_thumb")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        photo_original_url = val
-                            .get("photo_original_url")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        link_src = val
-                            .get("link_src")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        oa_card = val
-                            .get("oa_card")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        media_group = val
-                            .get("media_group")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        media_size = val
-                            .get("media_size")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        let is_location_tombstone =
-                            crate::chat::is_location_tombstone_text(&sm.text);
-                        if !is_location_tombstone {
-                            if let Some(loc_val) = val.get("location") {
-                                if let Ok(parsed_loc) =
-                                    serde_json::from_value::<crate::location::LocationData>(
-                                        loc_val.clone(),
-                                    )
+                                if crate::location::is_valid_coords(parsed_loc.lat, parsed_loc.lon)
                                 {
-                                    if crate::location::is_valid_coords(
-                                        parsed_loc.lat,
-                                        parsed_loc.lon,
-                                    ) {
-                                        location = Some(parsed_loc);
-                                    }
+                                    location = Some(parsed_loc);
                                 }
                             }
                         }
                     }
                 }
-                let is_video_url = link_url.as_deref().is_some_and(|u| {
-                    let l = u.to_ascii_lowercase();
-                    l.contains("video-")
-                        || l.contains(".dlmd.me")
-                        || l.contains("/video/")
-                        || l.ends_with(".mp4")
+            }
+            let is_video_url = link_url.as_deref().is_some_and(|u| {
+                let l = u.to_ascii_lowercase();
+                l.contains("video-")
+                    || l.contains(".dlmd.me")
+                    || l.contains("/video/")
+                    || l.ends_with(".mp4")
+            });
+            let mut final_text = sm.text;
+            let is_tombstone = crate::chat::is_location_tombstone_text(&final_text);
+            if !is_tombstone && location.is_none() {
+                location = crate::location::extract_location_from_text(&final_text).or_else(|| {
+                    link_url
+                        .as_deref()
+                        .and_then(crate::location::extract_location_from_text)
                 });
-                let mut final_text = sm.text;
-                let is_tombstone = crate::chat::is_location_tombstone_text(&final_text);
-                if !is_tombstone && location.is_none() {
-                    location =
-                        crate::location::extract_location_from_text(&final_text).or_else(|| {
-                            link_url
-                                .as_deref()
-                                .and_then(crate::location::extract_location_from_text)
-                        });
-                }
-                let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
-                let mut final_kind = if is_tombstone {
-                    crate::message_model::MessageKind::Text
-                } else if location.is_some() || crate::location::is_location_msg_type(&sm.msg_type)
+            }
+            let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
+            let mut final_kind = if is_tombstone {
+                crate::message_model::MessageKind::Text
+            } else if location.is_some() || crate::location::is_location_msg_type(&sm.msg_type) {
+                crate::message_model::MessageKind::Location
+            } else if parsed_kind == crate::message_model::MessageKind::Unknown {
+                crate::message_model::MessageKind::Text
+            } else {
+                parsed_kind
+            };
+            if sm.msg_type == "chat.ecall" || link_title.as_deref() == Some("sendBubbleMessage") {
+                if !final_text.trim_start().starts_with("📞")
+                    && !final_text.trim_start().starts_with("📹")
+                    && !final_text.trim_start().starts_with("Cuộc gọi")
                 {
-                    crate::message_model::MessageKind::Location
-                } else if parsed_kind == crate::message_model::MessageKind::Unknown {
-                    crate::message_model::MessageKind::Text
-                } else {
-                    parsed_kind
-                };
-                if sm.msg_type == "chat.ecall"
-                    || link_title.as_deref() == Some("sendBubbleMessage")
+                    let (call_txt, _, _) = crate::history_sync::format_sync_v2_call_text(
+                        &final_text,
+                        None,
+                        None,
+                        link_desc.as_deref(),
+                        sm.is_outgoing,
+                    );
+                    final_text = call_txt;
+                }
+                if link_title.as_deref() == Some("sendBubbleMessage") {
+                    link_title = None;
+                    link_desc = None;
+                }
+            } else if is_video_url || link_src.as_deref() == Some("Video Zalo") {
+                link_src = Some("Video Zalo".to_string());
+                link_title = Some("Video".to_string());
+                final_kind = crate::message_model::MessageKind::Video;
+                if final_text.starts_with("[Tập tin]")
+                    || (final_text.len() > 20 && !final_text.contains(' '))
                 {
-                    if !final_text.trim_start().starts_with("📞")
-                        && !final_text.trim_start().starts_with("📹")
-                        && !final_text.trim_start().starts_with("Cuộc gọi")
-                    {
-                        let (call_txt, _, _) = crate::history_sync::format_sync_v2_call_text(
-                            &final_text,
-                            None,
-                            None,
-                            link_desc.as_deref(),
-                            sm.is_outgoing,
-                        );
-                        final_text = call_txt;
-                    }
-                    if link_title.as_deref() == Some("sendBubbleMessage") {
-                        link_title = None;
-                        link_desc = None;
-                    }
-                } else if is_video_url || link_src.as_deref() == Some("Video Zalo") {
-                    link_src = Some("Video Zalo".to_string());
-                    link_title = Some("Video".to_string());
-                    final_kind = crate::message_model::MessageKind::Video;
-                    if final_text.starts_with("[Tập tin]")
-                        || (final_text.len() > 20 && !final_text.contains(' '))
-                    {
-                        final_text = "[Video]".to_string();
-                    }
-                }
-                let mut cm = ChatMessage {
-                    id: sm.msg_id,
-                    sender: if !sm.sender_name.is_empty() {
-                        sm.sender_name
-                    } else {
-                        sm.sender_id
-                    },
-                    text: final_text,
-                    time,
-                    is_outgoing: sm.is_outgoing,
-                    ts: sm.ts,
-                    delivery: if sm.is_outgoing {
-                        crate::message_model::DeliveryState::ServerAccepted
-                    } else {
-                        crate::message_model::DeliveryState::Unknown
-                    },
-                    kind: final_kind,
-                    sticker_id,
-                    sticker_cate_id,
-                    sticker_type,
-                    reply_to_id,
-                    reply_to_sender,
-                    reply_to_text,
-                    reply_to_thumb,
-                    reactions,
-                    reaction_summaries,
-                    is_pinned,
-                    is_starred,
-                    edited: is_edited,
-                    link_url,
-                    link_title,
-                    link_desc,
-                    link_thumb,
-                    photo_original_url,
-                    link_src,
-                    location,
-                    oa_card,
-                    media_group,
-                    media_size,
-
-                    ..Default::default()
-                };
-                if let Some(wire) = backup_wire {
-                    cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
-                    cm.backup_local_id = Some(cm.id.clone());
-                }
-                let outgoing_recalled = cm.is_outgoing
-                    && (matches!(sm.msg_type.as_str(), "chat.undo" | "undo")
-                        || cm.text.trim() == "[Tin nhắn đã thu hồi]");
-                if outgoing_recalled {
-                    crate::chat::apply_recall_merge(&mut cm, "[Tin nhắn đã thu hồi]");
-                } else if self.conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
-                    [&cm.id],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
-                }
-                if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    // Preserve the legacy cache heuristic without conflating restored IDs.
-                    let can_match_by_content = existing.id.is_empty()
-                        || cm.id.is_empty()
-                        || (!existing.is_restored()
-                            && !cm.is_restored()
-                            && existing.backup_media_ref.is_none()
-                            && cm.backup_media_ref.is_none());
-                    (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                        || (can_match_by_content
-                            && existing.text == cm.text
-                            && existing.is_outgoing == cm.is_outgoing
-                            && (existing.ts == cm.ts
-                                || (existing.ts != 0
-                                    && cm.ts != 0
-                                    && (existing.ts - cm.ts).abs() < 5000)))
-                }) {
-                    if existing.link_title.as_deref() == Some("sendBubbleMessage") {
-                        existing.link_title = None;
-                        existing.link_desc = None;
-                    }
-                    let stale_sync_v2_cache = !cm.text.is_empty()
-                        && (existing.text.trim().is_empty()
-                            || (crate::history_sync::is_raw_call_duration_text(&existing.text)
-                                && (cm.text.starts_with("📞") || cm.text.starts_with("📹")))
-                            || (existing.text == "[Tin nhắn thoại]" && cm.text == "[Hình ảnh]")
-                            || (existing.text.starts_with("[Đã thu hồi] ")
-                                && cm.kind == crate::message_model::MessageKind::System));
-                    if stale_sync_v2_cache {
-                        existing.text = cm.text.clone();
-                        existing.kind = cm.kind;
-                        existing.link_src = cm.link_src.clone();
-                        existing.link_title = cm.link_title.clone();
-                        existing.link_desc = cm.link_desc.clone();
-                    } else {
-                        crate::chat::apply_recall_merge(existing, &cm.text);
-                    }
-                    if existing.kind == crate::message_model::MessageKind::Text
-                        && cm.kind != crate::message_model::MessageKind::Text
-                        && cm.kind != crate::message_model::MessageKind::Recall
-                    {
-                        existing.kind = cm.kind;
-                    }
-                    let exact_storage_id = !cm.id.is_empty() && existing.storage_message_id() == cm.id;
-                    if exact_storage_id {
-                        if existing.wire_ref == Default::default() {
-                            existing.wire_ref = cm.wire_ref.clone();
-                        }
-                        if existing.backup_local_id.is_none() {
-                            existing.backup_local_id = cm.backup_local_id.clone();
-                        }
-                    }
-                    if exact_storage_id
-                        && existing.backup_media_ref.is_none()
-                        && existing.allows_media_restore()
-                    {
-                        existing.backup_media_ref = cm.backup_media_ref.clone();
-                    }
-                    if existing.sticker_id.is_none() && cm.sticker_id.is_some() {
-                        existing.sticker_id = cm.sticker_id;
-                        existing.sticker_cate_id = cm.sticker_cate_id;
-                        existing.sticker_type = cm.sticker_type;
-                    }
-                    if existing.reply_to_thumb.is_none() && cm.reply_to_thumb.is_some() {
-                        existing.reply_to_thumb = cm.reply_to_thumb.clone();
-                    }
-                    if existing.reply_to_text.is_none() && cm.reply_to_text.is_some() {
-                        existing.reply_to_id = cm.reply_to_id;
-                        existing.reply_to_sender = cm.reply_to_sender;
-                        existing.reply_to_text = cm.reply_to_text;
-                    }
-                    if existing.link_url.is_none() && cm.link_url.is_some() {
-                        existing.link_url = cm.link_url;
-                        existing.link_title = cm.link_title;
-                        existing.link_desc = cm.link_desc;
-                        existing.link_thumb = cm.link_thumb;
-                        existing.link_src = cm.link_src;
-                        if !cm.text.is_empty()
-                            && !existing.text.starts_with("[Đã thu hồi]")
-                            && existing.text.trim() != "[Tin nhắn đã thu hồi]"
-                        {
-                            existing.text = cm.text;
-                        }
-                    } else if existing.link_thumb.is_none() && cm.link_thumb.is_some() {
-                        existing.link_thumb = cm.link_thumb;
-                        if existing.link_title.is_none() {
-                            existing.link_title = cm.link_title;
-                        }
-                        if existing.link_desc.is_none() {
-                            existing.link_desc = cm.link_desc;
-                        }
-                    }
-                    if !crate::chat::is_location_tombstone_text(&existing.text)
-                        && existing.location.is_none()
-                        && cm.location.is_some()
-                    {
-                        existing.location = cm.location;
-                        existing.kind = crate::message_model::MessageKind::Location;
-                    }
-                    if existing.id == cm.id && cm.photo_original_url.is_some() {
-                        existing.photo_original_url = cm.photo_original_url;
-                    }
-                    let cur_oa_richness = existing
-                        .oa_card
-                        .as_ref()
-                        .map_or(0, crate::chat::OaRichCard::richness);
-                    if cm
-                        .oa_card
-                        .as_ref()
-                        .is_some_and(|c| c.richness() > cur_oa_richness)
-                    {
-                        existing.oa_card = cm.oa_card;
-                    }
-                    if existing.reactions.is_empty() && !cm.reactions.is_empty() {
-                        existing.reactions = cm.reactions;
-                    }
-                    if existing.reaction_summaries.is_empty() && !cm.reaction_summaries.is_empty() {
-                        crate::reactions::trace_count_change(
-                            "store:load_from_db",
-                            &existing.id,
-                            0,
-                            crate::reactions::total_count(&cm.reaction_summaries),
-                        );
-                        existing.reaction_summaries = cm.reaction_summaries;
-                    }
-                    existing.is_pinned = existing.is_pinned || cm.is_pinned;
-                    existing.is_starred = existing.is_starred || cm.is_starred;
-                    existing.edited = existing.edited || cm.edited;
-                    if existing.media_size.is_none() {
-                        existing.media_size = cm.media_size;
-                    }
-                } else {
-                    t.messages.push(cm);
-                    loaded_count += 1;
+                    final_text = "[Video]".to_string();
                 }
             }
+            let mut cm = ChatMessage {
+                id: sm.msg_id,
+                sender: if !sm.sender_name.is_empty() {
+                    sm.sender_name
+                } else {
+                    sm.sender_id
+                },
+                text: final_text,
+                time,
+                is_outgoing: sm.is_outgoing,
+                ts: sm.ts,
+                delivery: if sm.is_outgoing {
+                    crate::message_model::DeliveryState::ServerAccepted
+                } else {
+                    crate::message_model::DeliveryState::Unknown
+                },
+                kind: final_kind,
+                sticker_id,
+                sticker_cate_id,
+                sticker_type,
+                reply_to_id,
+                reply_to_sender,
+                reply_to_text,
+                reply_to_thumb,
+                reactions,
+                reaction_summaries,
+                is_pinned,
+                is_starred,
+                edited: is_edited,
+                link_url,
+                link_title,
+                link_desc,
+                link_thumb,
+                photo_original_url,
+                link_src,
+                location,
+                oa_card,
+                media_group,
+                media_size,
+
+                ..Default::default()
+            };
+            if let Some(wire) = backup_wire {
+                cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
+                cm.backup_local_id = Some(cm.id.clone());
+            }
+            let outgoing_recalled = cm.is_outgoing
+                && (matches!(sm.msg_type.as_str(), "chat.undo" | "undo")
+                    || cm.text.trim() == "[Tin nhắn đã thu hồi]");
+            if outgoing_recalled {
+                crate::chat::apply_recall_merge(&mut cm, "[Tin nhắn đã thu hồi]");
+            } else if self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
+                [&cm.id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
+            }
+            if let Some(existing) = t.messages.iter_mut().find(|existing| {
+                // Preserve the legacy cache heuristic without conflating restored IDs.
+                let can_match_by_content = existing.id.is_empty()
+                    || cm.id.is_empty()
+                    || (!existing.is_restored()
+                        && !cm.is_restored()
+                        && existing.backup_media_ref.is_none()
+                        && cm.backup_media_ref.is_none());
+                (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
+                    || (can_match_by_content
+                        && existing.text == cm.text
+                        && existing.is_outgoing == cm.is_outgoing
+                        && (existing.ts == cm.ts
+                            || (existing.ts != 0
+                                && cm.ts != 0
+                                && (existing.ts - cm.ts).abs() < 5000)))
+            }) {
+                if existing.link_title.as_deref() == Some("sendBubbleMessage") {
+                    existing.link_title = None;
+                    existing.link_desc = None;
+                }
+                let stale_sync_v2_cache = !cm.text.is_empty()
+                    && (existing.text.trim().is_empty()
+                        || (crate::history_sync::is_raw_call_duration_text(&existing.text)
+                            && (cm.text.starts_with("📞") || cm.text.starts_with("📹")))
+                        || (existing.text == "[Tin nhắn thoại]" && cm.text == "[Hình ảnh]")
+                        || (existing.text.starts_with("[Đã thu hồi] ")
+                            && cm.kind == crate::message_model::MessageKind::System));
+                if stale_sync_v2_cache {
+                    existing.text = cm.text.clone();
+                    existing.kind = cm.kind;
+                    existing.link_src = cm.link_src.clone();
+                    existing.link_title = cm.link_title.clone();
+                    existing.link_desc = cm.link_desc.clone();
+                } else {
+                    crate::chat::apply_recall_merge(existing, &cm.text);
+                }
+                if existing.kind == crate::message_model::MessageKind::Text
+                    && cm.kind != crate::message_model::MessageKind::Text
+                    && cm.kind != crate::message_model::MessageKind::Recall
+                {
+                    existing.kind = cm.kind;
+                }
+                let exact_storage_id = !cm.id.is_empty() && existing.storage_message_id() == cm.id;
+                if exact_storage_id {
+                    if existing.wire_ref == Default::default() {
+                        existing.wire_ref = cm.wire_ref.clone();
+                    }
+                    if existing.backup_local_id.is_none() {
+                        existing.backup_local_id = cm.backup_local_id.clone();
+                    }
+                }
+                if exact_storage_id
+                    && existing.backup_media_ref.is_none()
+                    && existing.allows_media_restore()
+                {
+                    existing.backup_media_ref = cm.backup_media_ref.clone();
+                }
+                if existing.sticker_id.is_none() && cm.sticker_id.is_some() {
+                    existing.sticker_id = cm.sticker_id;
+                    existing.sticker_cate_id = cm.sticker_cate_id;
+                    existing.sticker_type = cm.sticker_type;
+                }
+                if existing.reply_to_thumb.is_none() && cm.reply_to_thumb.is_some() {
+                    existing.reply_to_thumb = cm.reply_to_thumb.clone();
+                }
+                if existing.reply_to_text.is_none() && cm.reply_to_text.is_some() {
+                    existing.reply_to_id = cm.reply_to_id;
+                    existing.reply_to_sender = cm.reply_to_sender;
+                    existing.reply_to_text = cm.reply_to_text;
+                }
+                if existing.link_url.is_none() && cm.link_url.is_some() {
+                    existing.link_url = cm.link_url;
+                    existing.link_title = cm.link_title;
+                    existing.link_desc = cm.link_desc;
+                    existing.link_thumb = cm.link_thumb;
+                    existing.link_src = cm.link_src;
+                    if !cm.text.is_empty()
+                        && !existing.text.starts_with("[Đã thu hồi]")
+                        && existing.text.trim() != "[Tin nhắn đã thu hồi]"
+                    {
+                        existing.text = cm.text;
+                    }
+                } else if existing.link_thumb.is_none() && cm.link_thumb.is_some() {
+                    existing.link_thumb = cm.link_thumb;
+                    if existing.link_title.is_none() {
+                        existing.link_title = cm.link_title;
+                    }
+                    if existing.link_desc.is_none() {
+                        existing.link_desc = cm.link_desc;
+                    }
+                }
+                if !crate::chat::is_location_tombstone_text(&existing.text)
+                    && existing.location.is_none()
+                    && cm.location.is_some()
+                {
+                    existing.location = cm.location;
+                    existing.kind = crate::message_model::MessageKind::Location;
+                }
+                if existing.id == cm.id && cm.photo_original_url.is_some() {
+                    existing.photo_original_url = cm.photo_original_url;
+                }
+                let cur_oa_richness = existing
+                    .oa_card
+                    .as_ref()
+                    .map_or(0, crate::chat::OaRichCard::richness);
+                if cm
+                    .oa_card
+                    .as_ref()
+                    .is_some_and(|c| c.richness() > cur_oa_richness)
+                {
+                    existing.oa_card = cm.oa_card;
+                }
+                if existing.reactions.is_empty() && !cm.reactions.is_empty() {
+                    existing.reactions = cm.reactions;
+                }
+                if existing.reaction_summaries.is_empty() && !cm.reaction_summaries.is_empty() {
+                    crate::reactions::trace_count_change(
+                        "store:load_from_db",
+                        &existing.id,
+                        0,
+                        crate::reactions::total_count(&cm.reaction_summaries),
+                    );
+                    existing.reaction_summaries = cm.reaction_summaries;
+                }
+                existing.is_pinned = existing.is_pinned || cm.is_pinned;
+                existing.is_starred = existing.is_starred || cm.is_starred;
+                existing.edited = existing.edited || cm.edited;
+                if existing.media_size.is_none() {
+                    existing.media_size = cm.media_size;
+                }
+            } else {
+                t.messages.push(cm);
+                loaded_count += 1;
+            }
+        }
         if !t.messages.is_empty() {
             t.messages.sort_by_key(|m| m.ts);
             if let Some(newest) = t.messages.last() {
@@ -2879,7 +3023,8 @@ impl From<&ChatMessage> for StoredMessage {
                         MessageKind::System => "chat.system",
                         MessageKind::Delete => "chat.delete",
                         _ => "chat.text",
-                    }.to_string()
+                    }
+                    .to_string()
                 }
                 _ => "chat.text".to_string(),
             }
@@ -2968,10 +3113,12 @@ impl From<&ChatMessage> for StoredMessage {
     }
 }
 
-
 /// Dựng `VanishSetting` từ hàng `threads` (ưu tiên), fallback bảng phụ `thread_vanish`.
 /// `None` = tắt.
-fn vanish_from_stored(st: &StoredThread, store: &MessageStore) -> Option<crate::chat::VanishSetting> {
+fn vanish_from_stored(
+    st: &StoredThread,
+    store: &MessageStore,
+) -> Option<crate::chat::VanishSetting> {
     if st.vanish_duration_sec > 0 {
         return Some(crate::chat::VanishSetting {
             duration_sec: st.vanish_duration_sec,
@@ -2980,10 +3127,12 @@ fn vanish_from_stored(st: &StoredThread, store: &MessageStore) -> Option<crate::
     }
     store
         .load_thread_vanish(&st.thread_id)
-        .map(|(duration_sec, started_at_sec)| crate::chat::VanishSetting {
-            duration_sec,
-            started_at_sec,
-        })
+        .map(
+            |(duration_sec, started_at_sec)| crate::chat::VanishSetting {
+                duration_sec,
+                started_at_sec,
+            },
+        )
 }
 
 /// Áp cấu hình vanish đã lưu vào thread có sẵn (không đè vanish đang bật trong RAM).

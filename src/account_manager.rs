@@ -86,7 +86,11 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
     // The file on disk may already belong to another account (login in progress).
     let owner = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|v| v.pointer("/login/uin").and_then(|u| u.as_str()).map(str::to_string));
+        .and_then(|v| {
+            v.pointer("/login/uin")
+                .and_then(|u| u.as_str())
+                .map(str::to_string)
+        });
     if owner.as_deref() != Some(uin) {
         return Ok(false);
     }
@@ -117,8 +121,7 @@ const SHARED_MEDIA_CACHE_DIR: &str = "stickers_cache";
 static ACTIVE_UIN: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 static ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static CREDENTIAL_WIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static CREDENTIAL_WIPE_EPOCH: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static CREDENTIAL_WIPE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Acquire the cross-thread lock serializing credential snapshot writes against wipes.
 fn lock_credential_wipe() -> std::sync::MutexGuard<'static, ()> {
@@ -605,7 +608,12 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         errors.push(format!("{}: {e}", session_file.display()));
     }
 
-    for suffix in ["_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
+    for suffix in [
+        "_threads.json",
+        "_history.db",
+        "_history.db-wal",
+        "_history.db-shm",
+    ] {
         let target = dir.join(format!("{uin}{suffix}"));
         if let Err(e) = remove_file_if_exists(&target) {
             errors.push(format!("{}: {e}", target.display()));

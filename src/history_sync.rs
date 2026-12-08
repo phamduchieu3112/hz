@@ -359,7 +359,6 @@ pub fn last_mobile_sync_status() -> Option<String> {
     LAST_MOBILE_SYNC_STATUS.lock().ok().and_then(|g| g.clone())
 }
 
-
 static CURRENT_SYNC_KEYS: std::sync::Mutex<Option<(rsa::RsaPrivateKey, String)>> =
     std::sync::Mutex::new(None);
 
@@ -370,7 +369,10 @@ pub fn get_sync_keys() -> Option<(rsa::RsaPrivateKey, String)> {
 
 /// Retrieve the active RSA 2048 public key.
 pub fn get_sync_public_key() -> Option<String> {
-    CURRENT_SYNC_KEYS.lock().ok().and_then(|g| g.as_ref().map(|(_, pub_k)| pub_k.clone()))
+    CURRENT_SYNC_KEYS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, pub_k)| pub_k.clone()))
 }
 /// Clear the active sync keys once sync is finalized.
 pub fn clear_sync_keys() {
@@ -384,9 +386,9 @@ pub fn clear_sync_keys() {
 /// `pc_name`+`public_key` khi gửi `user_confirm` về — key mới mỗi lần khiến
 /// phone thấy thiết bị lạ, bấm vào thông báo không mở được.
 pub fn generate_sync_public_key_for(uin: &str) -> String {
+    use base64::Engine;
     use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
     use rsa::{RsaPrivateKey, RsaPublicKey};
-    use base64::Engine;
 
     let path = crate::account_manager::sync_rsa_path_for(uin);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -492,31 +494,33 @@ async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> Option<Str
             Ok(false) => {
                 let req_id = format!("req_12888_{}", crate::login::unix_now());
                 match chat::build_sync_v2_payload(s, &sync_id, partitions) {
-                    Ok(payload) => match chat::request_phone_sync_v2_http(s, &req_id, &payload).await {
-                        Ok(resp)
-                            if resp.get("error_code").and_then(serde_json::Value::as_i64)
-                                == Some(0) =>
-                        {
-                            crate::logger::log_sync(
-                                "V2 WS chưa mở -> gửi HTTP cmd 12888 thành công",
-                            );
-                            Some(sync_id)
+                    Ok(payload) => {
+                        match chat::request_phone_sync_v2_http(s, &req_id, &payload).await {
+                            Ok(resp)
+                                if resp.get("error_code").and_then(serde_json::Value::as_i64)
+                                    == Some(0) =>
+                            {
+                                crate::logger::log_sync(
+                                    "V2 WS chưa mở -> gửi HTTP cmd 12888 thành công",
+                                );
+                                Some(sync_id)
+                            }
+                            Ok(resp) => {
+                                set_active_v2_sync_id(None);
+                                crate::logger::log_sync(&format!(
+                                    "V2 HTTP cmd 12888 bị từ chối: {resp}"
+                                ));
+                                None
+                            }
+                            Err(e) => {
+                                set_active_v2_sync_id(None);
+                                crate::logger::log_sync(&format!(
+                                    "V2 WS chưa mở & HTTP cmd 12888 FAIL: {e}"
+                                ));
+                                None
+                            }
                         }
-                        Ok(resp) => {
-                            set_active_v2_sync_id(None);
-                            crate::logger::log_sync(&format!(
-                                "V2 HTTP cmd 12888 bị từ chối: {resp}"
-                            ));
-                            None
-                        }
-                        Err(e) => {
-                            set_active_v2_sync_id(None);
-                            crate::logger::log_sync(&format!(
-                                "V2 WS chưa mở & HTTP cmd 12888 FAIL: {e}"
-                            ));
-                            None
-                        }
-                    },
+                    }
                     Err(e) => {
                         set_active_v2_sync_id(None);
                         crate::logger::log_sync(&format!("V2 build payload HTTP 12888 FAIL: {e}"));
@@ -581,7 +585,10 @@ where
             "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…".to_string(),
         );
         let partitions = chat::resolve_thread_partitions(s, threads).await;
-        crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
+        crate::logger::log_sync(&format!(
+            "Tìm được {} partitions cho sync",
+            partitions.len()
+        ));
 
         let mut v2_sync_id = start_sync_v2_session(s, &partitions).await;
 
@@ -629,9 +636,7 @@ where
                 let request = PhoneSyncV1Request;
                 match chat::request_phone_sync(s, &pub_key).await {
                     Ok(resp) => {
-                        let ec = resp
-                            .get("error_code")
-                            .and_then(serde_json::Value::as_i64);
+                        let ec = resp.get("error_code").and_then(serde_json::Value::as_i64);
                         let code = ec.map_or_else(|| "missing".to_owned(), |code| code.to_string());
                         crate::logger::log_sync(&format!(
                             "V1 pull_mobile_msg response: error_code={code}"
@@ -695,7 +700,8 @@ where
                 return Ok(PhoneSyncReport::default());
             }
             if let Some(st) = last_mobile_sync_status().as_deref() {
-                let is_error = st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại");
+                let is_error =
+                    st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại");
                 if is_error {
                     had_error = true;
                     set_last_phone_sync_error(Some(st.to_string()));
@@ -738,7 +744,10 @@ where
 
         if confirmed {
             // Đã xác nhận → chỉ chờ batch / BackupReady, không gửi lại request.
-            on_progress(0.50, "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string());
+            on_progress(
+                0.50,
+                "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string(),
+            );
             let mut finish_deadline = std::time::Instant::now() + Duration::from_secs(180);
             let mut v2_meta_retry_used = false;
             let mut ok = false;
@@ -821,7 +830,10 @@ where
                             let _ = sync_v2_batch_lock().lock().await;
                         }
                         break;
-                    } else if st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại") {
+                    } else if st.contains("Lỗi")
+                        || st.contains("Không thể")
+                        || st.contains("thất bại")
+                    {
                         set_last_phone_sync_error(Some(st.to_string()));
                         on_progress(1.0, st.to_string());
                         break;
@@ -1068,16 +1080,17 @@ where
     let mut snapshot = threads.clone();
     let db_path_clone = db_path.clone();
     let uin_for_cache = uin_str.clone();
-    let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
-        let mut st = MessageStore::open(&db_path_clone)?;
-        let n = store::persist_threads(&mut st, &snapshot)?;
-        // Hydrate ngược từ SQLite để nạp toàn bộ tin nhắn 1-1 & nhóm vừa giải mã
-        // từ Sync V2/V1 trước khi ghi `accounts/<uin>_threads.json`.
-        let _ = st.hydrate_threads(&mut snapshot, 100);
-        chat::save_threads_cache_for(&uin_for_cache, &snapshot);
-        Ok((n, snapshot))
-    })
-    .await??;
+    let (db_added, hydrated_threads) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
+            let mut st = MessageStore::open(&db_path_clone)?;
+            let n = store::persist_threads(&mut st, &snapshot)?;
+            // Hydrate ngược từ SQLite để nạp toàn bộ tin nhắn 1-1 & nhóm vừa giải mã
+            // từ Sync V2/V1 trước khi ghi `accounts/<uin>_threads.json`.
+            let _ = st.hydrate_threads(&mut snapshot, 100);
+            chat::save_threads_cache_for(&uin_for_cache, &snapshot);
+            Ok((n, snapshot))
+        })
+        .await??;
     *threads = hydrated_threads;
     chat::resolve_thread_names(s, threads).await;
     chat::deduplicate_threads(threads, None);
@@ -1114,6 +1127,7 @@ pub async fn import_mobile_backup_container(
     url: &str,
     encrypted_key: &str,
 ) -> Result<usize> {
+    use crate::store::StoredMessage;
     use aes::cipher::{BlockDecryptMut, KeyIvInit};
     use base64::Engine;
     use rsa::Pkcs1v15Encrypt;
@@ -1121,7 +1135,6 @@ pub async fn import_mobile_backup_container(
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use std::io::Cursor;
-    use crate::store::StoredMessage;
 
     if url.is_empty() {
         anyhow::bail!("empty backup url");
@@ -1250,10 +1263,8 @@ pub async fn import_mobile_backup_container(
     let mut payload = Vec::new();
     lzma_rs::xz_decompress(&mut cursor, &mut payload)?;
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "hz_sync_{}",
-        crate::param_cipher::random_hex(8)
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("hz_sync_{}", crate::param_cipher::random_hex(8)));
     let _ = std::fs::create_dir_all(&temp_dir);
 
     let mut curr_offset = 0;
@@ -1319,7 +1330,9 @@ pub async fn import_mobile_backup_container(
         });
         let enc_params = s.encoded_params(&noise_body)?;
         let znoise_url = format!("https://zwid.api.zalo.me/api/znoise?{}", s.common_params());
-        let resp = s.post_form(&znoise_url, format!("params={enc_params}")).await?;
+        let resp = s
+            .post_form(&znoise_url, format!("params={enc_params}"))
+            .await?;
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
         if let Some(data) = dec.get("data") {
             if let Some(arr) = data.get("fids").and_then(|v| v.as_array()) {
@@ -1352,7 +1365,11 @@ pub async fn import_mobile_backup_container(
     let mut store = crate::store::MessageStore::open(&db_path)?;
 
     let my_uid = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
+    let my_name = s
+        .login
+        .as_ref()
+        .map(|l| l.display_name.clone())
+        .unwrap_or_else(|| "Tôi".into());
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
     let mut total_imported = 0;
 
@@ -1398,10 +1415,20 @@ pub async fn import_mobile_backup_container(
         };
 
         for r in rows.flatten() {
-            let (sender_id_num, cli_msg_id, glb_msg_id, _status, msg_type_num, ts, content_opt, bin_net_opt) = r;
+            let (
+                sender_id_num,
+                cli_msg_id,
+                glb_msg_id,
+                _status,
+                msg_type_num,
+                ts,
+                content_opt,
+                bin_net_opt,
+            ) = r;
             let mapped_sender = fid_to_uid.get(&sender_id_num);
             let is_outgoing = mapped_sender.is_some_and(|u| !my_uid.is_empty() && u == &my_uid)
-                || (!is_group_db && file_fid.is_some_and(|f| sender_id_num > 0 && sender_id_num != f));
+                || (!is_group_db
+                    && file_fid.is_some_and(|f| sender_id_num > 0 && sender_id_num != f));
             let sender_id = if is_outgoing {
                 my_uid.clone()
             } else if let Some(u) = mapped_sender {
@@ -1411,7 +1438,11 @@ pub async fn import_mobile_backup_container(
             } else {
                 sender_id_num.to_string()
             };
-            let sender_name = if is_outgoing { my_name.clone() } else { String::new() };
+            let sender_name = if is_outgoing {
+                my_name.clone()
+            } else {
+                String::new()
+            };
 
             let msg_id = if glb_msg_id > 0 {
                 glb_msg_id.to_string()
@@ -1521,7 +1552,12 @@ pub fn generate_sync_v2_keys_for(uin: &str) -> Result<SyncV2Keys> {
         ek_priv: hex_encode(&ek_priv),
     };
     if let Ok(mut g) = CURRENT_V2_KEYS.lock() {
-        *g = Some(SyncV2KeysRaw { ik_pub, ik_priv, ek_pub: ek_pub.clone(), ek_priv });
+        *g = Some(SyncV2KeysRaw {
+            ik_pub,
+            ik_priv,
+            ek_pub: ek_pub.clone(),
+            ek_priv,
+        });
     }
     Ok(keys)
 }
@@ -1608,7 +1644,13 @@ pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
     let mut session_record: Option<Vec<u8>> = None;
     let mut last: Option<crate::zproto_host::DecryptedMeta> = None;
     for chunk in crate::zproto_host::split_frames(&bytes)? {
-        let m = host.decrypt_metadata(&chunk, &keys.ik_pub, &keys.ik_priv, &keys.ek_priv, session_record.as_deref())?;
+        let m = host.decrypt_metadata(
+            &chunk,
+            &keys.ik_pub,
+            &keys.ik_priv,
+            &keys.ek_priv,
+            session_record.as_deref(),
+        )?;
         session_record = Some(m.session_record.clone());
         last = Some(m);
     }
@@ -1619,7 +1661,6 @@ pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
         sender_identity: m.sender_identity,
     })
 }
-
 
 pub fn current_v2_keys() -> Result<SyncV2Keys> {
     use base64::Engine;
@@ -1664,8 +1705,7 @@ static SYNC_V2_SESSIONS: std::sync::Mutex<Vec<(String, String)>> =
 
 static ACTIVE_V2_SYNC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static SYNC_V2_IMPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SYNC_V2_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
@@ -1818,11 +1858,13 @@ pub fn active_v2_sync_id() -> Option<String> {
 static SYNC_V2_BATCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-static PROCESSED_SYNC_V2_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static PROCESSED_SYNC_V2_URLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-static PROCESSED_BACKUP_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static PROCESSED_BACKUP_URLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 static NOISED_TO_THREAD_ID: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (String, bool)>>,
@@ -2019,7 +2061,9 @@ fn parse_vli(buf: &[u8], mut offset: usize) -> Option<(u64, usize)> {
             return Some((result, offset));
         }
         shift += 7;
-        if shift >= 64 { return None; }
+        if shift >= 64 {
+            return None;
+        }
     }
     None
 }
@@ -2047,7 +2091,9 @@ fn parse_proto_attach(buf: &[u8]) -> Option<ParsedProtoAttach> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 let s = String::from_utf8_lossy(&buf[offset..offset + len]).into_owned();
                 offset += len;
                 match field_num {
@@ -2130,7 +2176,9 @@ fn parse_proto_metadata(buf: &[u8]) -> Option<(Vec<ParsedProtoAttach>, Option<Pa
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 if field_num == 1 {
                     if let Some(att) = parse_proto_attach(&buf[offset..offset + len]) {
                         attaches.push(att);
@@ -2174,7 +2222,9 @@ fn parse_message(buf: &[u8]) -> Option<ParsedProtoMsg> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 let bytes = &buf[offset..offset + len];
                 offset += len;
                 match field_num {
@@ -2213,7 +2263,9 @@ fn parse_partition(buf: &[u8]) -> Option<ParsedProtoPartition> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 part.id = String::from_utf8_lossy(&buf[offset..offset + len]).into_owned();
                 offset += len;
             }
@@ -2221,7 +2273,9 @@ fn parse_partition(buf: &[u8]) -> Option<ParsedProtoPartition> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 if let Some(m) = parse_message(&buf[offset..offset + len]) {
                     part.messages.push(m);
                 }
@@ -2336,7 +2390,9 @@ pub fn parse_sync_chunk(buf: &[u8]) -> Option<Vec<ParsedProtoPartition>> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if offset + len > buf.len() {
+                    return None;
+                }
                 if let Some(p) = parse_partition(&buf[offset..offset + len]) {
                     parts.push(p);
                 }
@@ -2411,7 +2467,12 @@ fn format_highlight_msg(obj: &serde_json::Map<String, serde_json::Value>) -> Opt
         .get("vi")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| msg_obj.get("en").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))?;
+        .or_else(|| {
+            msg_obj
+                .get("en")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })?;
     let mut out = base.to_string();
     if let Some(arr) = obj
         .get("highLightsV2")
@@ -2803,12 +2864,14 @@ fn decode_sync_v2_proto_message(
                     {
                         if let Some(original) = att.href.as_deref().filter(|u| {
                             *u != hd
-                                && att.thumb.as_deref().is_some_and(|thumb| {
-                                    !thumb.is_empty() && thumb != *u
-                                })
+                                && att
+                                    .thumb
+                                    .as_deref()
+                                    .is_some_and(|thumb| !thumb.is_empty() && thumb != *u)
                                 && crate::chat::is_safe_external_image_url(u)
                         }) {
-                            raw_meta.insert("photo_original_url".into(), serde_json::json!(original));
+                            raw_meta
+                                .insert("photo_original_url".into(), serde_json::json!(original));
                         }
                         if !raw_meta.contains_key("link_thumb") {
                             if let Some(orig) = raw_meta.get("link_url").cloned() {
@@ -3017,12 +3080,9 @@ fn decode_sync_v2_proto_message(
     }
 
     if !is_call_bubble && msg_type_str != "chat.ecall" {
-        if let Some(card) = extract_sync_v2_oa_card(
-            m.msg_type,
-            msg_type_str,
-            &raw_content_snapshot,
-            &attaches,
-        ) {
+        if let Some(card) =
+            extract_sync_v2_oa_card(m.msg_type, msg_type_str, &raw_content_snapshot, &attaches)
+        {
             if let Ok(val) = serde_json::to_value(&card) {
                 raw_meta.insert("oa_card".into(), val);
             }
@@ -3089,7 +3149,8 @@ pub(crate) fn backfill_sync_v2_partition_quotes(
     decoded: &mut [(crate::store::StoredMessage, u64)],
     cached_thread: Option<&Thread>,
 ) {
-    let mut id_to_text: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut id_to_text: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     if let Some(th) = cached_thread {
         for m in &th.messages {
             let preview = crate::chat::quote_preview_text(m);
@@ -3198,9 +3259,11 @@ pub(crate) async fn import_sync_v2_messages_inner(
         parts.extend_from_slice(&unpacked);
     }
     let decrypted_bytes = parts;
-    let decompressed =
-        try_decompress_sync_payload_with_limit(&decrypted_bytes, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let decompressed = try_decompress_sync_payload_with_limit(
+        &decrypted_bytes,
+        MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let partitions = parse_sync_chunk(&decompressed).ok_or_else(|| {
         anyhow::anyhow!(
@@ -3210,7 +3273,11 @@ pub(crate) async fn import_sync_v2_messages_inner(
     })?;
     let db_path = crate::store::db_path_for_account(&uin);
     let mut store = crate::store::MessageStore::open(&db_path)?;
-    let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
+    let my_name = s
+        .login
+        .as_ref()
+        .map(|l| l.display_name.clone())
+        .unwrap_or_else(|| "Tôi".into());
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
 
     let mut imported = 0;
@@ -3263,13 +3330,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
                     )
                 })
                 .unwrap_or_default();
-            let sm = decode_sync_v2_proto_message(
-                m,
-                &thread_id,
-                &uin,
-                &my_name,
-                &peer_thread_name,
-            );
+            let sm = decode_sync_v2_proto_message(m, &thread_id, &uin, &my_name, &peer_thread_name);
             if sm.raw_json.contains("oa_card") {
                 part_oa_cards += 1;
             } else if sm.raw_json.is_empty() && (mt_num != 0 || att_len > 0) {

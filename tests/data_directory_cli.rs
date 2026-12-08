@@ -467,10 +467,7 @@ fn finder_bundle_with_root_cwd_selects_private_application_support() {
 
 #[test]
 fn default_cli_storage_and_version_does_not_prepare_storage() {
-    eprintln!(
-        "CARGO_BIN_EXE_hz={}",
-        env!("CARGO_BIN_EXE_hz")
-    );
+    eprintln!("CARGO_BIN_EXE_hz={}", env!("CARGO_BIN_EXE_hz"));
     let fixture = Fixture::new();
     // Never let a test resolve (or migrate into) the developer's real HOME.
     let fake_home = Fixture::new();

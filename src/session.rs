@@ -18,7 +18,6 @@ pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
-
 // ---------------------------------------------------------------------------
 // Client-Side Privacy Blocker (block outbound typing / delivered / seen)
 /// ---------------------------------------------------------------------------
@@ -299,7 +298,8 @@ impl Domains {
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                let allow_saved = !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
+                let allow_saved =
+                    !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
                 if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
@@ -1160,11 +1160,12 @@ impl Session {
         };
         // Session cũ lưu "DESKTOP" cứng (macOS không có COMPUTERNAME) — thay bằng
         // hostname thật để phone hiển thị/match đúng tên máy khi sync.
-        self.computer_name = if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
-            Self::real_computer_name()
-        } else {
-            saved.computer_name
-        };
+        self.computer_name =
+            if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
+                Self::real_computer_name()
+            } else {
+                saved.computer_name
+            };
         self.domains = saved.domains;
         // Older sessions stored the long-polling hosts in `chat` / `conversation`
         // when `zpw_chts_new` / `zpw_ctrs_new` overwrote the REST domains. Rescind

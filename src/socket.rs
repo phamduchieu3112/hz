@@ -66,8 +66,7 @@ pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 
 static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
     std::sync::Mutex::new(None);
-static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
@@ -252,7 +251,11 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         match make(buf).read_to_end(&mut out) {
             Ok(_) if !out.is_empty() => {
-                trace(format!("inflate ok via {name}: {} -> {} bytes", buf.len(), out.len()));
+                trace(format!(
+                    "inflate ok via {name}: {} -> {} bytes",
+                    buf.len(),
+                    out.len()
+                ));
                 return Ok(out);
             }
             Ok(_) => last_err = Some(anyhow!("{name}: empty output")),
@@ -391,7 +394,10 @@ fn build_url(sess: &Session, endpoint_idx: usize) -> String {
 fn queues_from_auth(auth: &Value) -> Vec<(u16, u8)> {
     let mut out: Vec<(u16, u8)> = Vec::new();
     for key in ["ctrl_qCmds", "qCmds"] {
-        if let Some(arr) = auth.pointer(&format!("/data/{key}")).and_then(|v| v.as_array()) {
+        if let Some(arr) = auth
+            .pointer(&format!("/data/{key}"))
+            .and_then(|v| v.as_array())
+        {
             for q in arr {
                 let cmd = q.get("cmd").and_then(|v| v.as_u64());
                 let sub = q.get("subCmd").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -429,7 +435,9 @@ pub fn extract_queue_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<Va
             return Some(v.clone());
         }
     }
-    let controls = payload.pointer("/data/controls").and_then(Value::as_array)?;
+    let controls = payload
+        .pointer("/data/controls")
+        .and_then(Value::as_array)?;
     let mut best: Option<(u64, String)> = None;
     for item in controls {
         let Some(raw) = item.get("actionId") else {
@@ -477,13 +485,7 @@ pub fn pull_frame_with_cursor(
     encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
 
-fn pull_next_frame(
-    cmd: u16,
-    sub_cmd: u8,
-    req_id: &str,
-    last_id: Value,
-    pre_ids: Value,
-) -> Vec<u8> {
+fn pull_next_frame(cmd: u16, sub_cmd: u8, req_id: &str, last_id: Value, pre_ids: Value) -> Vec<u8> {
     let data = json!({
         "first": false,
         "reqId": req_id,

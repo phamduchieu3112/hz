@@ -1,8 +1,8 @@
 use zalo_rust::chat::{ChatMessage, Thread, VanishSetting};
 use zalo_rust::history_sync::{
-    compute_local_db_window, decide_history_load_outcome, is_server_msg_id,
-    next_cloud_page_action, next_escalated_db_window, oldest_server_msg_id,
-    should_auto_hydrate_thread, CloudPageAction, HistoryLoadOutcome,
+    compute_local_db_window, decide_history_load_outcome, is_server_msg_id, next_cloud_page_action,
+    next_escalated_db_window, oldest_server_msg_id, should_auto_hydrate_thread, CloudPageAction,
+    HistoryLoadOutcome,
 };
 use zalo_rust::store::{persist_received_messages, MessageStore, StoredMessage, StoredThread};
 

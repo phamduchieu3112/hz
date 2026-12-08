@@ -8,11 +8,7 @@ use zalo_rust::history_sync::{decompress_sync_payload, try_decompress_sync_paylo
 use zalo_rust::storage_manager::create_unique_file_atomic;
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hz_issue229_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("hz_issue229_{}_{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -30,7 +26,10 @@ fn streaming_upload_md5_and_chunk_reader_match_full_file() {
     let expected_md5 = {
         use md5::{Digest, Md5};
         let digest = Md5::digest(&expected);
-        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     };
     assert_eq!(streamed_md5, expected_md5);
 

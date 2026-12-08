@@ -77,33 +77,33 @@ impl ThemePalette {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
             is_dark: true,
-            bg_app: Color32::from_rgb(34, 38, 43),          // #22262B
-            bg_sidebar: Color32::from_rgb(34, 38, 43),      // #22262B
-            bg_chat_canvas: Color32::from_rgb(29, 32, 37),  // #1D2025
-            bg_elevated: Color32::from_rgb(40, 45, 51),     // #282D33
-            bg_hover: Color32::from_rgb(46, 51, 58),        // #2E333A
-            bg_selected: Color32::from_rgb(31, 52, 77),     // #1F344D
-            bg_input: Color32::from_rgb(26, 29, 34),        // #1A1D22 (darker than bg_elevated)
-            bg_input_track: Color32::from_rgb(31, 35, 41),  // #1F2329 segmented track
-            border: Color32::from_rgb(55, 61, 69),          // #373D45
+            bg_app: Color32::from_rgb(34, 38, 43), // #22262B
+            bg_sidebar: Color32::from_rgb(34, 38, 43), // #22262B
+            bg_chat_canvas: Color32::from_rgb(29, 32, 37), // #1D2025
+            bg_elevated: Color32::from_rgb(40, 45, 51), // #282D33
+            bg_hover: Color32::from_rgb(46, 51, 58), // #2E333A
+            bg_selected: Color32::from_rgb(31, 52, 77), // #1F344D
+            bg_input: Color32::from_rgb(26, 29, 34), // #1A1D22 (darker than bg_elevated)
+            bg_input_track: Color32::from_rgb(31, 35, 41), // #1F2329 segmented track
+            border: Color32::from_rgb(55, 61, 69), // #373D45
             text_primary: Color32::from_rgb(230, 233, 238), // #E6E9EE
             text_secondary: Color32::from_rgb(170, 178, 190), // #AAB2BE
-            text_muted: Color32::from_rgb(142, 150, 164),   // #8E96A4 (4.66-5.48:1)
-            primary: Color32::from_rgb(37, 99, 235),        // #2563EB (5.17:1 with white)
+            text_muted: Color32::from_rgb(142, 150, 164), // #8E96A4 (4.66-5.48:1)
+            primary: Color32::from_rgb(37, 99, 235), // #2563EB (5.17:1 with white)
             primary_hover: Color32::from_rgb(96, 165, 250), // #60A5FA (4.99-5.51:1 on dark)
             accent_online: Color32::from_rgb(74, 222, 128), // #4ADE80 (7.96-9.37:1 on dark)
-            danger: Color32::from_rgb(220, 38, 38),         // #DC2626 (4.83:1 with white)
-            danger_text: Color32::from_rgb(248, 113, 113),  // #F87171 (5.02-5.91:1 on dark)
-            warning: Color32::from_rgb(251, 191, 36),       // #FBBF24 (8.31-9.79:1 on dark)
+            danger: Color32::from_rgb(220, 38, 38), // #DC2626 (4.83:1 with white)
+            danger_text: Color32::from_rgb(248, 113, 113), // #F87171 (5.02-5.91:1 on dark)
+            warning: Color32::from_rgb(251, 191, 36), // #FBBF24 (8.31-9.79:1 on dark)
             reaction_star: Color32::from_rgb(251, 191, 36), // #FBBF24
-            code_bg: Color32::from_rgb(22, 25, 29),         // #16191D
-            link_text: Color32::from_rgb(96, 165, 250),     // #60A5FA
+            code_bg: Color32::from_rgb(22, 25, 29), // #16191D
+            link_text: Color32::from_rgb(96, 165, 250), // #60A5FA
             primary_fg: Color32::WHITE,
-            bubble_out_bg: Color32::from_rgb(31, 52, 77),     // #1F344D
+            bubble_out_bg: Color32::from_rgb(31, 52, 77), // #1F344D
             bubble_out_text: Color32::from_rgb(235, 240, 246), // #EBF0F6
             bubble_out_meta: Color32::from_rgb(157, 178, 204), // #9DB2CC (5.84:1)
-            bubble_in_bg: Color32::from_rgb(40, 45, 51),      // #282D33
-            bubble_in_border: Color32::from_rgb(55, 61, 69),  // #373D45
+            bubble_in_bg: Color32::from_rgb(40, 45, 51),  // #282D33
+            bubble_in_border: Color32::from_rgb(55, 61, 69), // #373D45
             bubble_in_text: Color32::from_rgb(230, 233, 238), // #E6E9EE
             bubble_in_meta: Color32::from_rgb(150, 159, 174), // #969FAE (5.20:1)
         }
@@ -113,35 +113,35 @@ impl ThemePalette {
         // Zalo PC Light + layered surface depth + WCAG 2.1 AA contrast (>= 4.5:1)
         Self {
             is_dark: false,
-            bg_app: Color32::from_rgb(248, 250, 252),         // #F8FAFC
-            bg_sidebar: Color32::from_rgb(248, 250, 252),     // #F8FAFC
+            bg_app: Color32::from_rgb(248, 250, 252), // #F8FAFC
+            bg_sidebar: Color32::from_rgb(248, 250, 252), // #F8FAFC
             bg_chat_canvas: Color32::from_rgb(235, 240, 247), // #EBF0F7
-            bg_elevated: Color32::WHITE,                      // #FFFFFF
-            bg_hover: Color32::from_rgb(237, 242, 247),       // #EDF2F7
-            bg_selected: Color32::from_rgb(229, 241, 255),    // #E5F1FF
-            bg_input: Color32::WHITE,                         // #FFFFFF
+            bg_elevated: Color32::WHITE,              // #FFFFFF
+            bg_hover: Color32::from_rgb(237, 242, 247), // #EDF2F7
+            bg_selected: Color32::from_rgb(229, 241, 255), // #E5F1FF
+            bg_input: Color32::WHITE,                 // #FFFFFF
             bg_input_track: Color32::from_rgb(230, 236, 245), // #E6ECF5 segmented track
-            border: Color32::from_rgb(203, 213, 225),         // #CBD5E1
-            text_primary: Color32::from_rgb(15, 23, 42),      // #0F172A
-            text_secondary: Color32::from_rgb(71, 85, 105),   // #475569
-            text_muted: Color32::from_rgb(92, 100, 112),      // #5C6470 (5.22-5.98:1)
-            primary: Color32::from_rgb(0, 104, 255),          // #0068FF (4.75:1 with white)
-            primary_hover: Color32::from_rgb(0, 85, 212),     // #0055D4 (5.65:1 on #E5F1FF)
-            accent_online: Color32::from_rgb(4, 120, 87),     // #047857 (4.79-5.48:1)
-            danger: Color32::from_rgb(195, 24, 24),           // #C31818 (5.30-6.06:1)
-            danger_text: Color32::from_rgb(195, 24, 24),      // #C31818
-            warning: Color32::from_rgb(154, 91, 0),           // #9A5B00 (4.74-5.43:1)
-            reaction_star: Color32::from_rgb(154, 91, 0),     // #9A5B00
-            code_bg: Color32::from_rgb(241, 245, 249),        // #F1F5F9
-            link_text: Color32::from_rgb(0, 85, 212),         // #0055D4
+            border: Color32::from_rgb(203, 213, 225), // #CBD5E1
+            text_primary: Color32::from_rgb(15, 23, 42), // #0F172A
+            text_secondary: Color32::from_rgb(71, 85, 105), // #475569
+            text_muted: Color32::from_rgb(92, 100, 112), // #5C6470 (5.22-5.98:1)
+            primary: Color32::from_rgb(0, 104, 255),  // #0068FF (4.75:1 with white)
+            primary_hover: Color32::from_rgb(0, 85, 212), // #0055D4 (5.65:1 on #E5F1FF)
+            accent_online: Color32::from_rgb(4, 120, 87), // #047857 (4.79-5.48:1)
+            danger: Color32::from_rgb(195, 24, 24),   // #C31818 (5.30-6.06:1)
+            danger_text: Color32::from_rgb(195, 24, 24), // #C31818
+            warning: Color32::from_rgb(154, 91, 0),   // #9A5B00 (4.74-5.43:1)
+            reaction_star: Color32::from_rgb(154, 91, 0), // #9A5B00
+            code_bg: Color32::from_rgb(241, 245, 249), // #F1F5F9
+            link_text: Color32::from_rgb(0, 85, 212), // #0055D4
             primary_fg: Color32::WHITE,
-            bubble_out_bg: Color32::from_rgb(229, 239, 255),  // #E5EFFF
-            bubble_out_text: Color32::from_rgb(15, 23, 42),   // #0F172A
-            bubble_out_meta: Color32::from_rgb(67, 88, 117),  // #435875 (6.27:1)
-            bubble_in_bg: Color32::WHITE,                     // #FFFFFF
+            bubble_out_bg: Color32::from_rgb(229, 239, 255), // #E5EFFF
+            bubble_out_text: Color32::from_rgb(15, 23, 42),  // #0F172A
+            bubble_out_meta: Color32::from_rgb(67, 88, 117), // #435875 (6.27:1)
+            bubble_in_bg: Color32::WHITE,                    // #FFFFFF
             bubble_in_border: Color32::from_rgb(216, 224, 236), // #D8E0EC
-            bubble_in_text: Color32::from_rgb(15, 23, 42),    // #0F172A
-            bubble_in_meta: Color32::from_rgb(92, 100, 112),  // #5C6470 (5.98:1)
+            bubble_in_text: Color32::from_rgb(15, 23, 42),   // #0F172A
+            bubble_in_meta: Color32::from_rgb(92, 100, 112), // #5C6470 (5.98:1)
         }
     }
 
@@ -221,9 +221,15 @@ impl ThemePalette {
         } else {
             0.0
         };
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
-        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
         style.visuals = visuals;
 
         // Bind active egui::Theme, style slot, and current style so OS theme/persistence
@@ -353,9 +359,15 @@ impl ThemePalette {
             }
             let a = fg.a() as f32 / 255.0;
             let mix = |f: u8, b: u8| -> u8 {
-                ((f as f32 * a) + (b as f32 * (1.0 - a))).round().clamp(0.0, 255.0) as u8
+                ((f as f32 * a) + (b as f32 * (1.0 - a)))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
             };
-            Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
+            Color32::from_rgb(
+                mix(fg.r(), bg.r()),
+                mix(fg.g(), bg.g()),
+                mix(fg.b(), bg.b()),
+            )
         };
 
         if let Some(hex) = primary_hex {
@@ -388,23 +400,23 @@ impl ThemePalette {
                 self.bubble_out_bg = c;
                 let dark_text = Color32::from_rgb(15, 23, 42);
                 let light_text = Color32::from_rgb(235, 240, 246);
-                self.bubble_out_text =
-                    if contrast_ratio(dark_text, effective) >= contrast_ratio(light_text, effective)
-                    {
-                        dark_text
-                    } else {
-                        light_text
-                    };
+                self.bubble_out_text = if contrast_ratio(dark_text, effective)
+                    >= contrast_ratio(light_text, effective)
+                {
+                    dark_text
+                } else {
+                    light_text
+                };
 
                 let dark_meta = Color32::from_rgb(67, 88, 117);
                 let light_meta = Color32::from_rgb(157, 178, 204);
-                self.bubble_out_meta =
-                    if contrast_ratio(dark_meta, effective) >= contrast_ratio(light_meta, effective)
-                    {
-                        dark_meta
-                    } else {
-                        light_meta
-                    };
+                self.bubble_out_meta = if contrast_ratio(dark_meta, effective)
+                    >= contrast_ratio(light_meta, effective)
+                {
+                    dark_meta
+                } else {
+                    light_meta
+                };
             }
         }
         if let Some(hex) = bubble_in_hex {
@@ -413,23 +425,23 @@ impl ThemePalette {
                 self.bubble_in_bg = c;
                 let dark_text = Color32::from_rgb(15, 23, 42);
                 let light_text = Color32::from_rgb(230, 233, 238);
-                self.bubble_in_text =
-                    if contrast_ratio(dark_text, effective) >= contrast_ratio(light_text, effective)
-                    {
-                        dark_text
-                    } else {
-                        light_text
-                    };
+                self.bubble_in_text = if contrast_ratio(dark_text, effective)
+                    >= contrast_ratio(light_text, effective)
+                {
+                    dark_text
+                } else {
+                    light_text
+                };
 
                 let dark_meta = Color32::from_rgb(92, 100, 112);
                 let light_meta = Color32::from_rgb(150, 159, 174);
-                self.bubble_in_meta =
-                    if contrast_ratio(dark_meta, effective) >= contrast_ratio(light_meta, effective)
-                    {
-                        dark_meta
-                    } else {
-                        light_meta
-                    };
+                self.bubble_in_meta = if contrast_ratio(dark_meta, effective)
+                    >= contrast_ratio(light_meta, effective)
+                {
+                    dark_meta
+                } else {
+                    light_meta
+                };
             }
         }
     }
@@ -616,12 +628,7 @@ pub(super) fn matches_vn_query(haystack: &str, query_lower: &str, query_folded: 
     !query_folded.is_empty() && fold_vn_search(haystack).contains(query_folded)
 }
 
-fn paint_circular_image(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    tex: &TextureHandle,
-) {
+fn paint_circular_image(painter: &egui::Painter, center: Pos2, radius: f32, tex: &TextureHandle) {
     let [tw, th] = tex.size();
     let (uv_min, uv_max) = if tw == th || tw == 0 || th == 0 {
         (Pos2::ZERO, Pos2::new(1.0, 1.0))
@@ -688,11 +695,11 @@ fn circular_image_mesh(
         let next_outer = inner + 3;
         mesh.indices.extend_from_slice(&[0, inner, next_inner]);
         mesh.indices.extend_from_slice(&[inner, outer, next_outer]);
-        mesh.indices.extend_from_slice(&[inner, next_outer, next_inner]);
+        mesh.indices
+            .extend_from_slice(&[inner, next_outer, next_inner]);
     }
     mesh
 }
-
 
 fn paint_single_circle_avatar(
     painter: &egui::Painter,
@@ -858,7 +865,11 @@ pub(super) fn paint_user_avatar(
                     (pos, sub_r),
                     m_name,
                     false,
-                    if m_url.is_empty() { None } else { Some(m_url.as_str()) },
+                    if m_url.is_empty() {
+                        None
+                    } else {
+                        Some(m_url.as_str())
+                    },
                     textures,
                     loading,
                 );
@@ -878,7 +889,11 @@ pub(super) fn paint_user_avatar(
                     (pos, sub_r),
                     m_name,
                     false,
-                    if m_url.is_empty() { None } else { Some(m_url.as_str()) },
+                    if m_url.is_empty() {
+                        None
+                    } else {
+                        Some(m_url.as_str())
+                    },
                     textures,
                     loading,
                 );
@@ -916,7 +931,11 @@ pub(super) fn paint_user_avatar(
                 (p_br, sub_r),
                 m_name,
                 false,
-                if m_url.is_empty() { None } else { Some(m_url.as_str()) },
+                if m_url.is_empty() {
+                    None
+                } else {
+                    Some(m_url.as_str())
+                },
                 textures,
                 loading,
             );
@@ -930,7 +949,11 @@ pub(super) fn paint_user_avatar(
                     (pos, sub_r),
                     m_name,
                     false,
-                    if m_url.is_empty() { None } else { Some(m_url.as_str()) },
+                    if m_url.is_empty() {
+                        None
+                    } else {
+                        Some(m_url.as_str())
+                    },
                     textures,
                     loading,
                 );
@@ -1103,12 +1126,7 @@ pub(super) fn draw_icon_user_plus(
 }
 
 /// Draw a crisp diagonal vector pencil (avoids missing `✎` glyph boxes across system fonts).
-pub(super) fn draw_icon_pencil(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
+pub(super) fn draw_icon_pencil(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let r = (size * 0.38).max(3.0);
     let sw = (size * 0.13).clamp(1.2, 2.0);
     let tip = Pos2::new(center.x - r * 0.85, center.y + r * 0.85);
@@ -1122,12 +1140,7 @@ pub(super) fn draw_icon_pencil(
 }
 
 /// Draw a crisp filled right-pointing play triangle (avoids missing `▶` glyph boxes).
-pub(super) fn draw_icon_play(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
+pub(super) fn draw_icon_play(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let r = (size * 0.38).max(3.5);
     let pts = vec![
         Pos2::new(center.x - r * 0.55, center.y - r * 0.85),
@@ -1138,16 +1151,14 @@ pub(super) fn draw_icon_play(
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
-pub(super) fn draw_icon_clock(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
+pub(super) fn draw_icon_clock(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let r = (size * 0.40).max(4.5);
     let sw = (size * 0.10).clamp(1.2, 1.8);
     painter.circle_stroke(center, r, Stroke::new(sw, color));
-    painter.line_segment([center, Pos2::new(center.x, center.y - r * 0.52)], Stroke::new(sw, color));
+    painter.line_segment(
+        [center, Pos2::new(center.x, center.y - r * 0.52)],
+        Stroke::new(sw, color),
+    );
     painter.line_segment(
         [center, Pos2::new(center.x + r * 0.42, center.y + r * 0.18)],
         Stroke::new(sw, color),
@@ -1155,12 +1166,7 @@ pub(super) fn draw_icon_clock(
 }
 
 /// Draw a crisp vector warning triangle with exclamation mark (avoids missing `⚠` glyph boxes).
-pub(super) fn draw_icon_warning(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
+pub(super) fn draw_icon_warning(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let r = (size * 0.44).max(4.5);
     let sw = (size * 0.11).clamp(1.2, 1.8);
     let top = Pos2::new(center.x, center.y - r * 0.85);
@@ -1488,7 +1494,8 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     // 2. Bundled Vietnamese sans-serif (Regular + SemiBold) so diacritics & bold headings
     /// render identically on every OS. System fonts below are only an optional override.
     const BUNDLED_SANS: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf");
-    const BUNDLED_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
+    const BUNDLED_SANS_SEMIBOLD: &[u8] =
+        include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
     fonts.font_data.insert(
         "bundled_sans".to_owned(),
         egui::FontData::from_static(BUNDLED_SANS),
@@ -1739,7 +1746,9 @@ pub(super) fn context_menu_item(
     pal: &ThemePalette,
     is_danger: bool,
 ) -> egui::Response {
-    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let w = ui
+        .available_width()
+        .clamp(120.0, ui.max_rect().width().max(120.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     if resp.hovered() {
         let fill = if is_danger {
@@ -1788,10 +1797,16 @@ pub(super) fn context_menu_color_dot_item(
     checked: bool,
     pal: &ThemePalette,
 ) -> egui::Response {
-    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let w = ui
+        .available_width()
+        .clamp(120.0, ui.max_rect().width().max(120.0));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     if checked || resp.hovered() {
-        let fill = if checked { pal.bg_selected } else { pal.bg_hover };
+        let fill = if checked {
+            pal.bg_selected
+        } else {
+            pal.bg_hover
+        };
         ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
     }
     ui.painter()
@@ -1816,11 +1831,16 @@ pub(super) fn context_menu_color_dot_item(
 }
 
 pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
-    let w = ui.available_width().clamp(100.0, ui.max_rect().width().max(100.0));
+    let w = ui
+        .available_width()
+        .clamp(100.0, ui.max_rect().width().max(100.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
     let y = rect.center().y;
     ui.painter().line_segment(
-        [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+        [
+            Pos2::new(rect.left() + 6.0, y),
+            Pos2::new(rect.right() - 6.0, y),
+        ],
         Stroke::new(1.0_f32, pal.border),
     );
 }

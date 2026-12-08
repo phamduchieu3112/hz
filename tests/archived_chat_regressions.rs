@@ -751,8 +751,14 @@ fn restores_per_account_split_setting_when_account_has_saved_entry() {
     by_uin.insert("acct_a".to_string(), false);
     by_uin.insert("acct_b".to_string(), true);
 
-    assert!(!resolve_split_priority_inbox_for_uin(Some("acct_a"), &by_uin));
-    assert!(resolve_split_priority_inbox_for_uin(Some("acct_b"), &by_uin));
+    assert!(!resolve_split_priority_inbox_for_uin(
+        Some("acct_a"),
+        &by_uin
+    ));
+    assert!(resolve_split_priority_inbox_for_uin(
+        Some("acct_b"),
+        &by_uin
+    ));
 }
 
 #[test]
@@ -760,7 +766,10 @@ fn defaults_split_setting_to_false_when_account_has_no_saved_entry() {
     let mut by_uin = HashMap::new();
     by_uin.insert("acct_b".to_string(), true);
 
-    assert!(!resolve_split_priority_inbox_for_uin(Some("acct_c"), &by_uin));
+    assert!(!resolve_split_priority_inbox_for_uin(
+        Some("acct_c"),
+        &by_uin
+    ));
 }
 
 #[test]
@@ -809,8 +818,8 @@ fn removes_group_and_clears_pending_baseline_when_group_left_for_active_account(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rolls_back_split_setting_to_confirmed_enabled_when_earlier_enable_succeeds_and_later_disable_fails()
-{
+fn rolls_back_split_setting_to_confirmed_enabled_when_earlier_enable_succeeds_and_later_disable_fails(
+) {
     let mut state = SplitPriorityOptimisticState::default();
     let (prev1, seq1) = state.begin_toggle(false);
     let (prev2, seq2) = state.begin_toggle(true);
