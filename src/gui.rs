@@ -984,6 +984,8 @@ pub enum GuiEvent {
         total: u64,
     },
     UpdateAppliedAndRestarting(String),
+    #[cfg(windows)]
+    UpdateWindowsSetupOpened(String),
     SocialProfileLoaded(Result<crate::feed::SocialUserProfile, String>),
     SocialAvatarsLoaded(Result<Vec<crate::feed::FeedMedia>, String>),
     SocialTimelineLoaded(
@@ -6435,6 +6437,13 @@ impl ZaloGuiApp {
                     self.show_toast(format!("✅ Đã cập nhật lên v{ver} — Đang khởi động lại…"));
                     self.allow_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                #[cfg(windows)]
+                GuiEvent::UpdateWindowsSetupOpened(ver) => {
+                    self.update_downloading = false;
+                    self.update_progress = None;
+                    self.show_toast(format!("Đã mở bộ cài v{ver} — Đang thoát ứng dụng…"));
+                    self.begin_windows_quit(ctx);
                 }
                 GuiEvent::SocialProfileLoaded(res) => {
                     self.feed_loading_profile = false;

@@ -453,9 +453,99 @@ pub fn is_newer_semver(remote: &str, current: &str) -> bool {
     parse(remote) > parse(current)
 }
 
+/// Determines which type of Windows release asset can update the running app.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowsInstallMode {
+    /// The Windows uninstaller registration owns this executable's directory.
+    Installed,
+    /// The executable is managed independently of Windows Setup.
+    Portable,
+}
+
+/// Read the Inno Setup registration for the running Gia Lô executable.
+#[cfg(windows)]
+pub(crate) fn windows_install_mode() -> WindowsInstallMode {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
+        RRF_SUBKEY_WOW6464KEY,
+    };
+
+    let Ok(exe) = std::env::current_exe() else {
+        return WindowsInstallMode::Portable;
+    };
+    if !exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("hz.exe"))
+    {
+        return WindowsInstallMode::Portable;
+    }
+    let Some(current_dir) = exe.parent().and_then(|dir| fs::canonicalize(dir).ok()) else {
+        return WindowsInstallMode::Portable;
+    };
+
+    // This key is derived from AppId in packaging/windows/installer.iss.
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8F9E3B2A-6C4D-4E1F-9A7B-5D2C8E4F1A3B}_is1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = "InstallLocation"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buffer = vec![0_u16; 32_768];
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for view in [0, RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
+            let mut size = (buffer.len() * size_of::<u16>()) as u32;
+            // SAFETY: the names are terminated and size is the writable buffer length in bytes.
+            let status = unsafe {
+                RegGetValueW(
+                    hive,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ | view,
+                    std::ptr::null_mut(),
+                    buffer.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if status != 0 {
+                continue;
+            }
+            let units = (size as usize / size_of::<u16>()).min(buffer.len());
+            let path = buffer[..units]
+                .split(|unit| *unit == 0)
+                .next()
+                .unwrap_or_default();
+            if !path.is_empty()
+                && fs::canonicalize(std::ffi::OsString::from_wide(path))
+                    .is_ok_and(|dir| dir == current_dir)
+            {
+                return WindowsInstallMode::Installed;
+            }
+        }
+    }
+    WindowsInstallMode::Portable
+}
+
+/// Whether a Windows release executable opens the Setup wizard.
+pub(crate) fn is_windows_setup_executable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".exe") && (name.contains("setup") || name.contains("installer"))
+}
+
 /// Score a release asset filename for a target `(os, arch)` pair.
 /// Returns `<= 0` when the asset is incompatible with the platform.
 pub fn select_platform_asset_score(name: &str, target_os: &str, target_arch: &str) -> i32 {
+    score_asset(name, target_os, target_arch, WindowsInstallMode::Portable)
+}
+
+fn score_asset(
+    name: &str,
+    target_os: &str,
+    target_arch: &str,
+    windows_mode: WindowsInstallMode,
+) -> i32 {
     let n_low = name.to_ascii_lowercase();
     if n_low.is_empty()
         || n_low.ends_with(".txt")
@@ -495,12 +585,18 @@ pub fn select_platform_asset_score(name: &str, target_os: &str, target_arch: &st
             if n_low.contains("macos") || n_low.contains("darwin") || n_low.contains("linux") {
                 return 0;
             }
-            let base = if n_low.ends_with(".exe") && n_low.contains("portable") {
-                100
-            } else if n_low.ends_with(".exe")
-                && (n_low.contains("setup") || n_low.contains("installer"))
-            {
+            let setup = is_windows_setup_executable(&n_low);
+            if windows_mode == WindowsInstallMode::Installed {
+                // An in-place update would bypass the installer's migration and registration.
+                if !setup || (matches!(target_arch, "x86_64" | "amd64") && has_arm64 && !has_x64) {
+                    return 0;
+                }
+                return 100 + arch_bonus;
+            }
+            let base = if setup {
                 80
+            } else if n_low.ends_with(".exe") && n_low.contains("portable") {
+                100
             } else if n_low.ends_with(".exe") {
                 70
             } else if n_low.ends_with(".msi") {
@@ -620,6 +716,26 @@ pub fn parse_github_release_value(
     target_os: &str,
     target_arch: &str,
 ) -> GitHubReleaseMetadata {
+    parse_github_release_for_install_mode(
+        rel,
+        current_ver,
+        repo_slug,
+        target_os,
+        target_arch,
+        WindowsInstallMode::Portable,
+    )
+}
+
+/// Parse release metadata and select the asset appropriate for the Windows install mode.
+/// Other operating systems retain their platform ranking.
+pub fn parse_github_release_for_install_mode(
+    rel: &serde_json::Value,
+    current_ver: &str,
+    repo_slug: &str,
+    target_os: &str,
+    target_arch: &str,
+    windows_mode: WindowsInstallMode,
+) -> GitHubReleaseMetadata {
     let raw_tag = rel
         .get("tag_name")
         .or_else(|| rel.get("version"))
@@ -682,7 +798,7 @@ pub fn parse_github_release_value(
             if name.is_empty() || dl.is_empty() {
                 continue;
             }
-            let score = select_platform_asset_score(name, target_os, target_arch);
+            let score = score_asset(name, target_os, target_arch, windows_mode);
             if score > best_score {
                 best_score = score;
                 best_url = Some(dl.to_string());
@@ -704,7 +820,10 @@ pub fn parse_github_release_value(
     }
 
     // Legacy single-asset `latest.json` fallback when `assets` array is absent
-    if best_url.is_none() && rel.get("assets").is_none() {
+    if best_url.is_none()
+        && rel.get("assets").is_none()
+        && !(target_os == "windows" && windows_mode == WindowsInstallMode::Installed)
+    {
         let fallback_name = match target_os {
             "windows" => format!("hz-{latest_ver}-portable-windows-x86_64.exe"),
             "macos" => match target_arch {
