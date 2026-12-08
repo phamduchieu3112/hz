@@ -217,7 +217,8 @@ jobs:
           cp src/assets/app_icon.png "$STAGE/hz.png"
           cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
           install -d "$STAGE/docs/assets"
-          install -m 644 docs/assets/{app_icon_512.png,security-vi.svg,warning-vi.svg} "$STAGE/docs/assets/"
+          install -m 644 docs/assets/app_icon_512.png docs/assets/security-vi.svg \
+            docs/assets/warning-vi.svg "$STAGE/docs/assets/"
           chmod +x "$STAGE/hz" "$STAGE/install.sh" "$STAGE/uninstall.sh"
           tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
@@ -283,7 +284,8 @@ jobs:
           cp src/assets/app_icon.png "$STAGE/hz.png"
           cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
           install -d "$STAGE/docs/assets"
-          install -m 644 docs/assets/{app_icon_512.png,security-vi.svg,warning-vi.svg} "$STAGE/docs/assets/"
+          install -m 644 docs/assets/app_icon_512.png docs/assets/security-vi.svg \
+            docs/assets/warning-vi.svg "$STAGE/docs/assets/"
           chmod +x "$STAGE/hz" "$STAGE/install.sh" "$STAGE/uninstall.sh"
           tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
