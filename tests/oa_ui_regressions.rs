@@ -196,7 +196,10 @@ fn reply_to_thumb_persists_across_store_roundtrip() {
         .iter()
         .find(|m| m.id == "msg_quote_thumb_1")
         .unwrap();
-    assert_eq!(loaded.reply_to_thumb.as_deref(), Some(expected_thumb.as_str()));
+    assert_eq!(
+        loaded.reply_to_thumb.as_deref(),
+        Some(expected_thumb.as_str())
+    );
 }
 
 #[test]

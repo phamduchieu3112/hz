@@ -47,7 +47,11 @@ fn write_bytes(path: &Path, data: &[u8]) {
 fn issue233_relocate_rejects_nested_and_parent_paths_preserving_source() {
     let base = TempDirGuard::new("233-nested");
     let old_root = base.path().join("current");
-    let old_photo = old_root.join("media").join("100").join("photos").join("a.jpg");
+    let old_photo = old_root
+        .join("media")
+        .join("100")
+        .join("photos")
+        .join("a.jpg");
     let old_cache = old_root.join("cache").join("100").join("thumb.bin");
     write_bytes(&old_photo, b"photo-bytes");
     write_bytes(&old_cache, b"cache-bytes");
@@ -72,9 +76,17 @@ fn issue233_relocate_preserves_source_and_dest_on_file_conflict() {
     let old_root = base.path().join("old");
     let new_root = base.path().join("new");
 
-    let src_photo = old_root.join("media").join("100").join("photos").join("pic.jpg");
+    let src_photo = old_root
+        .join("media")
+        .join("100")
+        .join("photos")
+        .join("pic.jpg");
     let src_cache = old_root.join("cache").join("100").join("c.bin");
-    let dst_photo = new_root.join("media").join("100").join("photos").join("pic.jpg");
+    let dst_photo = new_root
+        .join("media")
+        .join("100")
+        .join("photos")
+        .join("pic.jpg");
 
     write_bytes(&src_photo, b"new-source-photo");
     write_bytes(&src_cache, b"source-cache");
@@ -95,7 +107,11 @@ fn issue233_relocate_moves_media_and_cache_cleanly() {
     let old_root = base.path().join("old");
     let new_root = base.path().join("new");
 
-    let src_photo = old_root.join("media").join("100").join("photos").join("pic.jpg");
+    let src_photo = old_root
+        .join("media")
+        .join("100")
+        .join("photos")
+        .join("pic.jpg");
     let src_cache = old_root.join("cache").join("100").join("c.bin");
     write_bytes(&src_photo, b"photo-payload");
     write_bytes(&src_cache, b"cache-payload");
@@ -103,7 +119,14 @@ fn issue233_relocate_moves_media_and_cache_cleanly() {
     relocate_storage_dirs(&old_root, &new_root).expect("valid relocation succeeds");
 
     assert_eq!(
-        std::fs::read(new_root.join("media").join("100").join("photos").join("pic.jpg")).unwrap(),
+        std::fs::read(
+            new_root
+                .join("media")
+                .join("100")
+                .join("photos")
+                .join("pic.jpg")
+        )
+        .unwrap(),
         b"photo-payload"
     );
     assert_eq!(
@@ -141,7 +164,10 @@ fn issue230_write_unique_file_atomic_handles_concurrent_same_name() {
     for handle in handles {
         let (name, path, payload) = handle.join().expect("thread join");
         assert!(seen_names.insert(name), "duplicate filename produced");
-        assert!(seen_paths.insert(path.clone()), "duplicate file path produced");
+        assert!(
+            seen_paths.insert(path.clone()),
+            "duplicate file path produced"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
     assert_eq!(seen_names.len(), THREADS);
@@ -195,12 +221,14 @@ fn issue235_delete_saved_account_in_returns_err_when_history_db_locked() {
     let err = delete_saved_account_in(base.path(), "999888")
         .expect_err("locked history db must surface deletion error");
     assert!(err.to_string().contains("999888"));
-    assert!(!json_path.exists(), "credential snapshot must be removed first");
+    assert!(
+        !json_path.exists(),
+        "credential snapshot must be removed first"
+    );
     assert!(db_path.exists());
 
     drop(lock_handle);
-    delete_saved_account_in(base.path(), "999888")
-        .expect("cleanup succeeds once lock is released");
+    delete_saved_account_in(base.path(), "999888").expect("cleanup succeeds once lock is released");
     assert!(!db_path.exists());
 }
 
@@ -210,8 +238,16 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     let db_path = base.path().join("sched.db");
     let db_str = db_path.to_str().expect("utf8 db path");
 
-    let msg = schedule_message(db_str, "thread-42", "Alice", false, "ping later", 2_000, 1_000)
-        .expect("schedule message");
+    let msg = schedule_message(
+        db_str,
+        "thread-42",
+        "Alice",
+        false,
+        "ping later",
+        2_000,
+        1_000,
+    )
+    .expect("schedule message");
     assert_eq!(msg.status, "pending");
 
     let claimed = claim_due_scheduled_messages(db_str, 2_500).expect("claim due");
@@ -227,7 +263,10 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     assert!(!items[0].error_msg.is_empty());
 
     let claimed_again = claim_due_scheduled_messages(db_str, 3_000).expect("claim after recovery");
-    assert!(claimed_again.is_empty(), "failed message must not be auto-claimed");
+    assert!(
+        claimed_again.is_empty(),
+        "failed message must not be auto-claimed"
+    );
 
     let updated = update_scheduled_message(db_str, msg.id, "ping updated", 4_000)
         .expect("update failed scheduled message");

@@ -668,14 +668,19 @@ pub fn parse_sha256sums_for_asset(sha256sums_text: &str, asset_name: &str) -> Op
             continue;
         }
         // Support BSD-style `SHA256 (filename) = <hash>`
-        if let Some(rest) = line.strip_prefix("SHA256 (").or_else(|| line.strip_prefix("sha256 ("))
+        if let Some(rest) = line
+            .strip_prefix("SHA256 (")
+            .or_else(|| line.strip_prefix("sha256 ("))
         {
             if let Some((fname, hash_part)) = rest.split_once(") =") {
                 let clean_fname = fname
                     .trim()
                     .trim_start_matches('*')
                     .trim_start_matches("./");
-                let base_fname = clean_fname.rsplit(['/', '\\']).next().unwrap_or(clean_fname);
+                let base_fname = clean_fname
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(clean_fname);
                 let hash = hash_part
                     .trim()
                     .strip_prefix("sha256:")
@@ -689,14 +694,19 @@ pub fn parse_sha256sums_for_asset(sha256sums_text: &str, asset_name: &str) -> Op
             }
         }
         let mut parts = line.split_whitespace();
-        let Some(raw_hash) = parts.next() else { continue };
+        let Some(raw_hash) = parts.next() else {
+            continue;
+        };
         let Some(fname) = parts.next() else { continue };
         let hash = raw_hash.strip_prefix("sha256:").unwrap_or(raw_hash);
         let clean_fname = fname
             .trim_matches(['`', '"', '\''])
             .trim_start_matches('*')
             .trim_start_matches("./");
-        let base_fname = clean_fname.rsplit(['/', '\\']).next().unwrap_or(clean_fname);
+        let base_fname = clean_fname
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(clean_fname);
         if (clean_fname == asset_name || base_fname == asset_name)
             && hash.len() == 64
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -868,7 +878,10 @@ pub fn parse_github_release_for_install_mode(
 
 /// Dispatch a non-blocking native OS desktop notification announcing a new GitHub release.
 pub fn notify_os_new_update(latest_version: &str, current_version: &str, release_title: &str) {
-    let title = format!("{} — Có bản cập nhật mới v{latest_version}", crate::APP_NAME);
+    let title = format!(
+        "{} — Có bản cập nhật mới v{latest_version}",
+        crate::APP_NAME
+    );
     let body = if release_title.trim().is_empty() {
         format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật tự động.")
     } else {

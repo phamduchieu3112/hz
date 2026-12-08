@@ -119,8 +119,14 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
         "when": "+15m"
     })
     .to_string();
-    let (code, body) =
-        handle_rest_request(&session, "POST", "/api/v1/messages/schedule", &sched_req_1, "").await;
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &sched_req_1,
+        "",
+    )
+    .await;
     assert_eq!(code, 200);
     assert_eq!(body["ok"], true);
     assert_eq!(body["scheduled"]["text"], "scheduled for acc_1");
@@ -168,8 +174,14 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
         "when": "+15m"
     })
     .to_string();
-    let (code, body) =
-        handle_rest_request(&session, "POST", "/api/v1/messages/schedule", &sched_req_2, "").await;
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &sched_req_2,
+        "",
+    )
+    .await;
     assert_eq!(code, 200);
     assert_eq!(body["scheduled"]["text"], "scheduled for acc_2");
 
@@ -204,8 +216,7 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert_eq!(code, 200);
     assert!(body["threads"].as_array().unwrap().is_empty());
 
-    let (code, body) =
-        handle_rest_request(&session, "GET", "/api/v1/search?q=hello", "", "").await;
+    let (code, body) = handle_rest_request(&session, "GET", "/api/v1/search?q=hello", "", "").await;
     assert_eq!(code, 200);
     assert!(body["results"].as_array().unwrap().is_empty());
 
@@ -214,8 +225,14 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert!(body["threads"].as_array().unwrap().is_empty());
     assert!(body["scheduled_messages"].as_array().unwrap().is_empty());
 
-    let (code, body) =
-        handle_rest_request(&session, "POST", "/api/v1/messages/schedule", &sched_req_1, "").await;
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/schedule",
+        &sched_req_1,
+        "",
+    )
+    .await;
     assert_eq!(code, 400);
     assert_eq!(body["error"], "Chưa đăng nhập phiên Zalo");
 

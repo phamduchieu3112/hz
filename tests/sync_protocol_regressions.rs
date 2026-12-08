@@ -33,27 +33,33 @@ fn photo_original_survives_history_hydration_and_persistence() {
     let mut store = MessageStore::open(":memory:").unwrap();
     let thread_id = "1000000000000000001";
     let original = "https://example.invalid/original.jpg";
-    store.upsert_message(&StoredMessage {
-        msg_id: "1000000000000000002".into(),
-        thread_id: thread_id.into(),
-        sender_id: thread_id.into(),
-        sender_name: "User A".into(),
-        text: "[Hình ảnh]".into(),
-        msg_type: "chat.photo".into(),
-        ts: 1700000000000,
-        is_outgoing: false,
-        raw_json: json!({
-            "link_thumb": "https://example.invalid/thumb.jpg",
-            "link_url": "https://example.invalid/full.jpg",
-            "photo_original_url": original
-        }).to_string(),
-    }).unwrap();
+    store
+        .upsert_message(&StoredMessage {
+            msg_id: "1000000000000000002".into(),
+            thread_id: thread_id.into(),
+            sender_id: thread_id.into(),
+            sender_name: "User A".into(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "chat.photo".into(),
+            ts: 1700000000000,
+            is_outgoing: false,
+            raw_json: json!({
+                "link_thumb": "https://example.invalid/thumb.jpg",
+                "link_url": "https://example.invalid/full.jpg",
+                "photo_original_url": original
+            })
+            .to_string(),
+        })
+        .unwrap();
     let mut threads = vec![zalo_rust::chat::Thread {
         id: thread_id.into(),
         ..Default::default()
     }];
     store.hydrate_threads(&mut threads, 10).unwrap();
-    assert_eq!(threads[0].messages[0].photo_original_url.as_deref(), Some(original));
+    assert_eq!(
+        threads[0].messages[0].photo_original_url.as_deref(),
+        Some(original)
+    );
 
     let mut copy = MessageStore::open(":memory:").unwrap();
     persist_threads(&mut copy, &threads).unwrap();

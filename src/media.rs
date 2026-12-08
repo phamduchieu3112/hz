@@ -48,7 +48,6 @@ pub fn set_mic_level_from_peak(peak: f32) {
     MIC_LEVEL_PERMILLE.store((peak.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
 }
 
-
 /// Whether remote peer audio is currently above the speaking threshold.
 pub fn is_remote_speaking() -> bool {
     REMOTE_AUDIO_ACTIVE.load(Ordering::Relaxed)
@@ -112,7 +111,10 @@ fn is_usable_ffmpeg_file(path: &std::path::Path) -> bool {
 }
 
 fn scan_winget_gyan_ffmpeg(local_app_data: &std::path::Path) -> Option<std::path::PathBuf> {
-    let pkgs = local_app_data.join("Microsoft").join("WinGet").join("Packages");
+    let pkgs = local_app_data
+        .join("Microsoft")
+        .join("WinGet")
+        .join("Packages");
     let entries = std::fs::read_dir(&pkgs).ok()?;
     for entry in entries.take(64).flatten() {
         let name = entry.file_name();
@@ -163,7 +165,10 @@ fn resolve_ffmpeg_exe_with(
     }
 
     if let Some(dir) = exe_dir {
-        for cand in [dir.join(FFMPEG_BIN_NAME), dir.join("bin").join(FFMPEG_BIN_NAME)] {
+        for cand in [
+            dir.join(FFMPEG_BIN_NAME),
+            dir.join("bin").join(FFMPEG_BIN_NAME),
+        ] {
             if is_usable_ffmpeg_file(&cand) {
                 return Some(cand);
             }
@@ -373,10 +378,7 @@ pub fn list_media_devices(refresh: bool) -> (Vec<String>, Vec<String>) {
 /// Return cached `(mics, cams, is_scanning)` immediately without blocking the UI thread.
 /// Spawns a background scan on cold cache or when `refresh` is true.
 pub fn list_media_devices_nonblocking(refresh: bool) -> (Vec<String>, Vec<String>, bool) {
-    let cached = CACHED_DEVICES
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let cached = CACHED_DEVICES.lock().ok().and_then(|g| g.clone());
     if !refresh {
         if let Some(pair) = cached {
             return (pair.0, pair.1, DEVICES_SCANNING.load(Ordering::Acquire));
@@ -1218,7 +1220,9 @@ pub fn resolve_capture_camera_device(
     {
         return Some(sel.to_string());
     }
-    cams.iter().find(|c| !failed.iter().any(|f| f == *c)).cloned()
+    cams.iter()
+        .find(|c| !failed.iter().any(|f| f == *c))
+        .cloned()
 }
 
 fn spawn_ffmpeg_stderr_logger(tag: &'static str, stderr: Option<std::process::ChildStderr>) {
@@ -3038,12 +3042,7 @@ fn run_h264_ffmpeg_decoder(
                     let (cw, ch, cropped) = trim_black_borders(&raw_frame, VID_W, VID_H);
                     let color_img =
                         eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
-                    emit_sticker_image_ready(
-                        &gui_tx_r,
-                        &egui_ctx_r,
-                        tex_key_r.clone(),
-                        color_img,
-                    );
+                    emit_sticker_image_ready(&gui_tx_r, &egui_ctx_r, tex_key_r.clone(), color_img);
                 } else {
                     break;
                 }

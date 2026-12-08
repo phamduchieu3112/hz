@@ -5,6 +5,12 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-08
+
+### Bảo trì
+
+- Chuẩn hóa định dạng mã nguồn Rust bằng rustfmt để thống nhất cách trình bày mã và đưa kiểm tra định dạng của dự án về trạng thái đạt.
+
 ## [0.1.7] - 2026-12-08
 
 ### Sửa lỗi

@@ -600,7 +600,11 @@ async fn execute_tool_call(
             (200, json!({ "threads": items }))
         }
         "zalo_get_messages" => {
-            if let Some(reject) = check_thread_bound(bound, "zalo_get_messages", args.get("thread_id").and_then(Value::as_str)) {
+            if let Some(reject) = check_thread_bound(
+                bound,
+                "zalo_get_messages",
+                args.get("thread_id").and_then(Value::as_str),
+            ) {
                 return reject;
             }
             let Some(tid) = args.get("thread_id").and_then(Value::as_str) else {
@@ -662,7 +666,11 @@ async fn execute_tool_call(
             }
         }
         "zalo_send_message" => {
-            if let Some(reject) = check_thread_bound(bound, "zalo_send_message", args.get("to_id").and_then(Value::as_str)) {
+            if let Some(reject) = check_thread_bound(
+                bound,
+                "zalo_send_message",
+                args.get("to_id").and_then(Value::as_str),
+            ) {
                 return reject;
             }
             let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
@@ -671,7 +679,10 @@ async fn execute_tool_call(
             let Some(text) = args.get("text").and_then(Value::as_str) else {
                 return (400, json!({ "error": "Missing required argument: text" }));
             };
-            let is_group = args.get("is_group").and_then(Value::as_bool).unwrap_or(false);
+            let is_group = args
+                .get("is_group")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let s = session.lock().await.clone();
             let res = if is_group {
                 chat::send_group_message(&s, to_id, text).await
@@ -684,7 +695,11 @@ async fn execute_tool_call(
             }
         }
         "zalo_schedule_message" => {
-            if let Some(reject) = check_thread_bound(bound, "zalo_schedule_message", args.get("to_id").and_then(Value::as_str)) {
+            if let Some(reject) = check_thread_bound(
+                bound,
+                "zalo_schedule_message",
+                args.get("to_id").and_then(Value::as_str),
+            ) {
                 return reject;
             }
             let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
@@ -700,7 +715,10 @@ async fn execute_tool_call(
                 .get("thread_name")
                 .and_then(Value::as_str)
                 .unwrap_or(to_id);
-            let is_group = args.get("is_group").and_then(Value::as_bool).unwrap_or(false);
+            let is_group = args
+                .get("is_group")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let now_ts = crate::login::unix_now();
             let deliver_at = match when.parse::<i64>() {
                 Ok(ts) if ts > now_ts => ts,
@@ -803,10 +821,7 @@ async fn execute_tool_call(
                     json!({ "error": "wrong_thread: autoreply is global-only (run unbound --mcp)" }),
                 );
             }
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("list");
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             let mut rules = load_autoreply_rules();
             match action {
                 "list" => (200, json!({ "rules": rules })),
@@ -1038,7 +1053,9 @@ pub async fn handle_rest_request(
                 Err(error) => (500, json!({ "ok": false, "error": error.to_string() })),
             }
         }
-        ("GET", "/api/v1/autoreply") => (200, json!({ "ok": true, "rules": load_autoreply_rules() })),
+        ("GET", "/api/v1/autoreply") => {
+            (200, json!({ "ok": true, "rules": load_autoreply_rules() }))
+        }
         ("POST", "/api/v1/autoreply") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
             if let Some(arr) = payload.get("rules").and_then(Value::as_array) {
@@ -1183,8 +1200,7 @@ pub async fn run_local_http_server(
                 return;
             }
 
-            let (status, json_val) =
-                handle_rest_request(&sess, method, path, body_part, &db).await;
+            let (status, json_val) = handle_rest_request(&sess, method, path, body_part, &db).await;
             let status_text = match status {
                 200 => "200 OK",
                 202 => "202 Accepted",

@@ -35,7 +35,9 @@ fn filter_palette_commands_matches_sidebar_and_returns_empty_on_miss() {
 #[test]
 fn slash_commands_include_core_opencode_actions() {
     let names: Vec<&str> = TuiApp::SLASH_COMMANDS.iter().map(|(n, _, _)| *n).collect();
-    for expected in ["sync", "refresh", "search", "sidebar", "sticker", "attach", "help"] {
+    for expected in [
+        "sync", "refresh", "search", "sidebar", "sticker", "attach", "help",
+    ] {
         assert!(
             names.contains(&expected),
             "missing slash command /{expected}"
