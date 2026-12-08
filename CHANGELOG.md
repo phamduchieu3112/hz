@@ -5,6 +5,18 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-08
+
+### Thay đổi
+
+- Làm mới bộ cài Windows theo phong cách PDH Studio với giao diện tiếng Việt, nhận diện Gia Lô và thanh tiến trình hiển thị tốc độ giải nén, dung lượng và thời gian ước tính còn lại.
+- Hiển thị dung lượng còn trống trên các ổ đĩa cố định và mặc định chọn ổ ngoài C: có dung lượng trống lớn nhất mà người dùng có thể ghi.
+
+### Sửa lỗi
+
+- Chặn cài đặt vào ổ C: trong trình hướng dẫn và khi chạy bộ cài ở chế độ im lặng.
+- Giữ thư mục dữ liệu của bản cài đặt theo người dùng trước đây trên ổ C: khi nâng cấp chương trình sang ổ khác.
+
 ## [0.1.5] - 2026-12-01
 
 ### Thay đổi

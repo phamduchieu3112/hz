@@ -1,6 +1,6 @@
 [package]
 name = "hz"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 authors = ["Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"]
 description = "Gia Lô - Native Rust Zalo Desktop Client"
