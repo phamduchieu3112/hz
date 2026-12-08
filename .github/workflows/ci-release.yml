@@ -171,7 +171,8 @@ jobs:
           install -m 644 %{_topdir}/../LICENSE-MIT %{_topdir}/../LICENSE-APACHE %{buildroot}%{_licensedir}/hz/
 
           %files
-          %license %{_licensedir}/hz/LICENSE-MIT %{_licensedir}/hz/LICENSE-APACHE
+          %license %{_licensedir}/hz/LICENSE-MIT
+          %license %{_licensedir}/hz/LICENSE-APACHE
           /usr/bin/hz
           /usr/share/applications/hieu.hz.desktop
           /usr/share/icons/hicolor/256x256/apps/hz.png
