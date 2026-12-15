@@ -60,6 +60,8 @@ zeroize = "1"
 jxl-oxide = { version = "0.12.6", default-features = false }
 hayro = "0.10.0"
 resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
+hz-native-video-codec = { path = "crates/native-video-codec" }
+hz-native-video-ingress = { path = "crates/native-video-ingress" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -78,8 +80,10 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

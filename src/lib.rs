@@ -74,6 +74,8 @@ pub mod thread_script;
 /// Bounded release downloads and transactional installation.
 pub mod updater;
 
+/// Direct cross-platform image layout and OS printing backend (#277).
+pub mod image_print;
 /// Native notification authorization without delivery.
 pub mod native_notifications;
 
