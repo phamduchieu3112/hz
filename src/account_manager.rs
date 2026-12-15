@@ -82,9 +82,9 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
     if modified(&snapshot).is_some_and(|snap_ts| snap_ts >= live_ts) {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&live)?;
-    // The file on disk may already belong to another account (login in progress).
-    let owner = serde_json::from_str::<serde_json::Value>(&text)
+    let raw = std::fs::read_to_string(&live)?;
+    let opened = crate::session_vault::open_session_json(&raw)?;
+    let owner = serde_json::from_str::<serde_json::Value>(opened.plaintext.as_str())
         .ok()
         .and_then(|v| {
             v.pointer("/login/uin")
@@ -95,7 +95,12 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
         return Ok(false);
     }
     std::fs::create_dir_all(accounts_dir_in(data_dir))?;
-    crate::data_dir::write_private_atomic(&snapshot, text.as_bytes())?;
+    let out_bytes = if opened.was_legacy_plaintext {
+        crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
+    } else {
+        raw.into_bytes()
+    };
+    crate::data_dir::write_private_atomic(&snapshot, &out_bytes)?;
     Ok(true)
 }
 
@@ -384,50 +389,48 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
     for entry in entries.flatten() {
         let path = entry.path();
         if is_account_credential_snapshot_file(&path) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(login) = val.get("login") {
-                        let uin = login
-                            .get("uin")
+            if let Ok(val) = crate::session_vault::read_session_value(&path) {
+                if let Some(login) = val.get("login") {
+                    let uin = login
+                        .get("uin")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if !uin.is_empty() {
+                        let phone = login
+                            .get("phone")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
+                            .trim()
                             .to_string();
-                        if !uin.is_empty() {
-                            let phone = login
-                                .get("phone")
+                        let display_name = account_label(
+                            &uin,
+                            login
+                                .get("display_name")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string();
-                            let display_name = account_label(
-                                &uin,
-                                login
-                                    .get("display_name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default(),
-                                &phone,
-                            );
-                            let avatar = login
-                                .get("avatar")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            let is_current = uin == current_uin;
-                            let last_active_ts = entry
-                                .metadata()
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            out.push(AccountProfile {
-                                uin,
-                                display_name,
-                                phone,
-                                avatar,
-                                last_active_ts,
-                                is_current,
-                            });
-                        }
+                                .unwrap_or_default(),
+                            &phone,
+                        );
+                        let avatar = login
+                            .get("avatar")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let is_current = uin == current_uin;
+                        let last_active_ts = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        out.push(AccountProfile {
+                            uin,
+                            display_name,
+                            phone,
+                            avatar,
+                            last_active_ts,
+                            is_current,
+                        });
                     }
                 }
             }
@@ -478,19 +481,26 @@ fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<
     std::fs::create_dir_all(&dir)?;
 
     let live = data_dir.join("session.json");
-    if let Ok(text) = std::fs::read_to_string(&live) {
-        let owner = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/login/uin")
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string)
-            });
-        if owner.as_deref() == Some(uin) {
-            crate::data_dir::write_private_atomic(
-                &session_snapshot_path_in(data_dir, uin),
-                text.as_bytes(),
-            )?;
+    if let Ok(raw) = std::fs::read_to_string(&live) {
+        if let Ok(opened) = crate::session_vault::open_session_json(&raw) {
+            let owner = serde_json::from_str::<serde_json::Value>(opened.plaintext.as_str())
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/login/uin")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                });
+            if owner.as_deref() == Some(uin) {
+                let out_bytes = if opened.was_legacy_plaintext {
+                    crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
+                } else {
+                    raw.into_bytes()
+                };
+                crate::data_dir::write_private_atomic(
+                    &session_snapshot_path_in(data_dir, uin),
+                    &out_bytes,
+                )?;
+            }
         }
     }
 
@@ -586,8 +596,14 @@ pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
     if !target_session.exists() {
         anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
     }
-    let text = std::fs::read_to_string(&target_session)?;
-    crate::data_dir::write_private_atomic(Path::new("session.json"), text.as_bytes())?;
+    let raw = std::fs::read_to_string(&target_session)?;
+    let opened = crate::session_vault::open_session_json(&raw)?;
+    let out_bytes = if opened.was_legacy_plaintext {
+        crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
+    } else {
+        raw.into_bytes()
+    };
+    crate::data_dir::write_private_atomic(Path::new("session.json"), &out_bytes)?;
     set_active_uin(target_uin);
     Ok(())
 }
