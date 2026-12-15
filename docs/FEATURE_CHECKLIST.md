@@ -3,10 +3,10 @@
 Mọi thay đổi trước khi merge phải pass các kiểm tra tự động và không làm hỏng bất kỳ mục cốt lõi nào dưới đây.
 
 ## 1. Cổng tự động bắt buộc (Automated Gates)
-- [ ] `python scripts/check_invariants.py` — 0 vi phạm (`R1`..`R8`, không nới ratchet)
+- [ ] `python scripts/check_invariants.py` — 0 vi phạm (`R1`–`R10`, `R12`, không nới ratchet)
 - [ ] Không chèn module `#[cfg(test)]` hoặc mock data trong `src/` — mọi test đặt trong `tests/`
-- [ ] `cargo clippy --locked --lib --bin hz -j 1` — 0 lỗi (`[lints.clippy]` deny `dbg_macro`, `todo`, `unimplemented`)
-- [ ] Chạy toàn bộ integration & lib test suites (`cargo test --locked -j 1`) — 0 thất bại
+- [ ] `cargo clippy --all-targets --locked -- -D warnings` — 0 lỗi (`[lints.clippy]` deny `dbg_macro`, `todo`, `unimplemented`)
+- [ ] Chạy toàn bộ integration & lib test suites (`cargo test --locked` và `--features wasm-zproto`) — 0 thất bại
 
 ## 2. Đăng nhập, Session, App Lock & Đa tài khoản
 - [ ] QR Login xử lý sạch race condition (`600` / `18012` cooldown), fallback PNG (`base64_png`)

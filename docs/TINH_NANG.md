@@ -2,7 +2,7 @@
 
 Trang này cho biết **cái gì đang chạy, cái gì chạy một phần, cái gì chưa có** — để bạn không mất thời gian báo lại những lỗi đã biết.
 
-> **Kiểm chứng trên nhánh `main` (v0.1.4).** Bảng này được cập nhật mỗi lần release.
+> **Kiểm chứng trên nhánh `main` (v0.1.9).** Bảng này được cập nhật mỗi lần release.
 > Nếu bạn đang dùng bản build cũ hơn, một số dòng có thể đã khác.
 
 ## Cách đọc
@@ -48,7 +48,7 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Ghim / đánh dấu sao | ✅ | Lưu trữ bền vững trong SQLite, sắp xếp mới nhất trước | |
 | Hẹn giờ gửi tin nhắn & Nhắc hẹn | ✅ | Bấm nút `🕒` cạnh ô nhập tin nhắn; hỗ trợ mốc nhanh (`+15m`, `+1h`, `18:00`, `08:00 mai`) và giờ tùy chỉnh | |
 | Gửi nhiều ảnh / Album lưới & Giữ tỷ lệ khi tải | ✅ | Gom album 2–3 cột; lưu `media_size` vào SQLite giữ khung đúng tỷ lệ tránh nhảy cuộn | |
-| Xem trước tài liệu & Lưu media về `Downloads` | ✅ | Xem trực tiếp PDF/DOCX/XLSX/PPTX/CSV (`doc_preview.rs`), duyệt ảnh hội thoại (`ImageViewerModal`) & lưu nhanh vào `Downloads` | |
+| Xem trước tài liệu & In ảnh / Lưu media | ✅ | Xem trước PDF/SVG/DOCX/XLSX/PPTX/CSV (`hayro`, `resvg`, `doc_preview.rs`), in ảnh trực tiếp (`image_print.rs`) & lưu vào thư mục tải tùy chỉnh | |
 | Gửi sticker, Twemoji & Open Sans | ✅ | Có kho sticker + `custom_stickers.json` + emoji màu Twemoji (`twemoji72.pack`) & font Open Sans | |
 | Dán ảnh trực tiếp (`Ctrl+V` / `Cmd+V`) | ✅ | Đã hỗ trợ trên Windows, macOS và Linux (Clipboard DIB / `vendor/egui-winit`) | |
 | Xem trước liên kết (OpenGraph) | ✅ | | |
@@ -66,8 +66,8 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Quản lý hội thoại (Ghim / Tắt thông báo / Ẩn / Xoá lịch sử) | ✅ | Chuột phải vào hội thoại ở danh sách bên trái | |
 | Nhận tin nhắn mới theo thời gian thực | ✅ | Polling trong worker + WebSocket | |
 | Tìm kiếm hội thoại & nội dung tin nhắn | ✅ | Tìm không dấu theo tên hội thoại và nội dung tin nhắn trong `zalo_history.db` | |
-| Lưu lịch sử cục bộ (SQLite WAL) & Quản lý bộ nhớ 3 tầng | ✅ | `accounts/<uin>_history.db` + quét/dọn/di chuyển root dữ liệu an toàn (`storage_manager.rs`) | |
-| Đồng bộ lịch sử cũ (Dual Sync V2/V1) | ✅ | Thử iOS Sync V2 (`cmd 590` via Wasmtime `libzproto_wasm`) trước 5,5s, tự động fallback sang Android Sync V1 (`cmd 12000`), hỗ trợ nhập lịch sử từ Zalo PC | |
+| Lưu lịch sử cục bộ (SQLite WAL v9) & Quản lý bộ nhớ 3 tầng | ✅ | `accounts/<uin>_history.db` (hợp nhất ID nhóm chuẩn ở schema v9 + sao lưu `.bak-v<old>` trước migrate) + dọn RAM (`mem_compact.rs`) & `storage_manager.rs` | |
+| Đồng bộ lịch sử cũ (Dual Sync V2/V1) | ✅ | Sync V2 thuần Rust (`sync_v2_crypto.rs` mặc định, tùy chọn `wasm-zproto`) hỗ trợ khôi phục WS + fallback Android Sync V1 | |
 | Nút "Làm mới hội thoại" | ✅ | Làm mới danh sách bạn bè, nhóm, tin nhắn mới và hiển thị rõ trạng thái / lỗi nếu có | |
 | Nhập (Migrate) lịch sử từ máy/thư mục khác | ✅ | **Cài đặt → Đồng bộ tin nhắn → Chọn file hoặc thư mục để nhập** (hỗ trợ `.db`/`.sqlite` và `.json`/`.jsonl`) | |
 

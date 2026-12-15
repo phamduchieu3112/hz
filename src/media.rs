@@ -1886,9 +1886,7 @@ impl TwccFeedbackTracker {
         if rem != 0 {
             let pad = 4 - rem;
             pkt[0] |= 0x20;
-            for _ in 0..(pad - 1) {
-                pkt.push(0);
-            }
+            pkt.extend(std::iter::repeat_n(0, pad - 1));
             pkt.push(pad as u8);
         }
         let words_minus_1 = ((pkt.len() / 4) - 1) as u16;
@@ -2953,7 +2951,7 @@ fn run_media_loop(
             } else if vid_elapsed >= Duration::from_millis(VIDEO_TX_INTERVAL_MS) {
                 let force_kf = vid_frame_no == 0
                     || vid_gop_pos >= H264_PSLICES.len()
-                    || vid_frame_no % VIDEO_IDR_INTERVAL_FRAMES == 0
+                    || vid_frame_no.is_multiple_of(VIDEO_IDR_INTERVAL_FRAMES)
                     || want_keyframe.swap(false, Ordering::Relaxed);
                 select_outbound_video_au(
                     cam_on,
@@ -3487,7 +3485,7 @@ fn run_media_loop(
                             primary_video_ssrc = pkt_ssrc;
                         }
                         last_primary_vid_rx = Some(std::time::Instant::now());
-                        if let (Some(payload), Some(ref h)) =
+                        if let (Some(payload), Some(h)) =
                             (dec_vid_payload.as_deref(), parsed_h.as_ref())
                         {
                             if push_video_rtp_to_ingress(
@@ -3537,7 +3535,7 @@ fn run_media_loop(
                             None
                         };
                         if let Some(i) = idx {
-                            if let (Some(payload), Some(ref h)) =
+                            if let (Some(payload), Some(h)) =
                                 (dec_vid_payload.as_deref(), parsed_h.as_ref())
                             {
                                 let stream = &mut extra_vid_streams[i];
@@ -3695,7 +3693,7 @@ fn run_h264_native_decoder(
             Ok(Some(frame)) => {
                 if queue.finish_frame() {
                     decoded_count += 1;
-                    if decoded_count == 1 || decoded_count % 100 == 0 {
+                    if decoded_count == 1 || decoded_count.is_multiple_of(100) {
                         crate::voip_log::line(
                             "VDEC",
                             format!(
@@ -3714,7 +3712,7 @@ fn run_h264_native_decoder(
             Ok(None) => {}
             Err(e) => {
                 err_count += 1;
-                if err_count <= 5 || err_count % 50 == 0 {
+                if err_count <= 5 || err_count.is_multiple_of(50) {
                     crate::voip_log::line("VDEC", format!("native decode error #{err_count}: {e}"));
                 }
                 let _ = decoder.reset();

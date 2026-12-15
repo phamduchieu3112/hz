@@ -210,7 +210,7 @@ pub async fn request_qr(s: &Session, language: &str) -> Result<QrLogin> {
                     .and_then(|d| d.get("time_left"))
                     .and_then(Value::as_u64)
                     .unwrap_or(45_000);
-                let secs = ((time_left_ms + 999) / 1000).max(1);
+                let secs = time_left_ms.div_ceil(1000).max(1);
                 bail!("reqqr: server error 18012 (chờ {secs}s): Quá nhiều yêu cầu tạo mã QR, vui lòng đợi {secs} giây rồi thử lại");
             }
             bail!("reqqr: server error {code}: {msg}");

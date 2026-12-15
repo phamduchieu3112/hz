@@ -1,6 +1,8 @@
 use super::*;
 
-pub(super) static KNOWN_THREADS: std::sync::Mutex<(String, u64, Vec<(String, String, bool)>)> =
+type KnownThreadsCache = (String, u64, Vec<(String, String, bool)>);
+
+pub(super) static KNOWN_THREADS: std::sync::Mutex<KnownThreadsCache> =
     std::sync::Mutex::new((String::new(), 0, Vec::new()));
 
 pub(super) static VANISH_THREADS: std::sync::Mutex<(String, u64, Vec<String>)> =
@@ -2570,7 +2572,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             db_compact_ticks = db_compact_ticks.wrapping_add(1);
-                            if db_compact_ticks % 900 == 0 {
+                            if db_compact_ticks.is_multiple_of(900) {
                                 let compact_db = crate::store::db_path_for_account(&cur_uin);
                                 let _ = tokio::task::spawn_blocking(move || {
                                     crate::chat::with_account_storage_lock(|| {
@@ -5091,7 +5093,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let req_clone = request.clone();
                                 let wipe_gen_inner = std::sync::Arc::clone(&wipe_gen_clone);
                                 enum LocalPageOutcome {
-                                    Loaded(Option<Thread>),
+                                    Loaded(Box<Option<Thread>>),
                                     Stale,
                                 }
                                 let outcome = tokio::task::spawn_blocking(move || {
@@ -5122,11 +5124,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .ok()
                                                 .map(|_| thread)
                                         });
-                                    LocalPageOutcome::Loaded(loaded)
+                                    LocalPageOutcome::Loaded(Box::new(loaded))
                                 })
                                 .await;
-                                let Ok(LocalPageOutcome::Loaded(thread)) = outcome else {
-                                    if let Err(_) = outcome {
+                                let Ok(LocalPageOutcome::Loaded(boxed_thread)) = outcome else {
+                                    if outcome.is_err() {
                                         let _ = gui_tx_clone.send(GuiEvent::LocalHistoryLoaded {
                                             request,
                                             thread: None,
@@ -5135,6 +5137,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                     return;
                                 };
+                                let thread = *boxed_thread;
                                 if wipe_gen_clone.load(std::sync::atomic::Ordering::SeqCst)
                                     != admission_wipe_gen
                                     || crate::account_manager::account_epoch() != request.epoch()

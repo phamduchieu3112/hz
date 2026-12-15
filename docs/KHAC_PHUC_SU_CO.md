@@ -27,9 +27,9 @@ Bảng tra cứu các mã lỗi trả về từ máy chủ Zalo và các vấn �
 - **Nguyên nhân:** Font mặc định của `egui` không chứa đầy đủ bảng mã Unicode tiếng Việt.
 - **Cách khắc phục:** Hàm `setup_custom_fonts` trong `src/gui/theme.rs` tự động tìm và nạp các font hệ thống hỗ trợ tiếng Việt (`Segoe UI`, `Arial`, `Tahoma`, `NotoSans`, `DejaVuSans`, `Ubuntu`). Nếu chạy trên bản Linux tối giản chưa có font, hãy cài gói `fonts-noto-core` hoặc `fonts-dejavu-core`.
 
-### 2.3. Không giải mã được hình ảnh cuộc gọi video
-- **Nguyên nhân:** Tính năng gọi video H.264 sử dụng `ffmpeg` để thu hình từ thiết bị camera và giải mã luồng video nhận về.
-- **Cách khắc phục:** Kiểm tra `ffmpeg -version` trong terminal và đảm bảo `ffmpeg` đã nằm trong `PATH` của hệ thống.
+### 2.3. Giải mã hình ảnh cuộc gọi video và công cụ `nasm`
+- **Nguyên nhân:** Gọi video H.264 sử dụng hai crate nội bộ (`hz-native-video-codec`, `hz-native-video-ingress` cùng OpenH264) và có thể dùng `ffmpeg` làm phương án bổ trợ.
+- **Cách khắc phục:** Khi tự biên dịch trên Linux/macOS, cần cài thêm `nasm` (bên cạnh `CMAKE_POLICY_VERSION_MINIMUM=3.5` nếu dùng CMake 4.x). Nếu sử dụng luồng thu hình ngoài, kiểm tra `ffmpeg -version` trong `PATH`.
 
 ---
 

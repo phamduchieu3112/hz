@@ -168,18 +168,14 @@ fn issue217_image_viewer_exhausted_and_hd_key_canonicalization() {
 }
 
 fn python_executable() -> Option<&'static str> {
-    for bin in ["python", "python3"] {
-        if std::process::Command::new(bin)
+    ["python", "python3"].into_iter().find(|&bin| {
+        std::process::Command::new(bin)
             .arg("--version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-        {
-            return Some(bin);
-        }
-    }
-    None
+    })
 }
 
 #[test]

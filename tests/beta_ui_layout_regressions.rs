@@ -88,7 +88,7 @@ fn composer_layout_stays_within_central_bounds_across_widths() {
     assert_eq!(standard.send_btn_w, 76.0);
     assert!((standard.comp_inner_w - 624.5).abs() < 1e-3);
     assert!((standard.row_inner_w - 600.5).abs() < 1e-3);
-    assert!(COMPOSER_BASE_HEIGHT >= 116.0);
+    const { assert!(COMPOSER_BASE_HEIGHT >= 116.0) };
 }
 
 #[test]

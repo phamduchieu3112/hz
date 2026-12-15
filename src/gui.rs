@@ -3124,7 +3124,7 @@ impl ZaloGuiApp {
             is_logged_in.then_some(user_uin.as_str()),
             &loaded_settings.split_priority_inbox_by_uin,
         );
-        let now_ts = crate::login::unix_now() as i64;
+        let now_ts = crate::login::unix_now();
         loaded_settings.switch_account_preferences(None, &user_uin, now_ts);
         set_backup_media_scope(&user_uin);
 
@@ -5053,11 +5053,8 @@ impl ZaloGuiApp {
         self.is_logged_in = false;
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
-        self.settings.switch_account_preferences(
-            Some(&prev_uin),
-            "",
-            crate::login::unix_now() as i64,
-        );
+        self.settings
+            .switch_account_preferences(Some(&prev_uin), "", crate::login::unix_now());
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
@@ -5568,7 +5565,7 @@ impl ZaloGuiApp {
                         self.settings.switch_account_preferences(
                             Some(&prev_uin),
                             &self.user_uin,
-                            crate::login::unix_now() as i64,
+                            crate::login::unix_now(),
                         );
                         self.settings.save();
                     }
@@ -6261,7 +6258,7 @@ impl ZaloGuiApp {
                     crate::account_manager::set_active_uin(&self.user_uin);
                     self.active_account_epoch = epoch;
                     self.send2me_id = send2me_id;
-                    let switch_now = crate::login::unix_now() as i64;
+                    let switch_now = crate::login::unix_now();
                     self.settings.switch_account_preferences(
                         Some(&prev_uin),
                         &self.user_uin,
@@ -8529,7 +8526,7 @@ impl ZaloGuiApp {
             self.ensure_windows_frameless_subclass(ctx);
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
-        if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
+        if self.memory_compact_ticks == 16 || self.memory_compact_ticks.is_multiple_of(128) {
             self.compact_session_memory();
             if self.is_parked_in_windows_tray() {
                 self.shrink_idle_textures(4 * 1024 * 1024);
@@ -9594,7 +9591,7 @@ pub fn blur_qr_color_image(src: &egui::ColorImage) -> egui::ColorImage {
     if w == 0 || h == 0 || src.pixels.len() != w.saturating_mul(h) {
         return egui::ColorImage::default();
     }
-    let radius = ((w.min(h) as f32 * 0.085).round() as usize).max(3).min(18);
+    let radius = ((w.min(h) as f32 * 0.085).round() as usize).clamp(3, 18);
     let mut buf: Vec<[f32; 3]> = src
         .pixels
         .iter()
@@ -9656,9 +9653,9 @@ pub fn blur_qr_color_image(src: &egui::ColorImage) -> egui::ColorImage {
     let pixels: Vec<Color32> = buf
         .into_iter()
         .map(|p| {
-            let r = (p[0] * 0.72 + 248.0 * 0.28).round().max(0.0).min(255.0) as u8;
-            let g = (p[1] * 0.72 + 250.0 * 0.28).round().max(0.0).min(255.0) as u8;
-            let b = (p[2] * 0.72 + 252.0 * 0.28).round().max(0.0).min(255.0) as u8;
+            let r = (p[0] * 0.72 + 248.0 * 0.28).round().clamp(0.0, 255.0) as u8;
+            let g = (p[1] * 0.72 + 250.0 * 0.28).round().clamp(0.0, 255.0) as u8;
+            let b = (p[2] * 0.72 + 252.0 * 0.28).round().clamp(0.0, 255.0) as u8;
             Color32::from_rgb(r, g, b)
         })
         .collect();
@@ -9742,7 +9739,7 @@ pub fn compute_login_layout(avail_w: f32, avail_h: f32) -> LoginLayoutMetrics {
         let pane_pad_x = if shell_w < 740.0 { 22.0 } else { 28.0 };
         let pane_pad_y = 26.0;
         let right_inner_w = (right_w - pane_pad_x * 2.0).max(180.0);
-        let qr_box_side = (right_inner_w - 16.0).min(244.0).max(176.0);
+        let qr_box_side = (right_inner_w - 16.0).clamp(176.0, 244.0);
         let qr_img_side = (qr_box_side - 24.0).max(152.0);
         let top_pad = ((h - 470.0) * 0.42).max(18.0);
         LoginLayoutMetrics {
@@ -9763,7 +9760,7 @@ pub fn compute_login_layout(avail_w: f32, avail_h: f32) -> LoginLayoutMetrics {
         let pane_pad_x = if shell_w < 340.0 { 16.0 } else { 24.0 };
         let pane_pad_y = 20.0;
         let inner_w = (shell_w - pane_pad_x * 2.0).max(140.0);
-        let qr_box_side = (inner_w - 8.0).min(244.0).max(140.0);
+        let qr_box_side = (inner_w - 8.0).clamp(140.0, 244.0);
         let qr_img_side = (qr_box_side - 24.0).max(116.0);
         let top_pad = ((h - 520.0) * 0.30).max(14.0);
         LoginLayoutMetrics {
@@ -10395,7 +10392,7 @@ impl ZaloGuiApp {
                                 |ui| {
                                     ui.add_space(((metrics.qr_box_side - 124.0) * 0.5).max(12.0));
                                     let card_w =
-                                        (metrics.qr_box_side - 36.0).min(196.0).max(148.0);
+                                        (metrics.qr_box_side - 36.0).clamp(148.0, 196.0);
                                     let card_inner_w = (card_w - 28.0).max(120.0);
                                     let card_side_pad =
                                         ((qr_box_rect.width() - card_w) * 0.5).max(8.0);
@@ -10514,7 +10511,7 @@ impl ZaloGuiApp {
                                 |ui| {
                                     ui.add_space(((metrics.qr_box_side - 118.0) * 0.5).max(12.0));
                                     let card_w =
-                                        (metrics.qr_box_side - 36.0).min(196.0).max(148.0);
+                                        (metrics.qr_box_side - 36.0).clamp(148.0, 196.0);
                                     let card_inner_w = (card_w - 28.0).max(120.0);
                                     let card_side_pad =
                                         ((qr_box_rect.width() - card_w) * 0.5).max(8.0);
@@ -10897,11 +10894,8 @@ impl ZaloGuiApp {
             return;
         }
         let prev_uin = self.user_uin.clone();
-        self.settings.switch_account_preferences(
-            Some(&prev_uin),
-            "",
-            crate::login::unix_now() as i64,
-        );
+        self.settings
+            .switch_account_preferences(Some(&prev_uin), "", crate::login::unix_now());
         self.has_saved_credentials_cached = true;
         if !self.user_uin.is_empty() {
             self.pending_add_account_uin = Some(self.user_uin.clone());

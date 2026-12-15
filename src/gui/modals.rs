@@ -682,9 +682,7 @@ pub fn image_viewer_fetch_exhausted(
     failed: &HashMap<String, (u8, std::time::Instant)>,
 ) -> bool {
     let thumb_done = thumb_key.is_empty() || is_sticker_fetch_exhausted(failed, thumb_key);
-    let hd_done = hd_key.map_or(true, |k| {
-        k.is_empty() || is_sticker_fetch_exhausted(failed, k)
-    });
+    let hd_done = hd_key.is_none_or(|k| k.is_empty() || is_sticker_fetch_exhausted(failed, k));
     let has_any = !thumb_key.is_empty() || hd_key.is_some_and(|k| !k.is_empty());
     has_any && thumb_done && hd_done
 }

@@ -87,7 +87,7 @@ pub enum CompactText {
 
 impl CompactText {
     /// Store `text` in its most compact heap representation.
-    pub fn from_str(text: &str) -> Self {
+    pub fn from_text(text: &str) -> Self {
         let raw = text.as_bytes();
         if raw.len() >= MIN_COMPRESS_LEN {
             if let Some(compressed) = compress_zstd_dict(raw) {
@@ -238,7 +238,7 @@ impl CompressedTextCache {
     }
 
     pub fn insert(&mut self, key: String, text: &str) {
-        let compact = CompactText::from_str(text);
+        let compact = CompactText::from_text(text);
         let bytes = key.len().saturating_add(compact.heap_bytes());
         self.inner.insert(key, compact, bytes);
     }

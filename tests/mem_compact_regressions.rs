@@ -21,12 +21,12 @@ fn synthetic_payload() -> String {
 #[test]
 fn compact_text_compresses_synthetic_zalo_json_and_round_trips() {
     let payload = synthetic_payload();
-    let compact = CompactText::from_str(&payload);
+    let compact = CompactText::from_text(&payload);
     assert!(compact.is_compressed());
     assert!(compact.heap_bytes() * 2 < payload.len());
     assert_eq!(compact.decompress().as_deref(), Some(payload.as_str()));
 
-    let short = CompactText::from_str("short synthetic text");
+    let short = CompactText::from_text("short synthetic text");
     assert!(!short.is_compressed());
     assert_eq!(short.decompress().as_deref(), Some("short synthetic text"));
 }
@@ -62,7 +62,7 @@ fn compressed_text_cache_enforces_entry_and_byte_budgets() {
     assert!(!cache.contains_key("oldest"));
     assert_eq!(cache.get_text("middle").as_deref(), Some(text.as_str()));
 
-    let per_entry = CompactText::from_str(&text).heap_bytes();
+    let per_entry = CompactText::from_text(&text).heap_bytes();
     let byte_budget = per_entry + "second".len();
     let mut byte_bounded = CompressedTextCache::new(10, byte_budget);
     byte_bounded.insert("first".into(), &text);

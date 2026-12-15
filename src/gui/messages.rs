@@ -3467,9 +3467,9 @@ pub fn resolve_oa_card_primary_url(card: &crate::chat::OaRichCard) -> Option<&st
 
 /// Resolve the promoted header (`banner_thumb`, `title`, `description`, `skip_first_item`) so
 /// `chat.list.action` header items render as a full-width cover without duplicating row 0.
-pub fn resolve_oa_card_header<'a>(
-    card: &'a crate::chat::OaRichCard,
-) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>, bool) {
+pub fn resolve_oa_card_header(
+    card: &crate::chat::OaRichCard,
+) -> (Option<&str>, Option<&str>, Option<&str>, bool) {
     let top_banner = card
         .banner_thumb
         .as_deref()
@@ -3783,7 +3783,7 @@ fn render_oa_rich_card(
                 }
             }
             OaBannerState::Loading => {
-                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let ph_h = (card_width * 0.44_f32).clamp(64.0_f32, 128.0_f32);
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(card_width, ph_h),
                     if primary_url.is_some() {
@@ -3833,7 +3833,7 @@ fn render_oa_rich_card(
                 rendered_any_top = true;
             }
             OaBannerState::Retrying => {
-                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let ph_h = (card_width * 0.44_f32).clamp(64.0_f32, 128.0_f32);
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(card_width, ph_h), Sense::click());
                 ui.painter()
@@ -4760,9 +4760,7 @@ fn render_image_file_card(
                 .filter(|_| file_name.contains('.'))
                 .unwrap_or_default()
                 .to_ascii_uppercase();
-            let meta = if ext.is_empty() {
-                "Hình ảnh".to_string()
-            } else if "Hình ảnh".to_ascii_uppercase().contains(&ext) {
+            let meta = if ext.is_empty() || "Hình ảnh".to_ascii_uppercase().contains(&ext) {
                 "Hình ảnh".to_string()
             } else {
                 format!("Hình ảnh · {ext}")

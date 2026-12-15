@@ -63,7 +63,7 @@ pub fn seal_session_json(plaintext_json: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
     fill_csprng(&mut nonce)?;
 
-    let (backend, wrapped_key) = wrap_dek(&*dek)?;
+    let (backend, wrapped_key) = wrap_dek(&dek)?;
     let aad = envelope_aad(&backend);
     let cipher = Aes256Gcm::new_from_slice(&*dek)
         .map_err(|_| anyhow::anyhow!("không khởi tạo được bộ mã hóa AES-256-GCM"))?;

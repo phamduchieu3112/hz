@@ -550,6 +550,12 @@ impl MessageStore {
     /// Write a consistent pre-migration snapshot (`<db>.bak-v<old_version>`) for
     /// file-backed databases before running schema migrations.
     fn create_pre_migration_backup(conn: &Connection, old_version: i64) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        static BACKUP_GATE: Mutex<()> = Mutex::new(());
+        static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
         let Some(db_path) = conn.path() else {
             return Ok(());
         };
@@ -557,16 +563,33 @@ impl MessageStore {
             return Ok(());
         }
         let backup_path = std::path::PathBuf::from(format!("{db_path}.bak-v{old_version}"));
+        let _guard = BACKUP_GATE.lock().unwrap_or_else(|e| e.into_inner());
         if backup_path.exists() {
             return Ok(());
         }
-        let tmp_path = std::path::PathBuf::from(format!("{db_path}.bak-v{old_version}.tmp"));
+        // Re-check inside the gate: a sibling opener may have finished migrating already.
+        if Self::supported_schema_version(conn)? >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::path::PathBuf::from(format!(
+            "{db_path}.bak-v{old_version}.tmp.{}.{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&tmp_path);
         let tmp_str = tmp_path.to_string_lossy().into_owned();
-        conn.execute("VACUUM INTO ?1", [&tmp_str])?;
+        if let Err(err) = conn.execute("VACUUM INTO ?1", [&tmp_str]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if backup_path.exists() {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
         if let Err(err) = std::fs::rename(&tmp_path, &backup_path) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
+            if !backup_path.exists() {
+                return Err(err.into());
+            }
         }
         Ok(())
     }

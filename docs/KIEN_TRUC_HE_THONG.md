@@ -1,6 +1,6 @@
 # Kiến trúc hệ thống Gia Lô
 
-Tài liệu mô tả cách phân tách luồng xử lý, 13 module giao diện `src/gui/`, cơ chế lưu trữ 3 tầng và các cổng chất lượng tự động của Gia Lô (`v0.1.4`).
+Tài liệu mô tả cách phân tách luồng xử lý, các module giao diện `src/gui/`, hai crate video nội bộ `crates/`, cơ chế lưu trữ 3 tầng và các cổng chất lượng tự động của Gia Lô (`v0.1.9`).
 
 ---
 
@@ -23,7 +23,7 @@ Tài liệu mô tả cách phân tách luồng xử lý, 13 module giao diện `
 │                                                                              │
 │  • WebSocket (`zpw_ws` + pre-auth buffer) & HTTP Poller (`get_last_msgs`)    │
 │  • Dual History Sync: iOS V2 (Wasmtime `zproto_host`) ⇄ Android V1 fallback  │
-│  • CallBridge (`src/call.rs`): VoIP ZRTP + RTP/RTCP H.264/Opus               │
+│  • CallBridge (`src/call.rs`): VoIP ZRTP + OpenH264/Opus + RTCP NACK/TWCC   │
 │  • Automation: Local REST/MCP (`api_mcp`), Rhai (`thread_script`), Telegram  │
 └─────────────────────┬────────────────────────────────────┬───────────────────┘
                       │                                    │
@@ -66,9 +66,9 @@ Phần giao diện đồ họa gồm `src/gui.rs` và **13 module con** phân t�
 - Luồng giao diện (UI thread) không bao giờ gọi trực tiếp hàm mạng chặn hoặc `std::thread::sleep`. Mọi lệnh được gửi qua `tokio::sync::mpsc::unbounded_channel` (`WorkerCmd`).
 - Chế độ GUI sử dụng một Tokio runtime dùng chung (giảm số thread nền), xử lý WebSocket `zpw_ws` (kèm bộ đệm gói trước khi `authed`), HTTP fallback, Dual Sync và giải mã ảnh nền. Kết quả trả về qua `GuiTx` tự động gọi `egui_ctx.request_repaint()`.
 
-### 3.2. Dual Sync di động (iOS V2 Wasmtime + Android V1 fallback)
-- `src/zproto_host.rs` nhúng runtime **Wasmtime** chạy module `libzproto_wasm` giải mã Sync V2 (Curve25519/X25519).
-- `src/history_sync.rs` thử Sync V2 (`cmd 590`) trong 5,5 giây; nếu điện thoại Android không phản hồi sẽ tự dọn phiên (`cmd 591`) và chuyển sang Sync V1 (`pull_mobile_msg` `cmd 12000`).
+### 3.2. Dual Sync di động (Sync V2 thuần Rust + tùy chọn Wasmtime + V1 fallback)
+- `src/sync_v2_crypto.rs` giải mã Sync V2 thuần Rust (Curve25519 / HKDF / ChaCha20-Poly1305) ở cấu hình mặc định; `src/zproto_host.rs` vẫn hỗ trợ Wasmtime qua feature `wasm-zproto`.
+- `src/history_sync.rs` thử Sync V2 (`cmd 590`) kèm tự phục hồi WebSocket/502, và tự chuyển sang Sync V1 (`pull_mobile_msg` `cmd 12000`) khi cần.
 
 ### 3.3. ResourceLru 64 MB, Media Sizing & Vanish Tombstone
 - `src/media_resources.rs` quản lý `ResourceLru` ngân sách **64 MB**, bảo vệ toàn bộ texture đang dùng trong khung hình (`FRAME_TOUCHED_TEXTURES`), kết hợp giới hạn độ phân giải giải mã ảnh (`128px` avatar, `720px` thường, `2048px` HD) và `Semaphore(4)` cho sticker.
@@ -78,4 +78,4 @@ Phần giao diện đồ họa gồm `src/gui.rs` và **13 module con** phân t�
 1. **Snapshot JSON (`threads_cache.json`, `accounts/<uin>/...`)**: Phục hồi nhanh danh sách hội thoại và tách biệt snapshot theo từng tài khoản.
 2. **SQLite WAL (`accounts/<uin>_history.db`)**: Lưu lịch sử, khử trùng theo `msg_id`/identity, lưu `media_size` và tombstone.
 3. **Storage Manager (`src/storage_manager.rs`)**: Thống kê dung lượng root / media / cache / system, hỗ trợ dọn dẹp và di chuyển thư mục dữ liệu (`relocate_storage_root`).
-4. **Invariants & Testing (`scripts/check_invariants.py`, `tests/`)**: Toàn bộ 8 rule tự động (`R1`–`R8`: panic-free GUI, safe clamp, ranh giới GUI, no sleep/hack, hygiene, comment/timer ratchets, popup Windows) và 7 suite integration tests (`72 tests`) được đặt tập trung trong `tests/`, không chèn test/mock vào `src/`.
+4. **Invariants & Testing (`scripts/check_invariants.py`, `tests/`)**: Tự động kiểm tra `R1`–`R10` và `R12` (panic-free GUI, safe clamp, ranh giới GUI, no sleep/hack, hygiene, comment/timer/allow/host ratchets, popup Windows, ID nhóm chuẩn) và các bộ integration tests đặt hoàn toàn trong `tests/`, không chèn `#[cfg(test)]` mới vào `src/`.
