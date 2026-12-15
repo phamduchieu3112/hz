@@ -440,6 +440,33 @@ fn deferred_portable_unwind_restores_original() {
     assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
 }
 
+#[test]
+fn deferred_portable_rollback_failure_retains_backup() {
+    let sandbox = Sandbox::new();
+    let destination = sandbox.destination();
+    fs::write(&destination, b"old executable").unwrap();
+    let pending = stage_portable_release(b"new executable", &destination).unwrap();
+    let res = pending.launch_and_finish(|dest| {
+        fs::remove_file(dest).unwrap();
+        fs::create_dir(dest).unwrap();
+        fs::write(dest.join("blocker"), b"x").unwrap();
+        Err("injected launch failure".into())
+    });
+    assert!(res.is_err());
+    let backup_preserved = fs::read_dir(&sandbox.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                && fs::read(entry.path()).ok().as_deref() == Some(b"old executable")
+        });
+    assert!(
+        backup_preserved,
+        // (INV-rollback-failure-retains-backup)
+        "expected backup file with old executable bytes to survive failed rollback"
+    );
+}
+
 // POSIX paths are not absolute on Windows.
 #[cfg(unix)]
 #[test]
@@ -526,6 +553,7 @@ fn windows_install_selects_setup_metadata_even_when_portable_is_listed_first() {
         "windows",
         "x86_64",
         WindowsInstallMode::Installed,
+        false,
     );
     assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_SETUP));
     assert_eq!(meta.download_url.as_deref(), Some("https://example.test/1"));
@@ -543,6 +571,7 @@ fn windows_portable_prefers_in_place_asset_even_when_setup_is_listed_first() {
         "windows",
         "x86_64",
         WindowsInstallMode::Portable,
+        false,
     );
     assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_PORTABLE));
 }
@@ -557,6 +586,7 @@ fn windows_install_prefers_compatible_installer_executable() {
         "windows",
         "x86_64",
         WindowsInstallMode::Installed,
+        false,
     );
     assert_eq!(meta.asset_name.as_deref(), Some(WINDOWS_INSTALLER));
 }
@@ -574,10 +604,116 @@ fn windows_install_does_not_fall_back_to_portable_assets() {
             "windows",
             "x86_64",
             WindowsInstallMode::Installed,
+            false,
         );
         assert!(meta.has_update);
         assert_eq!(meta.asset_name, None);
         assert_eq!(meta.download_url, None);
         assert_eq!(meta.expected_sha256, None);
     }
+}
+
+#[test]
+fn prerelease_beta_respects_opt_in_channel() {
+    let beta_rel = serde_json::json!({
+        "tag_name": "v0.1.7-beta",
+        "prerelease": true,
+        "name": "Gia Lô v0.1.7-beta",
+        "body": "Beta notes",
+        "assets": []
+    });
+    let meta = zalo_rust::updater::parse_github_release_value(
+        &beta_rel,
+        "0.1.6",
+        "phamduchieu3112/hz",
+        "windows",
+        "x86_64",
+        false,
+    );
+    assert!(
+        !meta.has_update,
+        "0.1.6 stable users must not be prompted for 0.1.7-beta when beta is off"
+    );
+
+    let meta_opt_in = zalo_rust::updater::parse_github_release_value(
+        &beta_rel,
+        "0.1.6",
+        "phamduchieu3112/hz",
+        "windows",
+        "x86_64",
+        true,
+    );
+    assert!(
+        meta_opt_in.has_update,
+        "0.1.6 user opted into beta must see 0.1.7-beta"
+    );
+
+    let beta_tag_only = serde_json::json!({
+        "tag_name": "v0.1.7-beta",
+        "assets": []
+    });
+    let meta2 = zalo_rust::updater::parse_github_release_value(
+        &beta_tag_only,
+        "0.1.6",
+        "phamduchieu3112/hz",
+        "windows",
+        "x86_64",
+        false,
+    );
+    assert!(
+        !meta2.has_update,
+        "hyphenated prerelease tag must not prompt update even without prerelease bool"
+    );
+
+    let stable_017 = serde_json::json!({
+        "tag_name": "v0.1.7",
+        "prerelease": false,
+        "assets": []
+    });
+    let meta3 = zalo_rust::updater::parse_github_release_value(
+        &stable_017,
+        "0.1.7-beta",
+        "phamduchieu3112/hz",
+        "windows",
+        "x86_64",
+        false,
+    );
+    assert!(
+        meta3.has_update,
+        "stable 0.1.7 must upgrade 0.1.7-beta testers"
+    );
+
+    let beta_2 = serde_json::json!({
+        "tag_name": "v0.1.7-beta.2",
+        "prerelease": true,
+        "assets": []
+    });
+    let meta4 = zalo_rust::updater::parse_github_release_value(
+        &beta_2,
+        "0.1.7-beta",
+        "phamduchieu3112/hz",
+        "windows",
+        "x86_64",
+        true,
+    );
+    assert!(
+        meta4.has_update,
+        "0.1.7-beta.2 must upgrade 0.1.7-beta when beta is enabled"
+    );
+
+    let releases = vec![beta_2.clone(), stable_017.clone(), beta_rel.clone()];
+    assert_eq!(
+        zalo_rust::updater::select_best_github_release(&releases, false)
+            .and_then(|r| r.get("tag_name"))
+            .and_then(|v| v.as_str()),
+        Some("v0.1.7")
+    );
+    let newer_beta = serde_json::json!({"tag_name": "v0.1.8-beta", "prerelease": true});
+    let releases_with_next_beta = vec![newer_beta, stable_017, beta_2];
+    assert_eq!(
+        zalo_rust::updater::select_best_github_release(&releases_with_next_beta, true)
+            .and_then(|r| r.get("tag_name"))
+            .and_then(|v| v.as_str()),
+        Some("v0.1.8-beta")
+    );
 }

@@ -429,3 +429,40 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     }
     result
 }
+
+/// Seal `plaintext` into the session vault, write it to a private temp file, read back and
+/// verify decryption from disk, and only then atomically replace `path`.
+///
+/// # Errors
+/// Returns an error if sealing, writing, reading back, or decrypting fails; `path` is left
+/// untouched on any failure.
+pub fn write_sealed_session_verified(path: &Path, plaintext: &[u8]) -> Result<()> {
+    let sealed = crate::session_vault::seal_session_json(plaintext)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (temporary, mut file) = create_private_file(parent, ".session-tmp")
+        .with_context(|| format!("Cannot create temporary session in {}", parent.display()))?;
+    let result = (|| -> Result<()> {
+        use std::io::Write;
+        file.write_all(&sealed)
+            .context("Cannot write sealed session")?;
+        file.sync_all().context("Cannot flush sealed session")?;
+        drop(file);
+        let readback = std::fs::read_to_string(&temporary)
+            .context("Cannot read back sealed session before replace")?;
+        let opened = crate::session_vault::open_session_json(&readback)
+            .context("Sealed session read-back verification failed")?;
+        if opened.was_legacy_plaintext || opened.plaintext.as_bytes() != plaintext {
+            anyhow::bail!("Sealed session read-back mismatch");
+        }
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("Cannot replace session {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}

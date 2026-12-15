@@ -1,6 +1,6 @@
 [package]
 name = "hz"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 authors = ["Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"]
 description = "Gia Lô - Native Rust Zalo Desktop Client"
@@ -26,6 +26,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 aes-gcm = "0.10"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.12"
+subtle = "2.6"
 flate2 = "1"
 generic-array = "0.14"
 anyhow = "1"
@@ -42,7 +47,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 rsa = "0.9.10"
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
-wasmtime = { version = "50.0.1", default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
+wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
 getrandom = { version = "0.3", features = ["std"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
@@ -53,6 +58,10 @@ rhai = "1"
 tar = "0.4"
 zeroize = "1"
 jxl-oxide = { version = "0.12.6", default-features = false }
+hayro = "0.10.0"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
+hz-native-video-codec = { path = "crates/native-video-codec" }
+hz-native-video-ingress = { path = "crates/native-video-ingress" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -71,8 +80,10 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -84,6 +95,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lib]
 name = "zalo_rust"
@@ -137,6 +149,10 @@ assets = [
     ["LICENSE-MIT", "usr/share/doc/hz/LICENSE-MIT", "644"],
     ["LICENSE-APACHE", "usr/share/doc/hz/LICENSE-APACHE", "644"],
 ]
+
+[features]
+default = []
+wasm-zproto = ["dep:wasmtime"]
 
 [profile.release]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and

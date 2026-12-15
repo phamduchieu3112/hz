@@ -5,6 +5,23 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-16
+
+### Tính năng mới
+
+- **Đồng bộ Sync V2 thuần Rust & Vault phiên đăng nhập**: Thay thế phụ thuộc `wasmtime` mặc định bằng `sync_v2_crypto.rs` thuần Rust (Curve25519 / HKDF / ChaCha20-Poly1305) — giữ tùy chọn `--features wasm-zproto`; thêm `session_vault.rs` mã hóa `session.json` kèm kiểm tra ghi-đọc xác minh khi nâng cấp phiên cũ.
+- **In ảnh trực tiếp (`image_print.rs`)**: Hỗ trợ in ảnh từ trình xem ảnh/hội thoại qua hộp thoại cài đặt giấy, hướng, tỷ lệ, lề, ghép lưới trên Windows (XPS/GDI Print), CUPS (`lp`/`lpstat`) trên Linux và macOS.
+- **Cuộc gọi video OpenH264 & RTCP NACK/TWCC**: Thêm hai crate nội bộ `hz-native-video-codec` và `hz-native-video-ingress` cùng tái truyền NACK/TWCC, điều chỉnh nhịp âm thanh/video và khung xem nhỏ.
+- **Xem trước PDF/SVG thuần Rust (`doc_preview.rs`)**: Tích hợp `hayro` và `resvg` hiển thị trước tài liệu PDF/SVG, giới hạn bộ nhớ cache và dọn RAM (`mem_compact.rs`).
+- **Tái thiết kế Cài đặt, Popover Nhãn dán & Composer (v0.1.9-beta UI)**: Giao diện Cài đặt phân nhóm thẻ gọn gàng, cửa sổ chọn nhãn dán/emoji nổi tự căn mép tránh tràn màn hình, tính lại kích thước `chat_scroll_host` / `compute_composer_layout`, đồng thời làm mới thanh nhập PIN App Lock và bảng màu.
+- **Kênh cập nhật thử nghiệm tùy chọn & Thư mục tải xuống**: Bổ sung tùy chọn nhận bản thử nghiệm (beta/prerelease) trong Cài đặt → Cập nhật (tắt theo mặc định) và cấu hình `download_dir` tùy chỉnh.
+
+### Sửa lỗi & Cải tiến
+
+- **Chuẩn hóa ID nhóm (`SCHEMA_VERSION = 9`)**: Hợp nhất bản ghi trùng `g<gid>` / `group_<gid>` / `group/<gid>` về ID số chuẩn `<gid>` trên toàn bộ bảng SQLite trong một giao dịch nguyên tử; tự động tạo bản sao lưu nhất quán `<db>.bak-v<old>` qua `VACUUM INTO` trước khi nâng cấp lược đồ trên tệp đĩa.
+- **Khôi phục kết nối WebSocket Sync V2 & Lịch sử**: Sửa lỗi ngắt kết nối Sync V2 WS, khử trùng thông báo lỗi `502`, hiển thị lại lịch sử nhóm đã lưu sau khi khởi động lại, giữ vị trí cuộn khi chèn tin nhắn, giữ ngắt dòng tin nhắn văn bản thuần và chuyển hộp chọn thư mục sang luồng nền không chặn giao diện.
+- **Đồng bộ trạng thái tắt thông báo & Tiện ích**: Đồng bộ trạng thái tắt thông báo hội thoại (`#269`), hỗ trợ `Cmd+V` trên macOS, cô lập đường dẫn API/MCP theo tài khoản, cải thiện cổng bất biến `check_invariants.py` (auto-discovery + `R9`/`R10`/`R12`).
+
 ## [0.1.8] - 2026-12-08
 
 ### Bảo trì

@@ -206,7 +206,7 @@ pub fn merge_read_points(threads: &mut [Thread], data: &Value) {
             .get("isGroup")
             .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
         let tid = if group {
-            format!("g{}", id.trim_start_matches('g'))
+            crate::chat::group_wire_id(&id)
         } else {
             id
         };
@@ -264,7 +264,7 @@ pub fn canonical_mute_key(thread_id: &str, is_group: bool) -> String {
         return String::new();
     }
     if is_group {
-        format!("g{clean}")
+        crate::chat::group_wire_id(clean)
     } else {
         clean.to_string()
     }
@@ -414,7 +414,7 @@ pub fn normalize_muted_threads(muted_threads: &mut HashMap<String, i64>, now_uni
             continue;
         }
         let canonical = match kind {
-            MuteKeyKind::Group => format!("g{clean}"),
+            MuteKeyKind::Group => crate::chat::group_wire_id(clean),
             MuteKeyKind::User | MuteKeyKind::Bare => clean.to_string(),
         };
         muted_threads
@@ -449,7 +449,7 @@ pub fn reconcile_muted_threads_with_threads(
             .any(|t| !t.is_group && classify_mute_key(&t.id).1 == clean);
         if has_group && !has_dm {
             if let Some(until) = muted_threads.remove(&key) {
-                let g_key = format!("g{clean}");
+                let g_key = crate::chat::group_wire_id(clean);
                 muted_threads
                     .entry(g_key)
                     .and_modify(|prev| *prev = stronger_mute_until(*prev, until))
@@ -603,34 +603,41 @@ struct ParsedMuteEntry {
     until: Option<i64>,
 }
 
+fn positive_json_i64(value: &Value, key: &str) -> Option<i64> {
+    json_i64(value, key).filter(|&v| v > 0)
+}
+
 fn parse_mute_entry(entry: &Value, now_unix: i64) -> Option<ParsedMuteEntry> {
     let clean_id = entry_thread_id(entry)?;
-    let mode = json_i64(entry, "muteMode");
-    if mode.is_some_and(|m| m != 0 && m != 1) {
-        return None;
+    let duration = json_i64(entry, "duration").unwrap_or(-1);
+    if duration == 0 {
+        return Some(ParsedMuteEntry {
+            clean_id,
+            muted: false,
+            until: None,
+        });
     }
-    let duration = json_i64(entry, "duration");
-    let start = json_i64(entry, "startTime")
-        .or_else(|| json_i64(entry, "systemTime"))
-        .map(normalize_unix_sec);
-    let is_muted_mode = match mode {
-        Some(m) => m == 1 && duration != Some(0),
-        None => duration.unwrap_or(-1) != 0,
-    };
-    let until = if is_muted_mode {
-        let dur = duration.unwrap_or(-1);
-        if dur >= 0 {
-            Some(start.unwrap_or(now_unix).saturating_add(dur))
-        } else {
-            None
+    if duration < 0 {
+        return Some(ParsedMuteEntry {
+            clean_id,
+            muted: true,
+            until: None,
+        });
+    }
+    let system_time = positive_json_i64(entry, "systemTime").map(normalize_unix_sec);
+    let start_time = positive_json_i64(entry, "startTime").map(normalize_unix_sec);
+    let current_time = positive_json_i64(entry, "currentTime").map(normalize_unix_sec);
+    let until = match (current_time, system_time.or(start_time)) {
+        (Some(cur), Some(base)) => {
+            now_unix.saturating_add(duration.saturating_sub(cur.saturating_sub(base)))
         }
-    } else {
-        None
+        (_, Some(base)) => base.saturating_add(duration),
+        (_, None) => now_unix.saturating_add(duration),
     };
     Some(ParsedMuteEntry {
         clean_id,
-        muted: is_muted_mode,
-        until,
+        muted: until > now_unix,
+        until: (until > now_unix).then_some(until),
     })
 }
 
@@ -659,13 +666,6 @@ pub fn merge_mute_metadata_at(threads: &mut [Thread], data: &Value, now_unix: i6
             thread.unread.muted = p.muted;
             thread.unread.muted_until = p.until;
         } else {
-            let has_unknown_mode_match = entries.iter().any(|e| {
-                entry_thread_id(e).is_some_and(|cid| cid == clean_tid)
-                    && json_i64(e, "muteMode").is_some_and(|m| m != 0 && m != 1)
-            });
-            if has_unknown_mode_match {
-                continue;
-            }
             thread.unread.muted = false;
             thread.unread.muted_until = None;
         }
@@ -749,7 +749,7 @@ pub fn parse_manual_unread_marks(response: &Value) -> anyhow::Result<Vec<ManualU
                 .ok_or_else(|| anyhow::anyhow!("Invalid manual unread identity"))?;
             marks.push(ManualUnreadMark {
                 thread_id: if group {
-                    format!("g{}", id.trim_start_matches('g'))
+                    crate::chat::group_wire_id(&id)
                 } else {
                     id
                 },
@@ -763,7 +763,13 @@ pub fn parse_manual_unread_marks(response: &Value) -> anyhow::Result<Vec<ManualU
 
 pub fn merge_manual_unread_marks(threads: &mut [Thread], marks: &[ManualUnreadMark]) {
     for thread in threads {
-        thread.unread.marked_unread = marks.iter().any(|mark| mark.thread_id == thread.id);
+        let bare = crate::chat::canonical_thread_id(&thread.id, thread.is_group);
+        thread.unread.marked_unread = marks.iter().any(|mark| {
+            mark.thread_id == thread.id
+                || (thread.is_group
+                    && !bare.is_empty()
+                    && crate::chat::canonical_group_id(&mark.thread_id) == bare)
+        });
         thread.unread.settings_fresh = true;
         thread.unread.fresh = true;
     }
