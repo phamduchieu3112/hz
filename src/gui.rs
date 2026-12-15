@@ -52,6 +52,7 @@ pub use modals::{
 };
 use poll_card::*;
 use stickers::*;
+pub use stickers::{compute_sticker_popover_layout, StickerPopoverLayout};
 use theme::*;
 pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
@@ -61,7 +62,10 @@ pub use worker::{
     flush_app_settings_with, save_app_settings_with, start_settings_writer_with,
     write_app_settings, SettingsRequest,
 };
-pub use workspace::sanitize_sidebar_preview_text;
+pub use workspace::{
+    compute_chat_stream_height, compute_composer_layout, sanitize_sidebar_preview_text,
+    ComposerLayoutMetrics, COMPOSER_BASE_HEIGHT,
+};
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
     crate::chat::merge_sent_message(thread, message);
@@ -2748,6 +2752,10 @@ pub struct ZaloGuiApp {
     // Sticker picker & image cache state
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
+    sticker_picker_expanded: bool,
+    sticker_emoji_category: usize,
+    sticker_dock_scroll_delta: f32,
+    sticker_picker_last_rect: Option<Rect>,
     sticker_textures: HashMap<String, TextureHandle>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
@@ -3259,6 +3267,10 @@ impl ZaloGuiApp {
             vanish_picker_open: false,
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
+            sticker_picker_expanded: false,
+            sticker_emoji_category: 0,
+            sticker_dock_scroll_delta: 0.0,
+            sticker_picker_last_rect: None,
             sticker_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
@@ -4760,6 +4772,7 @@ impl ZaloGuiApp {
         self.remind_pick_msg = None;
         self.vanish_picker_open = false;
         self.sticker_picker_open = false;
+        self.sticker_picker_last_rect = None;
         self.in_chat_search_open = false;
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;

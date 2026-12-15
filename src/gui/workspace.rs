@@ -2,13 +2,66 @@ use super::*;
 
 /// Computes the vertical height reserved for the central chat message ScrollArea
 /// so the composer toolbar and optional sticker picker remain visible on compact windows (e.g. 480x360).
-pub(crate) fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
+pub fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
     if !avail_h.is_finite() || avail_h <= 0.0 {
         return 64.0;
     }
     // Never let the message ScrollArea claim more height than remains above the composer;
     // keep a small floor (48px) only when window is nearly degenerate.
     (avail_h - reserved_bottom_h).max(48.0)
+}
+
+/// Base height reserved below the message stream for the 2-row composer bar
+/// (outer margins + Row 1 toolbar + gap + Row 2 input frame + stroke clearance).
+pub const COMPOSER_BASE_HEIGHT: f32 = 118.0;
+
+/// Exact horizontal width budgets for the message composer bar so Row 2 never overflows `central_rect`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerLayoutMetrics {
+    pub outer_w: f32,
+    pub frame_pad_x: f32,
+    pub comp_inner_w: f32,
+    pub row_pad_x: f32,
+    pub row_inner_w: f32,
+    pub gap_x: f32,
+    pub compact_send: bool,
+    pub send_btn_w: f32,
+    pub input_w: f32,
+    pub text_desired_w: f32,
+}
+
+/// Computes bounded horizontal widths for the composer frame, Row 2 container, input field, and Send button.
+pub fn compute_composer_layout(central_w: f32, is_narrow_w: bool) -> ComposerLayoutMetrics {
+    let outer_w = if central_w.is_finite() && central_w > 0.0 {
+        central_w
+    } else {
+        320.0
+    };
+    let frame_pad_x = if outer_w < 260.0 { 8.0 } else { 14.0 };
+    let comp_inner_w = (outer_w - frame_pad_x * 2.0).max(0.0);
+    let row_pad_x = if outer_w < 260.0 { 8.0 } else { 12.0 };
+    let row_inner_w = (comp_inner_w - row_pad_x * 2.0).max(0.0);
+    let gap_x = 8.0;
+    let compact_send = is_narrow_w || row_inner_w < 280.0;
+    let send_btn_w = if compact_send {
+        40.0_f32.min(row_inner_w)
+    } else {
+        76.0_f32.min(row_inner_w)
+    };
+    let input_w = (row_inner_w - send_btn_w - gap_x).max(0.0);
+    let text_desired_w = (input_w - 8.0).max(0.0);
+    ComposerLayoutMetrics {
+        outer_w,
+        frame_pad_x,
+        comp_inner_w,
+        row_pad_x,
+        row_inner_w,
+        gap_x,
+        compact_send,
+        send_btn_w,
+        input_w,
+        text_desired_w,
+    }
 }
 
 /// Resolves right-drawer circle action #4 ("Quản lý nhóm" / "Đồng bộ lịch sử"):
@@ -7573,22 +7626,10 @@ impl ZaloGuiApp {
                         .scheduled_items
                         .iter()
                         .any(|s| s.thread_id == thread_id);
-                    let sticker_picker_t = self.anim_bool(
-                        ctx,
-                        Id::new("sticker_picker_anim"),
-                        self.sticker_picker_open && !posting_restricted,
-                        0.16,
-                    );
-                    let sticker_picker_h = if sticker_picker_t > 0.01 {
-                        (screen_rect.height() * 0.38).clamp(120.0, 248.0) * sticker_picker_t
-                    } else {
-                        0.0
-                    };
                     let picker_reserve = if posting_restricted {
                         0.0
                     } else {
-                        sticker_picker_h
-                            + (if self.replying_to.is_some() { 52.0 } else { 0.0 })
+                        (if self.replying_to.is_some() { 52.0 } else { 0.0 })
                             + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
                             + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
@@ -7669,7 +7710,7 @@ impl ZaloGuiApp {
                     } else {
                         (HashMap::new(), HashMap::new())
                     };
-                    let approx_chars_per_line = ((ui.available_width() - 120.0).max(80.0) / 7.5).max(12.0) as usize;
+                    let approx_chars_per_line = ((central_rect.width() - 120.0).max(80.0) / 7.5).max(12.0) as usize;
                     let composer_lines = self
                         .input_message
                         .split('\n')
@@ -7677,12 +7718,24 @@ impl ZaloGuiApp {
                         .sum::<usize>()
                         .clamp(1, 5);
                     let composer_extra_h = if posting_restricted { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
-                    let base_composer_h = if posting_restricted { 64.0 } else { 108.0 };
+                    let base_composer_h = if posting_restricted { 64.0 } else { COMPOSER_BASE_HEIGHT };
                     let msg_area_height = compute_chat_stream_height(
                         ui.available_height(),
                         base_composer_h + composer_extra_h + picker_reserve,
                     );
-                    let scroll_id = ui.make_persistent_id(Id::new(("chat_scroll", &thread_id)));
+                    let chat_host_w = central_rect.width().max(1.0);
+                    let (chat_host_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(chat_host_w, msg_area_height),
+                        Sense::hover(),
+                    );
+                    let mut chat_host_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("chat_scroll_host", &thread_id))
+                            .max_rect(chat_host_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    chat_host_ui.set_clip_rect(chat_host_rect.intersect(central_rect));
+                    let scroll_id = chat_host_ui.make_persistent_id(Id::new(("chat_scroll", &thread_id)));
                     let rendered_offset_y = egui::scroll_area::State::load(ctx, scroll_id)
                         .map_or(0.0, |s| s.offset.y);
                     if jump_index.is_some() {
@@ -7691,6 +7744,7 @@ impl ZaloGuiApp {
                     let force_snap = self.force_scroll_to_bottom && jump_index.is_none();
                     let chat_scroll_out = egui::ScrollArea::vertical()
                         .id_salt(("chat_scroll", &thread_id))
+                        .max_width(chat_host_w)
                         .max_height(msg_area_height)
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(
@@ -7698,10 +7752,12 @@ impl ZaloGuiApp {
                         )
                         .animated(!force_snap)
                         .stick_to_bottom(jump_index.is_none())
-                        .show(ui, |ui| {
+                        .show(&mut chat_host_ui, |ui| {
+                            let stream_inner_w = ui.available_width();
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
+                                    ui.set_max_width((stream_inner_w - 36.0).max(80.0));
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     if let Some(thread) =
                                         self.threads.get(self.selected_thread_index)
@@ -8635,11 +8691,14 @@ impl ZaloGuiApp {
                     }
 
                     if posting_restricted {
+                        let restricted_w = (central_rect.width() - 28.0).max(0.0);
                         egui::Frame::none()
                             .fill(pal.bg_sidebar)
                             .inner_margin(Margin::symmetric(14.0, 18.0))
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .show(ui, |ui| {
+                                ui.set_width(restricted_w);
+                                ui.set_max_width(restricted_w);
                                 ui.vertical_centered(|ui| {
                                     let notice = if self.settings.language == "English" {
                                         "Only group owners and deputies can send messages to this group"
@@ -8650,11 +8709,6 @@ impl ZaloGuiApp {
                                 });
                             });
                     } else {
-                    // 3. Optional Sticker Picker Drawer (animated height coordination)
-                    if sticker_picker_t > 0.01 {
-                        self.render_sticker_picker(ui, &thread_id, is_group, pal);
-                    }
-
                     // 3b. Reply banner (quoted message preview above the composer)
                     if self.replying_to.is_some() {
                         let mut cancel = false;
@@ -9138,13 +9192,14 @@ impl ZaloGuiApp {
                     }
 
                     // 4. Bottom Message Composer Bar — Zalo PC 2-row style (Toolbar strip + Full-width Input & Send)
-                    let comp_outer_w = ui.available_width();
+                    let mut sticker_btn_rect = Rect::NOTHING;
+                    let comp_layout = compute_composer_layout(central_rect.width(), is_narrow_w);
+                    let comp_inner_w = comp_layout.comp_inner_w;
                     let composer_frame = egui::Frame::none()
                         .fill(pal.bg_sidebar)
-                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .inner_margin(Margin::symmetric(comp_layout.frame_pad_x, 10.0))
                         .stroke(Stroke::new(1.0_f32, pal.border))
                         .show(ui, |ui| {
-                            let comp_inner_w = (comp_outer_w - 28.0).max(140.0);
                             ui.set_width(comp_inner_w);
                             ui.set_max_width(comp_inner_w);
 
@@ -9357,14 +9412,21 @@ impl ZaloGuiApp {
                             }
 
                             // Row 1: Zalo PC Icon Toolbar Strip (never crowds the text box)
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
                                 let (stk_rect, stk_resp) = ui.allocate_exact_size(
                                     Vec2::new(30.0, 28.0),
                                     Sense::click(),
                                 );
-                                if self.sticker_picker_open || stk_resp.hovered() {
+                                sticker_btn_rect = stk_rect;
+                                if self.sticker_picker_open {
+                                    ui.painter().rect_filled(
+                                        stk_rect,
+                                        Rounding::same(6.0),
+                                        pal.bg_selected,
+                                    );
+                                } else if stk_resp.hovered() {
                                     ui.painter().rect_filled(
                                         stk_rect,
                                         Rounding::same(6.0),
@@ -9375,15 +9437,17 @@ impl ZaloGuiApp {
                                     ui.painter(),
                                     stk_rect.center(),
                                     17.0,
-                                    if self.sticker_picker_open || stk_resp.hovered() {
-                                        Color32::from_rgb(251, 191, 36)
+                                    if self.sticker_picker_open {
+                                        pal.primary
+                                    } else if stk_resp.hovered() {
+                                        pal.text_primary
                                     } else {
                                         pal.text_secondary
                                     },
                                 );
                                 if stk_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Nhãn dán (Sticker)")
+                                    .on_hover_text("Nhãn dán & Emoji")
                                     .clicked()
                                 {
                                     self.sticker_picker_open = !self.sticker_picker_open;
@@ -9673,9 +9737,9 @@ impl ZaloGuiApp {
                                         pal.border
                                     },
                                 ))
-                                .inner_margin(Margin::symmetric(12.0, 5.0))
+                                .inner_margin(Margin::symmetric(comp_layout.row_pad_x, 5.0))
                                 .show(ui, |ui| {
-                                    let row_inner_w = (comp_inner_w - 24.0).max(110.0);
+                                    let row_inner_w = comp_layout.row_inner_w;
                                     ui.set_width(row_inner_w);
                                     ui.set_max_width(row_inner_w);
 
@@ -9686,11 +9750,11 @@ impl ZaloGuiApp {
 
                                     let response = ui
                                         .horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.spacing_mut().item_spacing.x = comp_layout.gap_x;
 
-                                            let compact_send = is_narrow_w || row_inner_w < 280.0;
-                                            let send_btn_w = if compact_send { 40.0 } else { 76.0 };
-                                            let input_w = (row_inner_w - send_btn_w - 16.0).max(60.0);
+                                            let compact_send = comp_layout.compact_send;
+                                            let send_btn_w = comp_layout.send_btn_w;
+                                            let input_w = comp_layout.input_w;
                                             let chars_per_row = (input_w / 7.5).max(12.0) as usize;
                                             let vis_lines = self
                                                 .input_message
@@ -9723,54 +9787,74 @@ impl ZaloGuiApp {
                                                     ui.visuals_mut().selection.stroke = Stroke::NONE;
                                                 }
                                                 if vis_lines <= 1 {
-                                                ui.add(
-                                                    egui::TextEdit::multiline(&mut self.input_message)
-                                                        .id(composer_id)
-                                                        .desired_rows(1)
-                                                        .frame(false)
-                                                        .hint_text(hint_str)
-                                                        .margin(Margin::symmetric(4.0, 9.0))
-                                                        .desired_width((input_w - 12.0).max(40.0)),
-                                                )
-                                            } else {
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(input_w, box_h),
-                                                    Layout::top_down(Align::Min),
-                                                    |ui| {
-                                                        ui.set_min_size(Vec2::new(input_w, box_h));
-                                                        ui.set_max_size(Vec2::new(input_w, box_h));
-                                                        egui::ScrollArea::vertical()
-                                                            .id_salt((
-                                                                "composer_fixed_scroll",
-                                                                &thread_id,
-                                                            ))
-                                                            .max_width(input_w)
-                                                            .max_height(box_h)
-                                                            .auto_shrink([false, false])
-                                                            .stick_to_bottom(true)
-                                                            .show(ui, |ui| {
-                                                                ui.add(
-                                                                    egui::TextEdit::multiline(
-                                                                        &mut self.input_message,
-                                                                    )
-                                                                    .id(composer_id)
-                                                                    .desired_rows(vis_lines)
-                                                                    .frame(false)
-                                                                    .hint_text(hint_str)
-                                                                    .margin(Margin::symmetric(
-                                                                        4.0,
-                                                                        6.0,
-                                                                    ))
-                                                                    .desired_width(
-                                                                        (input_w - 12.0).max(40.0),
-                                                                    ),
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(input_w, box_h),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            ui.set_min_size(Vec2::new(input_w, box_h));
+                                                            ui.set_max_size(Vec2::new(input_w, box_h));
+                                                            ui.set_clip_rect(
+                                                                ui.max_rect().intersect(ui.clip_rect()),
+                                                            );
+                                                            ui.add(
+                                                                egui::TextEdit::multiline(
+                                                                    &mut self.input_message,
                                                                 )
-                                                            })
-                                                            .inner
-                                                    },
-                                                )
-                                                .inner
-                                            }
+                                                                .id(composer_id)
+                                                                .desired_rows(1)
+                                                                .frame(false)
+                                                                .hint_text(hint_str)
+                                                                .margin(Margin::symmetric(4.0, 9.0))
+                                                                .desired_width(
+                                                                    comp_layout.text_desired_w,
+                                                                ),
+                                                            )
+                                                        },
+                                                    )
+                                                    .inner
+                                                } else {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(input_w, box_h),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            ui.set_min_size(Vec2::new(input_w, box_h));
+                                                            ui.set_max_size(Vec2::new(input_w, box_h));
+                                                            ui.set_clip_rect(
+                                                                ui.max_rect().intersect(ui.clip_rect()),
+                                                            );
+                                                            egui::ScrollArea::vertical()
+                                                                .id_salt((
+                                                                    "composer_fixed_scroll",
+                                                                    &thread_id,
+                                                                ))
+                                                                .max_width(input_w)
+                                                                .max_height(box_h)
+                                                                .auto_shrink([false, false])
+                                                                .stick_to_bottom(true)
+                                                                .show(ui, |ui| {
+                                                                    ui.add(
+                                                                        egui::TextEdit::multiline(
+                                                                            &mut self.input_message,
+                                                                        )
+                                                                        .id(composer_id)
+                                                                        .desired_rows(vis_lines)
+                                                                        .frame(false)
+                                                                        .hint_text(hint_str)
+                                                                        .margin(Margin::symmetric(
+                                                                            4.0,
+                                                                            6.0,
+                                                                        ))
+                                                                        .desired_width(
+                                                                            (input_w - 18.0)
+                                                                                .max(24.0),
+                                                                        ),
+                                                                    )
+                                                                })
+                                                                .inner
+                                                        },
+                                                    )
+                                                    .inner
+                                                }
                                             }).inner;
                                             if resp.changed()
                                                 && !self.input_message.trim().is_empty()
@@ -10147,6 +10231,14 @@ impl ZaloGuiApp {
                             pal,
                         );
                     }
+                    self.render_sticker_picker_popover(
+                        ctx,
+                        composer_frame.response.rect,
+                        sticker_btn_rect,
+                        &thread_id,
+                        is_group,
+                        pal,
+                    );
                     if let Some(ref link_meta) = composer_link_preview {
                         if mention_candidates.is_empty()
                             && contextual_stickers.is_empty()
