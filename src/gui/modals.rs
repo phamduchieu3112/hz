@@ -2508,6 +2508,64 @@ impl ZaloGuiApp {
             self.phone_modal_open = false;
         }
     }
+    /// Apply a background Settings picker result to the active session.
+    ///
+    /// Callers must verify `(uin, account_epoch)` via `matches_account_activation` before
+    /// invoking this method because migration branches write into `self.user_uin`'s store.
+    pub(super) fn apply_settings_pick(&mut self, purpose: PickPurpose, pick: FolderPick) {
+        let dir_path = match pick {
+            FolderPick::Picked(p) => p,
+            FolderPick::LaunchFailed(e) => {
+                self.show_toast(format!("⚠️ {e}"));
+                return;
+            }
+            FolderPick::Cancelled => return,
+        };
+        match purpose {
+            PickPurpose::DownloadDir => {
+                self.settings.download_dir = dir_path.display().to_string();
+                self.settings.save();
+                self.show_toast(format!(
+                    "Đã đổi thư mục lưu file: {}",
+                    self.settings.download_dir
+                ));
+            }
+            PickPurpose::StorageRoot => {
+                match crate::storage_manager::relocate_storage_root(&dir_path) {
+                    Ok(()) => {
+                        self.settings.storage_root = dir_path.display().to_string();
+                        self.settings.save();
+                        crate::storage_manager::trigger_scan();
+                        self.show_toast(format!(
+                            "✅ Đã chuyển vị trí lưu trữ sang: {}",
+                            dir_path.display()
+                        ));
+                    }
+                    Err(e) => self.show_toast(format!("⚠️ {e}")),
+                }
+            }
+            PickPurpose::MigrateDir | PickPurpose::MigrateFile => {
+                let db_path = crate::store::db_path_for_account(&self.user_uin);
+                match crate::store::import_history_from_path(&dir_path, &db_path) {
+                    Ok(summary) => {
+                        let t_cnt = summary.threads_imported;
+                        let m_cnt = summary.messages_imported;
+                        crate::store::load_history_into_threads(
+                            &db_path,
+                            &mut self.threads,
+                            crate::store::MessageStore::PRELOAD_MSGS,
+                        );
+                        self.persist_threads_async();
+                        self.show_toast(format!(
+                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
+                        ));
+                    }
+                    Err(e) => self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}")),
+                }
+            }
+        }
+    }
+
     pub(super) fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.settings_modal_open {
             self.app_lock_ui.reset_settings_drafts();
@@ -6066,19 +6124,20 @@ impl ZaloGuiApp {
                 }
             }
         }
-        if pick_dl_dir {
-            match pick_native_folder_dialog_result("Chọn thư mục lưu file tải về") {
-                FolderPick::Picked(dir_path) => {
-                    self.settings.download_dir = dir_path.display().to_string();
-                    self.settings.save();
-                    self.show_toast(format!(
-                        "Đã đổi thư mục lưu file: {}",
-                        self.settings.download_dir
-                    ));
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if pick_dl_dir && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = pick_native_folder_dialog_result("Chọn thư mục lưu file tải về");
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::DownloadDir,
+                    pick,
+                });
+            });
         }
         if open_dl_dir {
             match crate::storage_manager::ensure_user_download_dir(&self.settings.download_dir)
@@ -6088,27 +6147,22 @@ impl ZaloGuiApp {
                 Err(e) => self.show_toast(e),
             }
         }
-        if pick_storage_root {
-            match pick_native_folder_dialog_result(
-                "Chọn vị trí lưu trữ dữ liệu Gia Lô (Media & Bộ nhớ đệm)",
-            ) {
-                FolderPick::Picked(dir_path) => {
-                    match crate::storage_manager::relocate_storage_root(&dir_path) {
-                        Ok(()) => {
-                            self.settings.storage_root = dir_path.display().to_string();
-                            self.settings.save();
-                            crate::storage_manager::trigger_scan();
-                            self.show_toast(format!(
-                                "✅ Đã chuyển vị trí lưu trữ sang: {}",
-                                dir_path.display()
-                            ));
-                        }
-                        Err(e) => self.show_toast(format!("⚠️ {e}")),
-                    }
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if pick_storage_root && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = pick_native_folder_dialog_result(
+                    "Chọn vị trí lưu trữ dữ liệu Gia Lô (Media & Bộ nhớ đệm)",
+                );
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::StorageRoot,
+                    pick,
+                });
+            });
         }
         if clear_cache_now {
             let freed = crate::storage_manager::clear_all_caches();
@@ -6122,57 +6176,39 @@ impl ZaloGuiApp {
             crate::storage_manager::open_in_file_manager(&dir);
         }
 
-        if pick_migrate_file {
-            if let Some(src_path) = super::attachments::pick_single_file() {
-                let db_path = crate::store::db_path_for_account(&self.user_uin);
-                match crate::store::import_history_from_path(&src_path, &db_path) {
-                    Ok(summary) => {
-                        let t_cnt = summary.threads_imported;
-                        let m_cnt = summary.messages_imported;
-                        crate::store::load_history_into_threads(
-                            &db_path,
-                            &mut self.threads,
-                            crate::store::MessageStore::PRELOAD_MSGS,
-                        );
-                        self.persist_threads_async();
-                        self.show_toast(format!(
-                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                        ));
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                    }
-                }
-            }
+        if pick_migrate_file && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = match super::attachments::pick_single_file() {
+                    Some(p) => FolderPick::Picked(p),
+                    None => FolderPick::Cancelled,
+                };
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::MigrateFile,
+                    pick,
+                });
+            });
         }
 
-        if pick_migrate_dir {
-            match pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập")
-            {
-                FolderPick::Picked(src_dir) => {
-                    let db_path = crate::store::db_path_for_account(&self.user_uin);
-                    match crate::store::import_history_from_path(&src_dir, &db_path) {
-                        Ok(summary) => {
-                            let t_cnt = summary.threads_imported;
-                            let m_cnt = summary.messages_imported;
-                            crate::store::load_history_into_threads(
-                                &db_path,
-                                &mut self.threads,
-                                crate::store::MessageStore::PRELOAD_MSGS,
-                            );
-                            self.persist_threads_async();
-                            self.show_toast(format!(
-                                "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                            ));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                        }
-                    }
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+        if pick_migrate_dir && !self.settings_pick_in_flight {
+            self.settings_pick_in_flight = true;
+            let tx = GuiTx::new(self.event_tx.clone(), ctx.clone());
+            let uin = self.user_uin.clone();
+            let epoch = crate::account_manager::account_epoch();
+            std::thread::spawn(move || {
+                let pick = pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập");
+                let _ = tx.send(GuiEvent::SettingsPathPicked {
+                    uin,
+                    epoch,
+                    purpose: PickPurpose::MigrateDir,
+                    pick,
+                });
+            });
         }
         if export_theme_tpl {
             match ThemePalette::export_template("theme.json") {

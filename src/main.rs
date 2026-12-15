@@ -2,7 +2,6 @@
 //!
 //! Protocol reimplemented from Zalo PC 26.10.11.
 
-#![allow(dead_code)]
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -354,7 +353,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
         }
     }
 
-    // Attempt to restore persistent session from disk
     let session_restored = if !force_logout {
         if s.load_from_file("session.json").is_ok() {
             if let Some(li) = &s.login {
@@ -378,7 +376,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
         false
     };
 
-    // `--agent --thread <id>`: per-thread autonomous loop (dry-run unless --agent-send).
     if agent_mode {
         let Some(tid) = thread_arg.clone() else {
             anyhow::bail!("--agent yêu cầu --thread <id>");
@@ -387,7 +384,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
         return run_async(agent::run_agent_loop(s, db, tid, agent_poll, agent_send));
     }
 
-    // `--tg-bridge --tg-map "<tg_chat>[/topic]:<zalo_tid>[,...]" [--tg-owner ID] [--dry-run]`.
     if tg_bridge {
         let map = tg_bridge::parse_topic_map(&tg_map);
         if map.is_empty() {
@@ -405,8 +401,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
             tg_media,
         ));
     }
-    // If `--mcp` is requested, run the Model Context Protocol JSON-RPC 2.0 server over stdio (#35).
-    // `--thread <id>` locks thread-scoped tools to one thread (per-thread agent session).
     let cli_uin = s
         .login
         .as_ref()
@@ -425,8 +419,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
     let launch_gui =
         force_gui || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
-    // If `--api-port <PORT>` is set without `--gui`/`--tui`, run headless REST + MCP server if `--api-only` is passed;
-    // otherwise spawn the REST server inside the worker (GUI) or TUI async runtime (#35).
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
@@ -439,9 +431,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
         }
     }
 
-    // If `--gui` is specified (or default when not `--tui` / `--qr` / `--phone`):
-    // Open the native GUI window IMMEDIATELY without blocking on network requests!
-    // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa {APP_NAME} (egui)…");
         #[cfg(target_os = "windows")]
@@ -509,7 +498,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
                 let _ = api_mcp::run_local_http_server(shared, port, api_db).await;
             });
         }
-        // 1. Initial server info check for TUI mode (skipped offline).
         if !offline_mode {
             if let Ok(resp) = login::get_server_info(&s).await {
                 if let Some(d) = resp.get("data") {
@@ -524,7 +512,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
             }
         }
 
-        // Otherwise, run in TUI mode:
         println!("🖥️ Khởi chạy chế độ dòng lệnh TUI…");
 
         // Validate the stored session, but never destroy it for anything but a server
@@ -563,7 +550,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
             }
         }
 
-        // Login via QR or credentials if not already restored
         let mut logged_in_now = false;
         if offline_mode && !session_restored {
             println!("📴 Chế độ offline: chạy với dữ liệu cục bộ, không kết nối máy chủ.");
@@ -616,7 +602,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
             server_ok = true;
         }
 
-        // Fetch initial threads and hydrate with local SQLite history
         let mut initial_threads = chat::load_threads_cache();
         let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
         let tui_db = store::db_path_for_account(tui_uin);

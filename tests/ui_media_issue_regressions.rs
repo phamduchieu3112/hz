@@ -216,3 +216,18 @@ fn issue217_and_245_bounded_pipe_command_avoids_deadlock_and_kills_stalled_child
         started.elapsed()
     );
 }
+
+#[test]
+fn sanitize_message_markers_keeps_line_breaks_and_rewrites_markers() {
+    let pasted = "Dòng 1\nDòng 2\n\nĐoạn mới\r\n  thụt lề";
+    assert_eq!(
+        zalo_rust::gui::sanitize_message_markers(pasted),
+        "Dòng 1\nDòng 2\n\nĐoạn mới\r\n  thụt lề"
+    );
+
+    let raw = "  [Hình ảnh]\nxem #ami_01ab nhé\n[^12^]\t[Tập tin]  ";
+    assert_eq!(
+        zalo_rust::gui::sanitize_message_markers(raw),
+        "Hình ảnh\nxem Nhãn dán nhé\nNhãn dán\tTập tin"
+    );
+}

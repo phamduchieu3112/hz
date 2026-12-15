@@ -338,7 +338,6 @@ mod wasm_impl {
     /// Host-side JS value. Only the shapes the glue touches are modeled;
     /// everything exotic collapses to [`JsVal::Dummy`] (a shared plain object).
     #[derive(Debug, Clone, Default)]
-    #[allow(dead_code)] // Bool/Dummy payloads giữ shape enum cho glue sau này.
     enum JsVal {
         #[default]
         Undefined,
@@ -1329,6 +1328,7 @@ mod wasm_impl {
                     let owned: JsVal = store.data_mut().take(idx);
                     Ok(match owned {
                         JsVal::Str(s) => s,
+                        JsVal::Bool(b) => b.to_string(),
                         JsVal::Num(n) => n.to_string(),
                         _ => String::new(),
                     })
@@ -1398,6 +1398,7 @@ mod wasm_impl {
                 let owned: JsVal = store.data_mut().take(idx);
                 Ok(match owned {
                     JsVal::Str(s) => s,
+                    JsVal::Bool(b) => b.to_string(),
                     JsVal::Num(n) => n.to_string(),
                     _ => String::new(),
                 })

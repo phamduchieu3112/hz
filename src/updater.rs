@@ -893,7 +893,6 @@ pub fn parse_github_release_for_install_mode(
                 best_url = Some(dl.to_string());
                 best_name = Some(name.to_string());
                 best_size = sz;
-                // Extract SHA-256 from `latest.json` (`sha256`) or GitHub API asset (`digest: "sha256:..."`)
                 best_sha256 = a
                     .get("sha256")
                     .and_then(|v| v.as_str())

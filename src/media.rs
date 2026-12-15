@@ -537,7 +537,9 @@ fn enumerate_ffmpeg_cameras() -> Vec<String> {
                     }
                 }
             }
-            return cams;
+            cams
+        } else {
+            Vec::new()
         }
     }
     #[cfg(target_os = "macos")]
@@ -577,7 +579,7 @@ fn enumerate_ffmpeg_cameras() -> Vec<String> {
                 return cams;
             }
         }
-        return vec!["0".to_string()];
+        vec!["0".to_string()]
     }
     #[cfg(target_os = "linux")]
     {
@@ -588,10 +590,12 @@ fn enumerate_ffmpeg_cameras() -> Vec<String> {
                 cams.push(dev);
             }
         }
-        return cams;
+        cams
     }
-    #[allow(unreachable_code)]
-    Vec::new()
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
 }
 
 pub struct MediaHandle {

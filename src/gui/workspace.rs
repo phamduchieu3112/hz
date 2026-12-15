@@ -2994,7 +2994,6 @@ impl ZaloGuiApp {
                         let needs_history = crate::history_sync::should_auto_hydrate_thread(
                             switched_thread,
                             current_len,
-                            crate::store::MessageStore::PRELOAD_MSGS,
                             self.hydrated_threads.contains(&tid)
                                 || self.hydrating_threads.contains(&tid),
                             self.history_reached_start.contains(&tid),
@@ -7495,7 +7494,6 @@ impl ZaloGuiApp {
                                     || "nhom".contains(&q_fold)
                                 {
                                     mention_candidates.push(MentionCandidate {
-                                        id: "-1".to_string(),
                                         name: "All".to_string(),
                                         avatar: None,
                                         role: "Nhac ca nhom (@All)".to_string(),
@@ -7510,7 +7508,6 @@ impl ZaloGuiApp {
                                         }
                                         if q_trim.is_empty() {
                                             mention_candidates.push(MentionCandidate {
-                                                id: m.id.clone(),
                                                 name: m.name.clone(),
                                                 avatar: m.avatar.clone(),
                                                 role: m.role.clone(),
@@ -7522,7 +7519,6 @@ impl ZaloGuiApp {
                                                 || m_fold.contains(&q_fold)
                                             {
                                                 mention_candidates.push(MentionCandidate {
-                                                    id: m.id.clone(),
                                                     name: m.name.clone(),
                                                     avatar: m.avatar.clone(),
                                                     role: m.role.clone(),
@@ -7547,7 +7543,6 @@ impl ZaloGuiApp {
                                         || p_fold.contains(&q_fold)
                                     {
                                         mention_candidates.push(MentionCandidate {
-                                            id: thread_id.clone(),
                                             name: p_name,
                                             avatar: thread_avatar.clone(),
                                             role: "Ban be".to_string(),
@@ -8222,18 +8217,6 @@ impl ZaloGuiApp {
                                         }
                                     }
                                     self.replying_to = Some(m);
-                                    self.composer_focus_pending = true;
-                                }
-                                BubbleAction::Mention(name) => {
-                                    let tag = format!("@{} ", name);
-                                    if !self.input_message.contains(&tag) {
-                                        if !self.input_message.is_empty()
-                                            && !self.input_message.ends_with(' ')
-                                        {
-                                            self.input_message.push(' ');
-                                        }
-                                        self.input_message.push_str(&tag);
-                                    }
                                     self.composer_focus_pending = true;
                                 }
                                 BubbleAction::JumpToQuoted(reference) => {
@@ -11265,8 +11248,6 @@ fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir:
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
-    #[allow(dead_code)]
-    pub id: String,
     pub name: String,
     pub avatar: Option<String>,
     pub role: String,
