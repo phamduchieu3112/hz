@@ -1,8 +1,8 @@
 use super::*;
 
 mod photo_album;
-pub(super) use photo_album::{prepare_album_jump, take_album_jump_tile};
 use photo_album::{album_rendered_width, render_photo_album_grid, AlbumRenderCtx};
+pub(super) use photo_album::{prepare_album_jump, take_album_jump_tile};
 
 // Chat Bubble & Sticker Widget Rendering
 
@@ -3628,7 +3628,9 @@ pub fn render_oa_card_for_test(
     };
     let raw_avail_w = (ui.available_width() - 8.0).max(0.0);
     let avail_w = raw_avail_w.max(140.0_f32.min(raw_avail_w));
-    let max_bubble_width = (avail_w * 0.72).clamp(140.0_f32.min(avail_w), 520.0).min(avail_w);
+    let max_bubble_width = (avail_w * 0.72)
+        .clamp(140.0_f32.min(avail_w), 520.0)
+        .min(avail_w);
     let max_text_width = (max_bubble_width - 24.0).max(0.0);
     let card_width = compute_oa_card_width(
         max_text_width,
@@ -3847,14 +3849,8 @@ fn render_oa_rich_card(
                             copy_banner = true;
                             ui.close_menu();
                         }
-                        if context_menu_item(
-                            ui,
-                            Some(lucide::PRINTER),
-                            "In ảnh…",
-                            &menu_pal,
-                            false,
-                        )
-                        .clicked()
+                        if context_menu_item(ui, Some(lucide::PRINTER), "In ảnh…", &menu_pal, false)
+                            .clicked()
                         {
                             print_banner = true;
                             ui.close_menu();
@@ -5334,11 +5330,8 @@ fn render_voice_card(
         let c = play_resp.rect.center();
         if is_loading {
             let phase = ui.input(|i| i.time as f32) * 5.0;
-            ui.painter().circle_stroke(
-                c,
-                8.0,
-                Stroke::new(2.0_f32, Color32::from_white_alpha(95)),
-            );
+            ui.painter()
+                .circle_stroke(c, 8.0, Stroke::new(2.0_f32, Color32::from_white_alpha(95)));
             let dot = Pos2::new(c.x + phase.cos() * 8.0, c.y + phase.sin() * 8.0);
             ui.painter().circle_filled(dot, 2.5, pal.primary_fg);
         } else if is_playing {
@@ -5406,8 +5399,8 @@ fn render_voice_card(
             }
             if is_active && wave_resp.clicked() {
                 if let Some(pos) = wave_resp.interact_pointer_pos() {
-                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0))
-                        .clamp(0.0, 1.0);
+                    let frac =
+                        ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)).clamp(0.0, 1.0);
                     action = Some(BubbleAction::SeekVoice {
                         msg_id: msg.id.clone(),
                         fraction: frac,
@@ -5802,7 +5795,11 @@ fn parse_duration_from_title(title: &str) -> Option<u64> {
     let b = parts.next()?.trim().parse::<u64>().ok()?;
     if let Some(c_str) = parts.next() {
         let c = c_str.trim().parse::<u64>().ok()?;
-        Some(a.saturating_mul(3600).saturating_add(b.saturating_mul(60)).saturating_add(c))
+        Some(
+            a.saturating_mul(3600)
+                .saturating_add(b.saturating_mul(60))
+                .saturating_add(c),
+        )
     } else {
         Some(a.saturating_mul(60).saturating_add(b))
     }
@@ -6622,8 +6619,10 @@ pub(super) fn render_chat_bubble(
                         .max(measure(&dom, 12.6))
                         + 8.0
                 };
-                let is_voice_card =
-                    matches!(att_kind, Some(AttachmentKind::Voice | AttachmentKind::Audio));
+                let is_voice_card = matches!(
+                    att_kind,
+                    Some(AttachmentKind::Voice | AttachmentKind::Audio)
+                );
                 let max_w = if is_voice_card {
                     max_text_width.min(252.0)
                 } else if is_file_card {

@@ -23,7 +23,10 @@ static DESKTOP_ENTRY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// touches disk.
 #[cfg(target_os = "linux")]
 pub fn desktop_entry() -> &'static str {
-    DESKTOP_ENTRY.get().map(String::as_str).unwrap_or(FALLBACK_ID)
+    DESKTOP_ENTRY
+        .get()
+        .map(String::as_str)
+        .unwrap_or(FALLBACK_ID)
 }
 
 /// Id used when no desktop file matches the running application.
@@ -335,17 +338,9 @@ pub(crate) fn compact_text(raw: &str, max_chars: usize) -> String {
 }
 
 /// Escape for embedding inside a double-quoted AppleScript string literal.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 pub(crate) fn escape_osascript(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Legacy single-quote escaper, kept for unit-test compatibility.
-/// The Windows notifier no longer interpolates text into PowerShell code
-/// (see `dispatch`); it passes title/body via environment variables instead.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn escape_powershell_single(s: &str) -> String {
-    s.replace('\'', "''")
 }
 
 /// One banner handed to the notifier thread.
@@ -869,8 +864,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>, 
         // even doubled `''` escaping is fragile against smart-quote/encoding
         // edge cases (`’; Start-Process calc; ’x`). The script below contains
         // no interpolated text; it reads the literal values from the environment.
-        let ps_script =
-            "Add-Type -AssemblyName System.Windows.Forms; \
+        let ps_script = "Add-Type -AssemblyName System.Windows.Forms; \
              $n = New-Object System.Windows.Forms.NotifyIcon; \
              $n.Icon = [System.Drawing.SystemIcons]::Information; \
              $n.BalloonTipTitle = $env:HZ_NOTIFY_TITLE; \
@@ -909,10 +903,7 @@ pub const DEFAULT_CHAT_ICON: &str = "hz";
 
 /// AppImage-bundled PNG paths under `$APPDIR` (see CI AppDir layout).
 #[cfg(target_os = "linux")]
-const APPIMAGE_ICON_RELS: &[&str] = &[
-    "usr/share/icons/hicolor/256x256/apps/hz.png",
-    "hz.png",
-];
+const APPIMAGE_ICON_RELS: &[&str] = &["usr/share/icons/hicolor/256x256/apps/hz.png", "hz.png"];
 
 /// Prefer a real file under an AppImage mount; otherwise the theme name.
 ///

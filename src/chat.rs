@@ -1034,7 +1034,9 @@ impl Thread {
                         .last_sender
                         .bytes()
                         .all(|b| b.is_ascii_digit())
-                    && !crate::sync_proto::is_opaque_global_sender_id(&self.presentation.last_sender);
+                    && !crate::sync_proto::is_opaque_global_sender_id(
+                        &self.presentation.last_sender,
+                    );
                 let keep_resolved = message.id == self.presentation.last_message_id
                     && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
                     && sender_id == self.presentation.last_sender_id
@@ -1043,11 +1045,12 @@ impl Thread {
                 self.presentation.last_message_ts = message.ts;
                 self.presentation.last_message_id = message.id.clone();
                 if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
-                    self.presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
-                        sender_id.clone()
-                    } else {
-                        message.sender.clone()
-                    };
+                    self.presentation.last_sender =
+                        if is_placeholder_msg_sender && !sender_id.is_empty() {
+                            sender_id.clone()
+                        } else {
+                            message.sender.clone()
+                        };
                 }
                 self.presentation.last_sender_id = sender_id;
                 self.presentation.last_outgoing = message.is_outgoing;
@@ -4197,15 +4200,20 @@ pub async fn send_voice_message(
 
     let data_node = send_resp.get("data").unwrap_or(&send_resp);
     let direct_msg_id = pick_str(data_node, &["msgId"]).filter(|id| !id.is_empty() && id != "0");
-    let mut amr_url = pick_str(data_node, &["5", "amr", "voiceUrl", "fileUrl", "url", "href"])
-        .unwrap_or_default();
+    let mut amr_url = pick_str(
+        data_node,
+        &["5", "amr", "voiceUrl", "fileUrl", "url", "href"],
+    )
+    .unwrap_or_default();
     let mut aac_url = pick_str(data_node, &["6", "aac", "m4a", "m4aUrl"]).unwrap_or_default();
 
     if amr_url.is_empty()
         && aac_url.is_empty()
         && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
     {
-        let fid = pick_str(data_node, &["fileId"]).filter(|id| id != "-1").unwrap_or_default();
+        let fid = pick_str(data_node, &["fileId"])
+            .filter(|id| id != "-1")
+            .unwrap_or_default();
         if !fid.is_empty() {
             if let Some(done) = wait_for_async_upload_done(&fid, VOICE_DONE_TIMEOUT).await {
                 amr_url = done.primary_url;
@@ -4219,7 +4227,9 @@ pub async fn send_voice_message(
             } else {
                 crate::logger::log_error(
                     "chat::send_voice",
-                    &format!("no voice_aac_success event for fileId {fid} within {VOICE_DONE_TIMEOUT:?}"),
+                    &format!(
+                        "no voice_aac_success event for fileId {fid} within {VOICE_DONE_TIMEOUT:?}"
+                    ),
                 );
             }
         }
@@ -4329,7 +4339,16 @@ pub fn parse_voice_send_response(
     let file_url = pick_str(
         data_node,
         &[
-            "6", "aac", "m4a", "m4aUrl", "5", "amr", "voiceUrl", "fileUrl", "url", "normalUrl",
+            "6",
+            "aac",
+            "m4a",
+            "m4aUrl",
+            "5",
+            "amr",
+            "voiceUrl",
+            "fileUrl",
+            "url",
+            "normalUrl",
             "href",
         ],
     )
@@ -10595,7 +10614,7 @@ pub(crate) fn parse_chat_message_for_account(
     // Voice: giữ params (duration/waveform/m4a) vào history_source để bubble
     // thoại hiển thị duration + waveform + nút chuyển thành chữ.
     let history_source = if is_voice_msg {
-        raw_content_val.and_then(|rv| {
+        raw_content_val.map(|rv| {
             if let Some(params_val) = rv.get("params") {
                 let parsed = match params_val {
                     Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok(),
@@ -10615,10 +10634,10 @@ pub(crate) fn parse_chat_message_for_account(
                             }
                         }
                     }
-                    return Some(params);
+                    return params;
                 }
             }
-            Some(rv.clone())
+            rv.clone()
         })
     } else {
         None
@@ -12992,11 +13011,7 @@ pub fn seen_receipt_target_for_thread(
             && m.id.bytes().all(|b| b.is_ascii_digit())
     })?;
     let gmi = value_as_id_string(msg.wire_ref.server_id.as_ref());
-    let gmi = if gmi.is_empty() {
-        msg.id.clone()
-    } else {
-        gmi
-    };
+    let gmi = if gmi.is_empty() { msg.id.clone() } else { gmi };
     let cmi_wire = value_as_id_string(msg.wire_ref.client_id.as_ref());
     let cmi = if cmi_wire.is_empty() {
         gmi.clone()
@@ -13021,8 +13036,7 @@ pub fn seen_receipt_target_for_thread(
         } else {
             di_norm
         }
-    } else if di_norm.is_empty() || di_norm == si || (!self_uin.is_empty() && di_norm == self_uin)
-    {
+    } else if di_norm.is_empty() || di_norm == si || (!self_uin.is_empty() && di_norm == self_uin) {
         "0".to_string()
     } else {
         di_norm
@@ -16148,7 +16162,10 @@ mod voice_parse_tests {
         assert_eq!(parsed2.kind, crate::message_model::MessageKind::Voice);
         assert_eq!(parsed2.text, "[Tin nhắn thoại]");
         assert_eq!(parsed2.link_src.as_deref(), Some("Thoại Zalo"));
-        assert_eq!(parsed2.link_title.as_deref(), Some("Tin nhắn thoại (00:03)"));
+        assert_eq!(
+            parsed2.link_title.as_deref(),
+            Some("Tin nhắn thoại (00:03)")
+        );
         assert_eq!(
             parsed2.link_url.as_deref(),
             Some("https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac")

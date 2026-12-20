@@ -19,10 +19,8 @@ pub fn render_chat_stream_frame(
     render_rows: impl FnOnce(&mut eframe::egui::Ui),
 ) -> (Rect, f32, eframe::egui::scroll_area::ScrollAreaOutput<f32>) {
     let chat_host_w = opts.central_rect.width().max(1.0);
-    let (chat_host_rect, _) = ui.allocate_exact_size(
-        Vec2::new(chat_host_w, opts.msg_area_height),
-        Sense::hover(),
-    );
+    let (chat_host_rect, _) =
+        ui.allocate_exact_size(Vec2::new(chat_host_w, opts.msg_area_height), Sense::hover());
     let mut chat_host_ui = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("chat_scroll_host", opts.thread_id))
@@ -36,9 +34,7 @@ pub fn render_chat_stream_frame(
         .max_width(chat_host_w)
         .max_height(opts.msg_area_height)
         .auto_shrink([false, false])
-        .scroll_bar_visibility(
-            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-        )
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .animated(!opts.force_snap)
         .stick_to_bottom(!opts.jump_active)
         .show(&mut chat_host_ui, |ui| {
@@ -918,8 +914,7 @@ impl ZaloGuiApp {
                         .as_ref()
                         .filter(|u| u.has_update)
                         .map(|u| u.latest_version.as_str());
-                    let set_tip =
-                        lang.nav_settings_tooltip(env!("CARGO_PKG_VERSION"), update_ver);
+                    let set_tip = lang.nav_settings_tooltip(env!("CARGO_PKG_VERSION"), update_ver);
                     if set_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(set_tip)
@@ -11523,8 +11518,6 @@ fn render_quote_target(
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
 }
-
-
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {

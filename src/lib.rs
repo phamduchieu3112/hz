@@ -38,11 +38,6 @@ pub mod session;
 pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
-/// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
-pub mod window_activate;
-/// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
-#[cfg(target_os = "linux")]
-pub mod x11_io_error;
 pub mod socket;
 pub mod storage_manager;
 pub mod store;
@@ -56,6 +51,11 @@ pub mod tui;
 pub mod ui;
 pub mod unread;
 pub mod voip_log;
+/// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
+pub mod window_activate;
+/// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
+#[cfg(target_os = "linux")]
+pub mod x11_io_error;
 pub mod zproto_host;
 
 /// Local HTTP REST API, MCP JSON-RPC 2.0 server, and auto-reply rules (#35).

@@ -396,7 +396,7 @@ fn write_macos_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
         .unwrap_or(0);
     let seq = CLIP_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "ctdozlite_clip_copy_{}_{now_ms}_{seq}.png",
+        "hz_clip_copy_{}_{now_ms}_{seq}.png",
         std::process::id()
     ));
     std::fs::write(&tmp, png_bytes)
@@ -913,10 +913,7 @@ pub(super) mod win {
     }
 
     /// Place both `CF_DIB` (`8`) and registered `"PNG"` formats onto the Windows clipboard.
-    pub(super) fn write_clipboard_image(
-        png_bytes: &[u8],
-        dib_bytes: &[u8],
-    ) -> Result<(), String> {
+    pub(super) fn write_clipboard_image(png_bytes: &[u8], dib_bytes: &[u8]) -> Result<(), String> {
         const CF_DIB: u32 = 8;
         if png_bytes.is_empty() || dib_bytes.is_empty() {
             return Err("Dữ liệu ảnh bộ nhớ tạm trống".to_string());

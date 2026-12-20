@@ -250,9 +250,8 @@ mod wayland_activate {
         }
         // SAFETY: pointers from a live eframe Wayland window (UI-cached). Guest
         // backend must not disconnect the display or destroy the surface.
-        let backend = unsafe {
-            wayland_backend::client::Backend::from_foreign_display(display as *mut _)
-        };
+        let backend =
+            unsafe { wayland_backend::client::Backend::from_foreign_display(display as *mut _) };
         let connection = Connection::from_backend(backend);
         let Ok(surface_id) = (unsafe {
             wayland_backend::client::ObjectId::from_ptr(

@@ -4700,9 +4700,11 @@ impl MessageStore {
         let tx = self.conn.unchecked_transaction()?;
         let mut affected = std::collections::BTreeSet::new();
         {
-            let mut q_gid_threads =
-                tx.prepare("SELECT DISTINCT thread_id FROM messages WHERE sender_id = ?1 OR sender_name = ?1")?;
-            let mut u_sid = tx.prepare("UPDATE messages SET sender_id = ?2 WHERE sender_id = ?1")?;
+            let mut q_gid_threads = tx.prepare(
+                "SELECT DISTINCT thread_id FROM messages WHERE sender_id = ?1 OR sender_name = ?1",
+            )?;
+            let mut u_sid =
+                tx.prepare("UPDATE messages SET sender_id = ?2 WHERE sender_id = ?1")?;
             let mut u_clear_gid_name =
                 tx.prepare("UPDATE messages SET sender_name = '' WHERE sender_name = ?1")?;
             for (gid, uid) in gid_to_uid {
@@ -4730,7 +4732,8 @@ impl MessageStore {
                  FROM messages
                  WHERE sender_id = ?1 AND COALESCE(is_outgoing, 0) = 0",
             )?;
-            let mut u_name = tx.prepare("UPDATE messages SET sender_name = ?2 WHERE msg_id = ?1")?;
+            let mut u_name =
+                tx.prepare("UPDATE messages SET sender_name = ?2 WHERE msg_id = ?1")?;
             for (uid, name) in uid_to_name {
                 let u_t = uid.trim();
                 let n_t = name.trim();
@@ -6044,9 +6047,7 @@ mod voice_store_tests {
             is_outgoing: false,
             ts: 1_797_357_845_000,
             kind: crate::message_model::MessageKind::Voice,
-            link_url: Some(
-                "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/sample.aac".into(),
-            ),
+            link_url: Some("https://f2-voice-aac-dl.zdn.vn/3910832277430553325/sample.aac".into()),
             link_title: Some("Tin nhắn thoại".into()),
             link_src: Some("Thoại Zalo".into()),
             history_source: Some(serde_json::json!({ "duration": 6000 })),

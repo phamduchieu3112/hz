@@ -32,7 +32,7 @@ static SYSTEM_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn encode(value: Option<bool>) -> i8 {
     match value {
         Some(true) => 1,
@@ -50,7 +50,7 @@ fn decode(raw: i8) -> Option<bool> {
 }
 
 /// Store a freshly detected preference, reporting whether it actually changed.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn store(value: Option<bool>) -> bool {
     let next = encode(value);
     CACHED_DARK.swap(next, Ordering::Relaxed) != next
@@ -86,7 +86,7 @@ pub fn set_change_callback(callback: Box<dyn Fn() + Send + Sync>) {
 
 /// Copy the callback `Arc` out and drop the guard before invoking it: the
 /// callback takes egui's own locks, so holding ours across it invites a deadlock.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn notify_change() {
     let callback = ON_CHANGE
         .lock()

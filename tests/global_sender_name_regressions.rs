@@ -5,8 +5,8 @@ use zalo_rust::gui::is_displayable_sender_name;
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
 use zalo_rust::sync_proto::{
     collect_unresolved_sync2_message_global_ids, is_opaque_global_sender_id,
-    sync2_message_to_stored_message_with_names, Sync2Mention, Sync2MessageChunk, Sync2MessageRecord,
-    Sync2MetaData, Sync2PartitionRecord, Sync2Quote, ZNoiseIdMap,
+    sync2_message_to_stored_message_with_names, Sync2Mention, Sync2MessageChunk,
+    Sync2MessageRecord, Sync2MetaData, Sync2PartitionRecord, Sync2Quote, ZNoiseIdMap,
 };
 
 fn temp_db(tag: &str) -> std::path::PathBuf {
@@ -23,9 +23,15 @@ fn temp_db(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn opaque_global_sender_id_and_displayable_name_predicates_avoid_false_positives() {
-    assert!(is_opaque_global_sender_id("CVGOP0NRICKC3UFMKRPPRH0123456789"));
-    assert!(is_opaque_global_sender_id("SI3CK9AF63A7AJAI2BO5GLABA8IAQQ80"));
-    assert!(is_opaque_global_sender_id("gCVGOP0NRICKC3UFMKRPPRH0123456789"));
+    assert!(is_opaque_global_sender_id(
+        "CVGOP0NRICKC3UFMKRPPRH0123456789"
+    ));
+    assert!(is_opaque_global_sender_id(
+        "SI3CK9AF63A7AJAI2BO5GLABA8IAQQ80"
+    ));
+    assert!(is_opaque_global_sender_id(
+        "gCVGOP0NRICKC3UFMKRPPRH0123456789"
+    ));
 
     // Must not misclassify real names, all-letter uppercase tags, short strings, or pure numeric UIDs.
     assert!(!is_opaque_global_sender_id("Nguyễn Văn A"));
@@ -34,7 +40,9 @@ fn opaque_global_sender_id_and_displayable_name_predicates_avoid_false_positives
     assert!(!is_opaque_global_sender_id("8412345678901234567890"));
     assert!(!is_opaque_global_sender_id("CVGOP0NR12"));
 
-    assert!(!is_displayable_sender_name("CVGOP0NRICKC3UFMKRPPRH0123456789"));
+    assert!(!is_displayable_sender_name(
+        "CVGOP0NRICKC3UFMKRPPRH0123456789"
+    ));
     assert!(!is_displayable_sender_name("841234567890"));
     assert!(!is_displayable_sender_name("0"));
     assert!(!is_displayable_sender_name("Hội thoại CVGOP0NR"));
@@ -209,7 +217,10 @@ fn message_store_repairs_poisoned_global_sender_rows_and_hydrates_sidebar_uid() 
         .repair_global_sender_identities(&gid_to_uid, &uid_to_name)
         .unwrap();
     assert_eq!(affected, vec![tid.clone()]);
-    assert!(store.collect_unresolved_global_sender_ids().unwrap().is_empty());
+    assert!(store
+        .collect_unresolved_global_sender_ids()
+        .unwrap()
+        .is_empty());
 
     let mut threads = vec![Thread {
         id: tid.clone(),

@@ -857,7 +857,13 @@ extern "system" fn win32_unhandled_exception_filter(info: *const Win32ExceptionP
                 );
                 if handle != INVALID_HANDLE_VALUE {
                     let mut written = 0u32;
-                    let _ = WriteFile(handle, msg.as_ptr(), len_u32, &mut written, std::ptr::null_mut());
+                    let _ = WriteFile(
+                        handle,
+                        msg.as_ptr(),
+                        len_u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
                     let _ = CloseHandle(handle);
                 }
             }
@@ -871,7 +877,9 @@ fn install_win32_crash_filter(crash_log_path: &std::path::Path) {
     type ExceptionFilter = Option<extern "system" fn(*const Win32ExceptionPointers) -> i32>;
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetUnhandledExceptionFilter(lp_top_level_exception_filter: ExceptionFilter) -> ExceptionFilter;
+        fn SetUnhandledExceptionFilter(
+            lp_top_level_exception_filter: ExceptionFilter,
+        ) -> ExceptionFilter;
     }
 
     let _ = WIN32_CRASH_LOG_PATH_UTF16.set(encode_utf16_nul(crash_log_path));

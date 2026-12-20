@@ -853,7 +853,11 @@ fn render_phone_sync_controls_ui(
         ui.horizontal_wrapped(|ui| {
             if settings_btn_secondary(
                 ui,
-                format!("{} {}", lucide::REFRESH, lang.pick("Gửi lại yêu cầu", "Resend request")),
+                format!(
+                    "{} {}",
+                    lucide::REFRESH,
+                    lang.pick("Gửi lại yêu cầu", "Resend request")
+                ),
                 pal,
             )
             .clicked()
@@ -1469,13 +1473,22 @@ impl ZaloGuiApp {
             };
             (s, pal.accent_online)
         } else if history_busy {
-            (lang.pick("Nhóm & Cloud", "Groups & Cloud").to_string(), pal.primary_hover)
+            (
+                lang.pick("Nhóm & Cloud", "Groups & Cloud").to_string(),
+                pal.primary_hover,
+            )
         } else if has_err {
-            (lang.pick("Lỗi gần nhất", "Last error").to_string(), pal.danger_text)
+            (
+                lang.pick("Lỗi gần nhất", "Last error").to_string(),
+                pal.danger_text,
+            )
         } else if has_warn {
             (lang.pick("Cảnh báo", "Warning").to_string(), pal.warning)
         } else {
-            (lang.pick("Sẵn sàng", "Ready").to_string(), pal.text_secondary)
+            (
+                lang.pick("Sẵn sàng", "Ready").to_string(),
+                pal.text_secondary,
+            )
         };
 
         let mut close_popover = false;
@@ -1869,19 +1882,19 @@ impl ZaloGuiApp {
                 let p_text = popup.preview_text.clone();
                 let is_grp = popup.is_group;
                 let unread_cnt = popup.unread_total;
-                let popup_hidden_locked = self
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid_cl)
-                    .is_some_and(|t| {
-                        crate::app_lock::hidden_chat_requires_pin(
-                            self.settings.hidden_chat_pin_enabled,
-                            &self.settings.hidden_chat_pin_salt,
-                            &self.settings.hidden_chat_pin_hash,
-                        ) && (self.settings.hidden_threads.contains(&t.id)
-                            || t.presentation.hidden)
-                            && !self.unlocked_hidden_threads.contains(&t.id)
-                    });
+                let popup_hidden_locked =
+                    self.threads
+                        .iter()
+                        .find(|t| t.id == tid_cl)
+                        .is_some_and(|t| {
+                            crate::app_lock::hidden_chat_requires_pin(
+                                self.settings.hidden_chat_pin_enabled,
+                                &self.settings.hidden_chat_pin_salt,
+                                &self.settings.hidden_chat_pin_hash,
+                            ) && (self.settings.hidden_threads.contains(&t.id)
+                                || t.presentation.hidden)
+                                && !self.unlocked_hidden_threads.contains(&t.id)
+                        });
                 let mask_popup_avatar = mask_avatar || popup_hidden_locked;
                 let popup_avatar_url = crate::gui::resolve_popup_avatar_url(
                     mask_popup_avatar,
@@ -2036,8 +2049,10 @@ impl ZaloGuiApp {
                                             sticker_textures,
                                             loading_stickers,
                                         );
-                                        let dot_pos =
-                                            Pos2::new(av_rect.right() - 4.0, av_rect.bottom() - 4.0);
+                                        let dot_pos = Pos2::new(
+                                            av_rect.right() - 4.0,
+                                            av_rect.bottom() - 4.0,
+                                        );
                                         ui.painter().circle_filled(dot_pos, 5.5, card_bg);
                                         ui.painter().circle_filled(dot_pos, 4.0, pal.accent_online);
                                     }
@@ -12733,8 +12748,8 @@ impl ZaloGuiApp {
             self.image_viewer = None;
             return;
         }
-        let mut open_print_from_shortcut =
-            !viewer.full_url.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
+        let mut open_print_from_shortcut = !viewer.full_url.is_empty()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
         let copy_image_from_shortcut = !viewer.full_url.is_empty()
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::C));

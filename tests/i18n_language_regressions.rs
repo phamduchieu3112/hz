@@ -1,6 +1,6 @@
 //! Regression tests for Issue #261 UI language switching and persistence.
 
-use zalo_rust::gui::{UiLang, roundtrip_settings_language_json};
+use zalo_rust::gui::{roundtrip_settings_language_json, UiLang};
 
 #[test]
 fn language_setting_parses_variants_and_defaults_to_vietnamese() {
@@ -37,48 +37,163 @@ fn english_and_vietnamese_labels_cover_settings_nav_filters_popovers_and_compose
     let en = UiLang::En;
 
     let pairs = [
-        (vi.settings_title(), en.settings_title(), "Cài đặt", "Settings"),
-        (vi.settings_logout(), en.settings_logout(), "Đăng xuất", "Log out"),
-        (vi.settings_tab_general(), en.settings_tab_general(), "Cài đặt chung", "General"),
-        (vi.settings_tab_account(), en.settings_tab_account(), "Tài khoản", "Account"),
-        (vi.settings_header_account(), en.settings_header_account(), "Quản lý tài khoản", "Account Management"),
-        (vi.settings_tab_privacy(), en.settings_tab_privacy(), "Quyền riêng tư", "Privacy"),
-        (vi.settings_tab_appearance(), en.settings_tab_appearance(), "Giao diện", "Appearance"),
-        (vi.settings_tab_notifications(), en.settings_tab_notifications(), "Thông báo", "Notifications"),
-        (vi.settings_tab_messages(), en.settings_tab_messages(), "Tin nhắn", "Messages"),
-        (vi.settings_tab_utilities(), en.settings_tab_utilities(), "Tiện ích", "Utilities"),
-        (vi.settings_tab_sync(), en.settings_tab_sync(), "Đồng bộ tin nhắn", "Message Sync"),
-        (vi.settings_tab_data_storage(), en.settings_tab_data_storage(), "Quản lý dữ liệu", "Data & Storage"),
-        (vi.settings_tab_update(), en.settings_tab_update(), "Cập nhật", "Updates"),
+        (
+            vi.settings_title(),
+            en.settings_title(),
+            "Cài đặt",
+            "Settings",
+        ),
+        (
+            vi.settings_logout(),
+            en.settings_logout(),
+            "Đăng xuất",
+            "Log out",
+        ),
+        (
+            vi.settings_tab_general(),
+            en.settings_tab_general(),
+            "Cài đặt chung",
+            "General",
+        ),
+        (
+            vi.settings_tab_account(),
+            en.settings_tab_account(),
+            "Tài khoản",
+            "Account",
+        ),
+        (
+            vi.settings_header_account(),
+            en.settings_header_account(),
+            "Quản lý tài khoản",
+            "Account Management",
+        ),
+        (
+            vi.settings_tab_privacy(),
+            en.settings_tab_privacy(),
+            "Quyền riêng tư",
+            "Privacy",
+        ),
+        (
+            vi.settings_tab_appearance(),
+            en.settings_tab_appearance(),
+            "Giao diện",
+            "Appearance",
+        ),
+        (
+            vi.settings_tab_notifications(),
+            en.settings_tab_notifications(),
+            "Thông báo",
+            "Notifications",
+        ),
+        (
+            vi.settings_tab_messages(),
+            en.settings_tab_messages(),
+            "Tin nhắn",
+            "Messages",
+        ),
+        (
+            vi.settings_tab_utilities(),
+            en.settings_tab_utilities(),
+            "Tiện ích",
+            "Utilities",
+        ),
+        (
+            vi.settings_tab_sync(),
+            en.settings_tab_sync(),
+            "Đồng bộ tin nhắn",
+            "Message Sync",
+        ),
+        (
+            vi.settings_tab_data_storage(),
+            en.settings_tab_data_storage(),
+            "Quản lý dữ liệu",
+            "Data & Storage",
+        ),
+        (
+            vi.settings_tab_update(),
+            en.settings_tab_update(),
+            "Cập nhật",
+            "Updates",
+        ),
         (vi.nav_messages(), en.nav_messages(), "Tin nhắn", "Messages"),
         (vi.nav_cloud(), en.nav_cloud(), "Cloud của tôi", "My Cloud"),
-        (vi.nav_feed(), en.nav_feed(), "Tường nhà / Nhật ký bạn bè", "Moments & Feed"),
-        (vi.search_conversations_hint(), en.search_conversations_hint(), "Tìm kiếm", "Search"),
+        (
+            vi.nav_feed(),
+            en.nav_feed(),
+            "Tường nhà / Nhật ký bạn bè",
+            "Moments & Feed",
+        ),
+        (
+            vi.search_conversations_hint(),
+            en.search_conversations_hint(),
+            "Tìm kiếm",
+            "Search",
+        ),
         (vi.filter_all(), en.filter_all(), "Tất cả", "All"),
-        (vi.filter_priority(), en.filter_priority(), "Ưu tiên", "Focused"),
+        (
+            vi.filter_priority(),
+            en.filter_priority(),
+            "Ưu tiên",
+            "Focused",
+        ),
         (vi.filter_other(), en.filter_other(), "Khác", "Other"),
         (vi.filter_direct(), en.filter_direct(), "Cá nhân", "Direct"),
         (vi.filter_groups(), en.filter_groups(), "Nhóm", "Groups"),
-        (vi.filter_strangers(), en.filter_strangers(), "Người lạ", "Strangers"),
+        (
+            vi.filter_strangers(),
+            en.filter_strangers(),
+            "Người lạ",
+            "Strangers",
+        ),
         (vi.composer_send(), en.composer_send(), "Gửi", "Send"),
-        (vi.profile_active(), en.profile_active(), "Đang hoạt động", "Active"),
+        (
+            vi.profile_active(),
+            en.profile_active(),
+            "Đang hoạt động",
+            "Active",
+        ),
         (
             vi.profile_signed_in_accounts(),
             en.profile_signed_in_accounts(),
             "Tài khoản đã đăng nhập",
             "Signed-in accounts",
         ),
-        (vi.sync_center_title(), en.sync_center_title(), "Đồng bộ tin nhắn", "Message Sync"),
-        (vi.sync_from_phone_title(), en.sync_from_phone_title(), "Đồng bộ từ điện thoại", "Sync from Phone"),
-        (vi.sync_start_btn(), en.sync_start_btn(), "Bắt đầu đồng bộ", "Start Sync"),
+        (
+            vi.sync_center_title(),
+            en.sync_center_title(),
+            "Đồng bộ tin nhắn",
+            "Message Sync",
+        ),
+        (
+            vi.sync_from_phone_title(),
+            en.sync_from_phone_title(),
+            "Đồng bộ từ điện thoại",
+            "Sync from Phone",
+        ),
+        (
+            vi.sync_start_btn(),
+            en.sync_start_btn(),
+            "Bắt đầu đồng bộ",
+            "Start Sync",
+        ),
         (
             vi.sync_groups_cloud_title(),
             en.sync_groups_cloud_title(),
             "Đồng bộ Nhóm & Cloud của tôi",
             "Sync Groups & My Cloud",
         ),
-        (vi.sync_groups_cloud_btn(), en.sync_groups_cloud_btn(), "Đồng bộ Nhóm & Cloud", "Sync Groups & Cloud"),
-        (vi.sync_refresh_list_btn(), en.sync_refresh_list_btn(), "Làm mới danh sách", "Refresh List"),
+        (
+            vi.sync_groups_cloud_btn(),
+            en.sync_groups_cloud_btn(),
+            "Đồng bộ Nhóm & Cloud",
+            "Sync Groups & Cloud",
+        ),
+        (
+            vi.sync_refresh_list_btn(),
+            en.sync_refresh_list_btn(),
+            "Làm mới danh sách",
+            "Refresh List",
+        ),
         (
             vi.sync_open_settings_btn(),
             en.sync_open_settings_btn(),
@@ -109,14 +224,23 @@ fn english_and_vietnamese_labels_cover_settings_nav_filters_popovers_and_compose
         "Contacts (12 friends · 3 groups)"
     );
 
-    assert_eq!(vi.nav_settings_tooltip("0.1.8", None), "Cài đặt Zalo (v0.1.8)");
-    assert_eq!(en.nav_settings_tooltip("0.1.8", None), "Zalo Settings (v0.1.8)");
+    assert_eq!(
+        vi.nav_settings_tooltip("0.1.8", None),
+        "Cài đặt Zalo (v0.1.8)"
+    );
+    assert_eq!(
+        en.nav_settings_tooltip("0.1.8", None),
+        "Zalo Settings (v0.1.8)"
+    );
     assert_eq!(
         en.nav_settings_tooltip("0.1.8", Some("0.1.9")),
         "Zalo Settings (🚀 Update available: v0.1.9)"
     );
 
-    assert_eq!(vi.composer_placeholder("Alice", false), "Nhắn tin tới Alice…");
+    assert_eq!(
+        vi.composer_placeholder("Alice", false),
+        "Nhắn tin tới Alice…"
+    );
     assert_eq!(en.composer_placeholder("Alice", false), "Message Alice…");
     assert_eq!(
         vi.composer_placeholder("Team", true),

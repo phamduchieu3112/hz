@@ -23,7 +23,10 @@ fn other_opengl_and_wgl_patterns_match_case_insensitively() {
         "Failed to create GL surface",
         "EGUI_GLOW initialization aborted",
     ] {
-        assert!(is_opengl_startup_error(sample), "expected match for {sample}");
+        assert!(
+            is_opengl_startup_error(sample),
+            "expected match for {sample}"
+        );
     }
 }
 
@@ -51,7 +54,10 @@ fn win32_exception_codes_map_to_expected_labels_and_lines() {
         describe_win32_exception_code(0xC000_0409),
         "STATUS_STACK_BUFFER_OVERRUN"
     );
-    assert_eq!(describe_win32_exception_code(0x1234_5678), "WIN32_EXCEPTION");
+    assert_eq!(
+        describe_win32_exception_code(0x1234_5678),
+        "WIN32_EXCEPTION"
+    );
 
     assert_eq!(
         format_win32_exception_line(1_797_527_016, 0xC000_00FD, 0x1400_1234),

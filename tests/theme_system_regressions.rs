@@ -132,7 +132,12 @@ fn gnome_settings_are_ignored_when_the_desktop_is_not_gnome() {
     );
     // On GNOME the schema decides as usual.
     assert_eq!(
-        linux_dark_mode_for_desktop(Some("ubuntu:GNOME"), Some("ubuntu"), light_gnome_schema, None),
+        linux_dark_mode_for_desktop(
+            Some("ubuntu:GNOME"),
+            Some("ubuntu"),
+            light_gnome_schema,
+            None
+        ),
         Some(false)
     );
 }

@@ -39,10 +39,7 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use crate::media::run_bounded_pipe_command;
-pub use workspace::{
-    render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
-    ChatStreamFrameOpts,
-};
+pub use i18n::UiLang;
 use messages::*;
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
@@ -57,7 +54,6 @@ pub use modals::{
     compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
-pub use i18n::UiLang;
 use poll_card::*;
 use stickers::*;
 pub use stickers::{compute_sticker_popover_layout, StickerPopoverLayout};
@@ -76,6 +72,10 @@ pub use worker::{
 pub use workspace::{
     compute_chat_stream_height, compute_composer_layout, ComposerLayoutMetrics,
     COMPOSER_BASE_HEIGHT,
+};
+pub use workspace::{
+    render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
+    ChatStreamFrameOpts,
 };
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
@@ -1031,10 +1031,7 @@ mod win32_frameless {
         lookup_entry(hwnd).is_some_and(|e| e.kind == SubclassKind::Main && e.max_btn_hovered)
     }
 
-    pub(super) fn sync_main_max_button_rect(
-        hwnd: usize,
-        rel_rect: Option<(i32, i32, i32, i32)>,
-    ) {
+    pub(super) fn sync_main_max_button_rect(hwnd: usize, rel_rect: Option<(i32, i32, i32, i32)>) {
         if !is_valid_window(hwnd) {
             return;
         }
@@ -2470,18 +2467,18 @@ pub fn format_windows_tray_notification(
     match mode {
         TrayBubbleMode::Off => None,
         TrayBubbleMode::Simple => Some((
-            "ctdozlite".to_string(),
+            crate::APP_NAME.to_string(),
             format_simple_tray_notification(unread_count),
         )),
         TrayBubbleMode::Full => {
             if mask_notifications {
                 Some((
-                    "ctdozlite".to_string(),
+                    crate::APP_NAME.to_string(),
                     tray_notification_body(true, fallback_body).to_string(),
                 ))
             } else if let Some((title, body)) = latest_banner {
                 let clean_title = if title.trim().is_empty() {
-                    "ctdozlite"
+                    crate::APP_NAME
                 } else {
                     title.trim()
                 };
@@ -2492,7 +2489,7 @@ pub fn format_windows_tray_notification(
                 };
                 Some((clean_title.to_string(), clean_body.to_string()))
             } else {
-                Some(("ctdozlite".to_string(), fallback_body.to_string()))
+                Some((crate::APP_NAME.to_string(), fallback_body.to_string()))
             }
         }
     }
@@ -2889,7 +2886,9 @@ pub fn switch_account_settings_json(
 }
 
 /// Round-trips serialized `AppSettings` JSON and returns the resolved [`UiLang`] plus canonical label.
-pub fn roundtrip_settings_language_json(settings_json: &str) -> serde_json::Result<(UiLang, String)> {
+pub fn roundtrip_settings_language_json(
+    settings_json: &str,
+) -> serde_json::Result<(UiLang, String)> {
     let mut settings: AppSettings = serde_json::from_str(settings_json)?;
     let lang = UiLang::from_setting(&settings.language);
     settings.language = lang.canonical_setting().to_owned();
@@ -3201,7 +3200,7 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
 /// Build OS reaction notification `(title, body, icon)` payloads, collapsing into one masked
 /// banner when lock-screen notification hiding is active. Icon is a cached avatar path when
 /// present and unmasked.
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(not(target_os = "windows"))]
 fn reaction_os_notify_payloads(
     mask_notifications: bool,
     masked_reactions: &[(String, String, Option<String>, bool, String)],
@@ -3210,13 +3209,8 @@ fn reaction_os_notify_payloads(
         return Vec::new();
     }
     if mask_notifications {
-        let (title, body) = crate::app_lock::mask_notification_content(
-            true,
-            true,
-            "",
-            "",
-            masked_reactions.len(),
-        );
+        let (title, body) =
+            crate::app_lock::mask_notification_content(true, true, "", "", masked_reactions.len());
         vec![(title, body, None)]
     } else {
         masked_reactions
@@ -6573,13 +6567,15 @@ impl ZaloGuiApp {
                                                         &m.sender,
                                                         &m.text,
                                                     );
-                                                let (title, body, _) = mask_chat_notification_payload(
-                                                    mask_notifications || existing_hidden_locked,
-                                                    &sender_label,
-                                                    &preview_short,
-                                                    None,
-                                                    1,
-                                                );
+                                                let (title, body, _) =
+                                                    mask_chat_notification_payload(
+                                                        mask_notifications
+                                                            || existing_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
+                                                    );
                                                 chat_banners.push((title, body, None));
                                             }
                                         }
@@ -6836,10 +6832,8 @@ impl ZaloGuiApp {
                                     && !is_thread_muted
                                     && self.settings.enable_notifications
                                 {
-                                    let nt_hidden_locked = self.is_thread_hidden_locked(
-                                        &nt.id,
-                                        nt.presentation.hidden,
-                                    );
+                                    let nt_hidden_locked = self
+                                        .is_thread_hidden_locked(&nt.id, nt.presentation.hidden);
                                     if let Some(tray) = &mut self.windows_tray {
                                         if tray.record_message_alerts(
                                             &self.user_uin,
@@ -6861,13 +6855,14 @@ impl ZaloGuiApp {
                                                         &m.sender,
                                                         &m.text,
                                                     );
-                                                let (title, body, _) = mask_chat_notification_payload(
-                                                    mask_notifications || nt_hidden_locked,
-                                                    &sender_label,
-                                                    &preview_short,
-                                                    None,
-                                                    1,
-                                                );
+                                                let (title, body, _) =
+                                                    mask_chat_notification_payload(
+                                                        mask_notifications || nt_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
+                                                    );
                                                 chat_banners.push((title, body, None));
                                             }
                                         }
@@ -7638,7 +7633,9 @@ impl ZaloGuiApp {
                                     masked_reactions.len(),
                                 );
                             } else {
-                                self.notify_windows_tray_with_body("Bạn có lượt bày tỏ cảm xúc mới");
+                                self.notify_windows_tray_with_body(
+                                    "Bạn có lượt bày tỏ cảm xúc mới",
+                                );
                             }
                             continue;
                         }
@@ -7997,9 +7994,9 @@ impl ZaloGuiApp {
                     }
                     let total_unread: usize = self.unread_counts.values().sum();
                     let title = if total_unread > 0 {
-                        format!("({total_unread}) ctdozlite")
+                        format!("({total_unread}) {}", crate::APP_NAME)
                     } else {
-                        "ctdozlite".to_string()
+                        crate::APP_NAME.to_string()
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                     ctx.request_repaint();
@@ -9545,7 +9542,10 @@ async fn download_clipboard_image_once(
 ) -> Result<Vec<u8>, String> {
     let mut resp = client
         .get(url)
-        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .header(
+            "Accept",
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        )
         .header("Referer", crate::endpoints::CHAT_REFERER)
         .send()
         .await
@@ -9929,10 +9929,7 @@ impl ZaloGuiApp {
         {
             self.voice_player = None;
         }
-        if self
-            .voice_player
-            .as_ref()
-            .is_some_and(|p| !p.is_paused())
+        if self.voice_player.as_ref().is_some_and(|p| !p.is_paused())
             || self.voice_loading_msg_id.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -12122,11 +12119,7 @@ impl ZaloGuiApp {
                         let total_unread = self.unread_counts.values().sum::<usize>()
                             + self.background_unread.values().sum::<usize>();
                         if let Some((title, body, _)) = banners.last() {
-                            self.notify_windows_tray_with_banner(
-                                Some(title),
-                                body,
-                                total_unread,
-                            );
+                            self.notify_windows_tray_with_banner(Some(title), body, total_unread);
                         } else {
                             self.notify_windows_tray();
                         }
@@ -12609,7 +12602,6 @@ fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> 
     counts
 }
 
-
 pub fn tray_notification_body(mask_notifications: bool, body: &str) -> &str {
     if mask_notifications {
         "Bạn có thông báo mới"
@@ -12955,7 +12947,11 @@ mod tray_bubble_tests {
         assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
         assert_eq!(
             banners,
-            vec![(crate::APP_NAME.to_string(), "Có 3 tin nhắn mới".to_string(), None)]
+            vec![(
+                crate::APP_NAME.to_string(),
+                "Có 3 tin nhắn mới".to_string(),
+                None
+            )]
         );
 
         // Full mode preserves sender and preview text.

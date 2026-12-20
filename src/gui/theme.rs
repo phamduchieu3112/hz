@@ -1431,8 +1431,7 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
 pub(super) fn load_app_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
     let size: u32 = 256;
     let rgba = render_app_logo_rgba(size)?;
-    let color_img =
-        egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
     Some(ctx.load_texture("zalo_app_logo", color_img, TextureOptions::LINEAR))
 }
 

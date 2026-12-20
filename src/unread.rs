@@ -196,7 +196,8 @@ fn entry_is_group(entry: &Value, default_is_group: bool) -> bool {
     entry.get("isGroup").map_or(default_is_group, |v| {
         v.as_bool() == Some(true)
             || v.as_i64() == Some(1)
-            || v.as_str().is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+            || v.as_str()
+                .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
     })
 }
 

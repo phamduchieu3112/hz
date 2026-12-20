@@ -44,7 +44,10 @@ fn issue301_windows_tray_notification_respects_mode_and_mask() {
             Some(("Nguyễn An", "Alo")),
             "Bạn có tin nhắn mới",
         ),
-        Some(("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string()))
+        Some((
+            zalo_rust::APP_NAME.to_string(),
+            "Có 3 tin nhắn mới".to_string()
+        ))
     );
 
     assert_eq!(
@@ -55,7 +58,10 @@ fn issue301_windows_tray_notification_respects_mode_and_mask() {
             Some(("Nguyễn An", "Alo")),
             "Bạn có tin nhắn mới",
         ),
-        Some(("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string()))
+        Some((
+            zalo_rust::APP_NAME.to_string(),
+            "Có 3 tin nhắn mới".to_string()
+        ))
     );
 
     assert_eq!(
@@ -77,18 +83,15 @@ fn issue301_windows_tray_notification_respects_mode_and_mask() {
             Some(("Nguyễn An", "Bí mật")),
             "Bạn có tin nhắn mới",
         ),
-        Some(("ctdozlite".to_string(), "Bạn có thông báo mới".to_string()))
+        Some((
+            zalo_rust::APP_NAME.to_string(),
+            "Bạn có thông báo mới".to_string()
+        ))
     );
 
     assert_eq!(
-        format_windows_tray_notification(
-            TrayBubbleMode::Full,
-            false,
-            1,
-            None,
-            "Tin nhắn mới",
-        ),
-        Some(("ctdozlite".to_string(), "Tin nhắn mới".to_string()))
+        format_windows_tray_notification(TrayBubbleMode::Full, false, 1, None, "Tin nhắn mới",),
+        Some((zalo_rust::APP_NAME.to_string(), "Tin nhắn mới".to_string()))
     );
 }
 
@@ -250,7 +253,8 @@ fn issue304_builds_official_seenv2_payload_for_1on1_and_group() {
     assert_eq!(path_dm, "/api/message/seenv2");
     assert_eq!(body_dm["imei"], "test-imei");
     let dm_infos: serde_json::Value =
-        serde_json::from_str(body_dm["msgInfos"].as_str().unwrap_or("")).expect("valid msgInfos JSON");
+        serde_json::from_str(body_dm["msgInfos"].as_str().unwrap_or(""))
+            .expect("valid msgInfos JSON");
     assert_eq!(dm_infos["senderId"], "555666777");
     assert_eq!(dm_infos["data"][0]["gmi"], "700000111222");
     assert_eq!(dm_infos["data"][0]["cmi"], "700000111221");
@@ -288,7 +292,8 @@ fn issue304_builds_official_seenv2_payload_for_1on1_and_group() {
     assert_eq!(ep_grp, "group");
     assert_eq!(path_grp, "/api/group/seenv2");
     let grp_infos: serde_json::Value =
-        serde_json::from_str(body_grp["msgInfos"].as_str().unwrap_or("")).expect("valid group msgInfos");
+        serde_json::from_str(body_grp["msgInfos"].as_str().unwrap_or(""))
+            .expect("valid group msgInfos");
     assert_eq!(grp_infos["grid"], "9988776655");
     assert_eq!(grp_infos["data"][0]["di"], "9988776655");
 
@@ -310,7 +315,10 @@ fn issue304_builds_official_seenv2_payload_for_1on1_and_group() {
         ],
         ..Default::default()
     };
-    assert_eq!(seen_receipt_target_for_thread(&outgoing_only, "111222333"), None);
+    assert_eq!(
+        seen_receipt_target_for_thread(&outgoing_only, "111222333"),
+        None
+    );
 }
 
 #[test]
@@ -388,7 +396,8 @@ fn cached_avatar_notify_icon_prefers_avt_file_then_legacy_ava() {
 
 #[test]
 fn resolve_popup_avatar_url_uses_thread_fallback_and_respects_masking() {
-    let thread_url = "https://s120-26-ava-talk.zadn.vn/3/05d5b57b4ade426c40e04cc1ed41cbbb.jpg?key=AAA";
+    let thread_url =
+        "https://s120-26-ava-talk.zadn.vn/3/05d5b57b4ade426c40e04cc1ed41cbbb.jpg?key=AAA";
     let popup_url = "https://s120-26-ava-talk.zadn.vn/3/custom.jpg?key=BBB";
     let threads = vec![Thread {
         id: "378702083183087169".into(),
@@ -549,8 +558,8 @@ fn voice_duration_secs_handles_ms_seconds_nested_params_and_title_fallback() {
             "6": "https://cdn.zalo/voice/sent.aac"
         }
     });
-    let parsed = parse_voice_send_response(&resp, 1_797_355_005_571, 7)
-        .expect("valid voice send response");
+    let parsed =
+        parse_voice_send_response(&resp, 1_797_355_005_571, 7).expect("valid voice send response");
     assert_eq!(parsed.kind, MessageKind::Voice);
     assert_eq!(parsed.id, "8800112233");
     assert_eq!(

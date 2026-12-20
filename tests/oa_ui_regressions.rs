@@ -221,9 +221,13 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
     };
     let oa_card = OaRichCard {
         card_type: "zinstant".to_string(),
-        source_label: Some("Zalo Official Account • Rất dài không ngắt dòng để thử tràn khung".to_string()),
+        source_label: Some(
+            "Zalo Official Account • Rất dài không ngắt dòng để thử tràn khung".to_string(),
+        ),
         title: Some("Kiki Auto ra mắt 2 tính năng mới trên xe hơi".to_string()),
-        description: Some("Mô tả chi tiết bài viết OA với nội dung đủ dài để wrap gọn trong thẻ.".to_string()),
+        description: Some(
+            "Mô tả chi tiết bài viết OA với nội dung đủ dài để wrap gọn trong thẻ.".to_string(),
+        ),
         buttons: vec![
             OaCardButton {
                 label: "Xem video".to_string(),

@@ -854,14 +854,7 @@ impl VoicePlaybackHandle {
                         output_dev.build_output_stream(
                             &cfg_std,
                             move |out: &mut [f32], _| {
-                                write_playback_samples(
-                                    out,
-                                    out_channels,
-                                    &s,
-                                    &st,
-                                    |v| v,
-                                    0.0_f32,
-                                );
+                                write_playback_samples(out, out_channels, &s, &st, |v| v, 0.0_f32);
                             },
                             |e| eprintln!("voice output stream error: {e}"),
                             None,
