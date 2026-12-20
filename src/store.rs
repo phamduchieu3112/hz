@@ -4096,6 +4096,7 @@ impl MessageStore {
             let mut oa_card: Option<crate::chat::OaRichCard> = None;
             let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
             let mut media_size: Option<[u32; 2]> = None;
+            let mut voice_duration: Option<serde_json::Value> = None;
             if !sm.raw_json.is_empty() {
                 // Expiry tombstone (`{"vanished":true}`): authoritative —
                 // keep the tombstone text, restore NO metadata, and never
@@ -4251,6 +4252,10 @@ impl MessageStore {
                     media_size = val
                         .get("media_size")
                         .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    voice_duration = val
+                        .get("duration")
+                        .or_else(|| val.get("duration_ms"))
+                        .cloned();
                     let is_location_tombstone = crate::chat::is_location_tombstone_text(&sm.text);
                     if !is_location_tombstone {
                         if let Some(loc_val) = val.get("location") {
@@ -4310,6 +4315,49 @@ impl MessageStore {
                 if link_title.as_deref() == Some("sendBubbleMessage") {
                     link_title = None;
                     link_desc = None;
+                }
+            } else if sm.msg_type == "chat.voice"
+                || link_src.as_deref() == Some("Thoại Zalo")
+                || link_url
+                    .as_deref()
+                    .is_some_and(crate::chat::is_zalo_voice_cdn_url)
+            {
+                link_src = Some("Thoại Zalo".to_string());
+                final_kind = crate::message_model::MessageKind::Voice;
+                link_thumb = None;
+                let trimmed_t = final_text.trim();
+                if trimmed_t.is_empty()
+                    || trimmed_t.starts_with("http://")
+                    || trimmed_t.starts_with("https://")
+                {
+                    final_text = "[Tin nhắn thoại]".to_string();
+                }
+                let dur_secs = voice_duration.as_ref().and_then(|dv| {
+                    let raw = match dv {
+                        serde_json::Value::Number(n) => {
+                            n.as_u64().or_else(|| n.as_f64().map(|f| f.round() as u64))
+                        }
+                        serde_json::Value::String(s) => {
+                            s.trim().parse::<f64>().ok().map(|f| f.round() as u64)
+                        }
+                        _ => None,
+                    }?;
+                    let secs = if raw > 600 { raw / 1000 } else { raw };
+                    (secs > 0).then_some(secs)
+                });
+                let title_needs_clean = link_title.as_deref().is_none_or(|tt| {
+                    let clean = tt.trim();
+                    clean.is_empty()
+                        || clean == "Video"
+                        || (dur_secs.is_some() && clean == "Tin nhắn thoại")
+                        || clean.starts_with("http://")
+                        || clean.starts_with("https://")
+                });
+                if title_needs_clean {
+                    link_title = Some(match dur_secs {
+                        Some(s) => format!("Tin nhắn thoại ({:02}:{:02})", s / 60, s % 60),
+                        None => "Tin nhắn thoại".to_string(),
+                    });
                 }
             } else if is_video_url || link_src.as_deref() == Some("Video Zalo") {
                 link_src = Some("Video Zalo".to_string());
@@ -4382,6 +4430,11 @@ impl MessageStore {
 
                 ..snapshot.unwrap_or_default()
             };
+            if cm.kind == crate::message_model::MessageKind::Voice && cm.history_source.is_none() {
+                if let Some(dur) = voice_duration {
+                    cm.history_source = Some(serde_json::json!({ "duration": dur }));
+                }
+            }
             if let Some(wire) = backup_wire {
                 cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                 cm.backup_local_id = Some(cm.id.clone());
@@ -4592,6 +4645,7 @@ impl From<&ChatMessage> for StoredMessage {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
                 kind if m.is_restored() => {
                     use crate::message_model::MessageKind;
                     match kind {
@@ -4676,6 +4730,13 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(size) = &m.media_size {
             meta.insert("media_size".into(), serde_json::json!(size));
+        }
+        if m.kind == crate::message_model::MessageKind::Voice {
+            if let Some(ref hs) = m.history_source {
+                if let Some(dur) = hs.get("duration").or_else(|| hs.get("duration_ms")) {
+                    meta.insert("duration".into(), dur.clone());
+                }
+            }
         }
         let raw_json = if meta.is_empty() || crate::chat::is_vanished_message(m) {
             String::new()
@@ -5775,4 +5836,96 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod voice_store_tests {
+    use super::*;
+
+    #[test]
+    fn hydrate_heals_stale_video_titled_voice_row_and_preserves_duration() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        let seed_thread = Thread {
+            id: "3910832277430553325".into(),
+            name: "Partner".into(),
+            ..Default::default()
+        };
+        persist_threads(&mut store, &[seed_thread]).expect("seed thread");
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json, cli_msg_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    "8602726040986",
+                    "3910832277430553325",
+                    "3910832277430553325",
+                    "Partner",
+                    "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac",
+                    "chat.voice",
+                    1_797_357_844_091_i64,
+                    0_i64,
+                    r#"{"cli_msg_id":"1797357835578","link_src":"Thoại Zalo","link_title":"Video","link_url":"https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac"}"#,
+                    "1797357835578",
+                ],
+            )
+            .expect("insert stale voice row");
+
+        let mut healed = Vec::new();
+        store
+            .hydrate_threads(&mut healed, 20)
+            .expect("hydrate stale voice row");
+        assert_eq!(healed.len(), 1);
+        let repaired = &healed[0].messages[0];
+        assert_eq!(repaired.kind, crate::message_model::MessageKind::Voice);
+        assert_eq!(repaired.text, "[Tin nhắn thoại]");
+        assert_eq!(repaired.link_title.as_deref(), Some("Tin nhắn thoại"));
+        assert_eq!(repaired.link_src.as_deref(), Some("Thoại Zalo"));
+        assert!(repaired.link_thumb.is_none());
+
+        let mut store2 = MessageStore::open(":memory:").expect("open second in-memory store");
+        let voice_with_ms = ChatMessage {
+            id: "8602726040999".into(),
+            client_message_id: "1797357845000".into(),
+            sender: "Partner".into(),
+            text: "[Tin nhắn thoại]".into(),
+            time: "01:05".into(),
+            is_outgoing: false,
+            ts: 1_797_357_845_000,
+            kind: crate::message_model::MessageKind::Voice,
+            link_url: Some(
+                "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/sample.aac".into(),
+            ),
+            link_title: Some("Tin nhắn thoại".into()),
+            link_src: Some("Thoại Zalo".into()),
+            history_source: Some(serde_json::json!({ "duration": 6000 })),
+            ..Default::default()
+        };
+        let thread2 = Thread {
+            id: "3910832277430553325".into(),
+            name: "Partner".into(),
+            messages: vec![voice_with_ms],
+            ..Default::default()
+        };
+        persist_threads(&mut store2, &[thread2]).expect("persist voice with ms");
+
+        let mut hydrated2 = Vec::new();
+        store2
+            .hydrate_threads(&mut hydrated2, 20)
+            .expect("hydrate voice with ms");
+        let loaded2 = &hydrated2[0].messages[0];
+        assert_eq!(
+            loaded2
+                .history_source
+                .as_ref()
+                .and_then(|hs| hs.get("duration"))
+                .and_then(|v| v.as_u64()),
+            Some(6000)
+        );
+        assert_eq!(
+            loaded2.link_title.as_deref(),
+            Some("Tin nhắn thoại (00:06)")
+        );
+    }
 }

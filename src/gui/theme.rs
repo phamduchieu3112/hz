@@ -710,44 +710,34 @@ fn paint_single_circle_avatar(
     textures: &HashMap<String, TextureHandle>,
     loading: &mut HashSet<String>,
 ) {
-    if let Some(url) = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
-        let file_or_base = crate::chat::avatar_file_key(Some(url))
-            .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-        let hash = crate::crypto::md5_hex(&file_or_base);
-        // Issue #131: Use `avt_` key prefix so `worker.rs` decodes the full uncropped square
-        // avatar instead of applying the legacy `ava_` 160x160 center cutout crop (which zoomed
-        // 240x240 / 480x480 Zalo avatars by 1.5x–3x).
-        let key = format!("avt_{hash}");
-        if let Some(tex) = textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            paint_circular_image(painter, center, radius, tex);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-            );
-            return;
-        }
-        if loading.insert(key.clone()) {
-            if let Some(tx) = WORKER_TX.get() {
-                let cache_dir = crate::account_manager::media_cache_dir();
-                let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
-                let new_cache = cache_dir.join(format!("avt_{hash}.png"));
-                let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
-                    format!("local://{}", legacy_cache.display())
-                } else {
-                    url.to_string()
-                };
-                let _ = tx.send(WorkerCmd::FetchStickerImage {
-                    key,
-                    url: fetch_url,
-                });
+    if let Some(url) = avatar_url.map(str::trim) {
+        if let Some(key) = crate::gui::avatar_cache_key(url) {
+            if let Some(tex) = textures.get(&key) {
+                crate::gui::mark_texture_used(&key);
+                paint_circular_image(painter, center, radius, tex);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                return;
+            }
+            if loading.insert(key.clone()) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let hash = key.strip_prefix("avt_").unwrap_or(&key);
+                    let cache_dir = crate::account_manager::media_cache_dir();
+                    let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
+                    let new_cache = cache_dir.join(format!("avt_{hash}.png"));
+                    let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
+                        format!("local://{}", legacy_cache.display())
+                    } else {
+                        url.to_string()
+                    };
+                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                        key,
+                        url: fetch_url,
+                    });
+                }
             }
         }
     }
@@ -1199,6 +1189,17 @@ pub(super) fn draw_icon_play(painter: &egui::Painter, center: Pos2, size: f32, c
         Pos2::new(center.x - r * 0.55, center.y + r * 0.85),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Draw a crisp vector pause icon (two vertical bars).
+pub(super) fn draw_icon_pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let bar_w = (size * 0.18).clamp(2.0, 4.0);
+    let bar_h = (size * 0.65).max(6.0);
+    let gap = (size * 0.22).max(3.0);
+    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
+    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
+    painter.rect_filled(b1, Rounding::same(1.0), color);
+    painter.rect_filled(b2, Rounding::same(1.0), color);
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).

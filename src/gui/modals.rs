@@ -687,6 +687,27 @@ pub fn image_viewer_fetch_exhausted(
     has_any && thumb_done && hd_done
 }
 
+/// Zoom change per wheel notch in the image viewer, the same step as the toolbar buttons.
+pub const IMAGE_VIEWER_WHEEL_ZOOM_STEP: f32 = 0.25;
+
+/// Applies one frame of wheel input to the image viewer zoom.
+///
+/// `scroll_y` is the raw wheel delta in points and `notch` the points one wheel notch
+/// produces (`line_scroll_speed`). Each full notch moves the zoom by
+/// [`IMAGE_VIEWER_WHEEL_ZOOM_STEP`] within 25%..800%; partial trackpad deltas are carried in
+/// the returned accumulator until they add up to a notch (resetting at the clamp bounds).
+pub fn image_viewer_wheel_zoom(zoom: f32, accum: f32, scroll_y: f32, notch: f32) -> (f32, f32) {
+    let total = accum + scroll_y / notch.max(1.0);
+    let steps = total.trunc();
+    let new_zoom = (zoom + steps * IMAGE_VIEWER_WHEEL_ZOOM_STEP).clamp(0.25, 8.0);
+    let next_accum = if (new_zoom <= 0.25 && total < 0.0) || (new_zoom >= 8.0 && total > 0.0) {
+        0.0
+    } else {
+        total - steps
+    };
+    (new_zoom, next_accum)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhoneSyncUiAction {
     None,
@@ -1797,11 +1818,28 @@ impl ZaloGuiApp {
                 let p_text = popup.preview_text.clone();
                 let is_grp = popup.is_group;
                 let unread_cnt = popup.unread_total;
-                let avt_tex = popup
-                    .avatar_url
-                    .as_ref()
-                    .map(|u| crate::gui::thumb_cache_key(u))
-                    .and_then(|k| self.sticker_textures.get(&k).cloned());
+                let popup_hidden_locked = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid_cl)
+                    .is_some_and(|t| {
+                        crate::app_lock::hidden_chat_requires_pin(
+                            self.settings.hidden_chat_pin_enabled,
+                            &self.settings.hidden_chat_pin_salt,
+                            &self.settings.hidden_chat_pin_hash,
+                        ) && (self.settings.hidden_threads.contains(&t.id)
+                            || t.presentation.hidden)
+                            && !self.unlocked_hidden_threads.contains(&t.id)
+                    });
+                let mask_popup_avatar = mask_avatar || popup_hidden_locked;
+                let popup_avatar_url = crate::gui::resolve_popup_avatar_url(
+                    mask_popup_avatar,
+                    popup.avatar_url.as_deref(),
+                    &tid_cl,
+                    &self.threads,
+                );
+                let sticker_textures = &self.sticker_textures;
+                let loading_stickers = &mut self.loading_stickers;
                 let logo_tex = self.app_logo_texture.clone();
                 let mut draft_local = popup.reply_draft.clone();
                 let mut paused = !draft_local.trim().is_empty();
@@ -1924,7 +1962,7 @@ impl ZaloGuiApp {
                                 .horizontal(|ui| {
                                     let (av_rect, _) =
                                         ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                                    if mask_avatar {
+                                    if mask_popup_avatar {
                                         ui.painter().circle_filled(
                                             av_rect.center(),
                                             21.0,
@@ -1938,61 +1976,17 @@ impl ZaloGuiApp {
                                             pal.text_secondary,
                                         );
                                     } else {
-                                        if let Some(ref tex) = avt_tex {
-                                            let mut mesh = egui::Mesh::with_texture(tex.id());
-                                            let center = av_rect.center();
-                                            let r = 21.0_f32;
-                                            let segs = 28usize;
-                                            mesh.vertices.push(egui::epaint::Vertex {
-                                                pos: center,
-                                                uv: Pos2::new(0.5, 0.5),
-                                                color: Color32::WHITE,
-                                            });
-                                            for i in 0..=segs {
-                                                let a = (i as f32 / segs as f32)
-                                                    * std::f32::consts::TAU;
-                                                let (s, c) = a.sin_cos();
-                                                mesh.vertices.push(egui::epaint::Vertex {
-                                                    pos: Pos2::new(
-                                                        center.x + c * r,
-                                                        center.y + s * r,
-                                                    ),
-                                                    uv: Pos2::new(0.5 + c * 0.5, 0.5 + s * 0.5),
-                                                    color: Color32::WHITE,
-                                                });
-                                            }
-                                            for i in 1..=segs {
-                                                mesh.indices.extend_from_slice(&[
-                                                    0,
-                                                    i as u32,
-                                                    (i + 1) as u32,
-                                                ]);
-                                            }
-                                            ui.painter().add(egui::Shape::mesh(mesh));
-                                        } else {
-                                            ui.painter().circle_filled(
-                                                av_rect.center(),
-                                                21.0,
-                                                avatar_color_for(&s_name, is_grp),
-                                            );
-                                            let ch = s_name
-                                                .chars()
-                                                .find(|c| c.is_alphanumeric())
-                                                .unwrap_or('Z')
-                                                .to_uppercase()
-                                                .to_string();
-                                            ui.painter().text(
-                                                av_rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                ch,
-                                                FontId::proportional(16.0),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        let dot_pos = Pos2::new(
-                                            av_rect.right() - 4.0,
-                                            av_rect.bottom() - 4.0,
+                                        paint_user_avatar(
+                                            ui.painter(),
+                                            (av_rect.center(), 21.0),
+                                            &s_name,
+                                            is_grp,
+                                            popup_avatar_url.as_deref(),
+                                            sticker_textures,
+                                            loading_stickers,
                                         );
+                                        let dot_pos =
+                                            Pos2::new(av_rect.right() - 4.0, av_rect.bottom() - 4.0);
                                         ui.painter().circle_filled(dot_pos, 5.5, card_bg);
                                         ui.painter().circle_filled(dot_pos, 4.0, pal.accent_online);
                                     }
@@ -12730,18 +12724,15 @@ impl ZaloGuiApp {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
+        // Mouse-wheel zoom around cursor using raw_scroll_delta only (smooth_scroll_delta replays one notch over multiple frames).
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        let notch = ctx.options(|o| o.line_scroll_speed);
+        let accum_id = Id::new("image_viewer_wheel_zoom_accum");
+        let accum = ctx.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
+        let (new_zoom, accum) = image_viewer_wheel_zoom(viewer.zoom, accum, scroll_y, notch);
+        ctx.data_mut(|d| d.insert_temp(accum_id, accum));
+        if new_zoom != viewer.zoom {
             let old_zoom = viewer.zoom;
-            let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
                     let rel = ptr - (stage_area_rect.center() + viewer.pan);

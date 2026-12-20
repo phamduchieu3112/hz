@@ -2546,6 +2546,16 @@ pub fn sanitize_message_markers(text: &str) -> String {
     out
 }
 
+pub(super) struct VoicePlaybackView<'a> {
+    pub active_msg_id: Option<&'a str>,
+    pub loading_msg_id: Option<&'a str>,
+    pub is_paused: bool,
+    pub progress: f32,
+    pub position_secs: u64,
+    pub duration_secs: u64,
+    pub speed_x100: u32,
+}
+
 pub(super) struct MessageBodyOpts<'a> {
     pub thread_name: &'a str,
     pub pal: &'a ThemePalette,
@@ -2556,6 +2566,7 @@ pub(super) struct MessageBodyOpts<'a> {
     pub preview_loading: bool,
     pub preview_error: Option<&'a str>,
     pub md: MdOptions,
+    pub voice_playback: Option<&'a VoicePlaybackView<'a>>,
 }
 
 pub(super) struct MessageBodyMedia<'a, 'b> {
@@ -2583,6 +2594,7 @@ pub(super) fn render_message_body(
         preview_loading,
         preview_error,
         md,
+        voice_playback,
     } = *opts;
     let sticker_textures = media.sticker_textures;
     let loading_stickers = &mut *media.loading_stickers;
@@ -3006,6 +3018,7 @@ pub(super) fn render_message_body(
             preview_page,
             preview_loading,
             preview_error,
+            voice_playback,
         );
     }
 
@@ -4466,6 +4479,16 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
         return None;
     }
     let trimmed = strip_recall_prefix(&msg.text);
+    if msg.kind == crate::message_model::MessageKind::Voice
+        || msg.link_src.as_deref() == Some("Thoại Zalo")
+        || trimmed.starts_with("[Tin nhắn thoại]")
+        || msg
+            .link_url
+            .as_deref()
+            .is_some_and(crate::chat::is_zalo_voice_cdn_url)
+    {
+        return Some(AttachmentKind::Voice);
+    }
     let is_video = msg.kind == crate::message_model::MessageKind::Video
         || msg.link_src.as_deref() == Some("Video Zalo")
         || trimmed.starts_with("[Video]")
@@ -4475,11 +4498,6 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
         });
     if is_video {
         return Some(AttachmentKind::Video);
-    }
-    if msg.kind == crate::message_model::MessageKind::Voice
-        || trimmed.starts_with("[Tin nhắn thoại]")
-    {
-        return Some(AttachmentKind::Voice);
     }
     let name = crate::chat::resolve_attachment_file_name(
         msg.link_title.as_deref(),
@@ -4545,6 +4563,7 @@ fn render_attachment_card(
     preview_page: Option<(&TextureHandle, usize)>,
     preview_loading: bool,
     preview_error: Option<&str>,
+    voice_playback: Option<&VoicePlaybackView<'_>>,
 ) -> Option<BubbleAction> {
     if let Some(url) = &msg.backup_media_ref {
         if kind == AttachmentKind::Image {
@@ -4607,9 +4626,15 @@ fn render_attachment_card(
             loading_stickers,
             failed_stickers,
         ),
-        AttachmentKind::Voice | AttachmentKind::Audio => {
-            render_voice_card(ui, msg, kind, file_name, text_col, pal, max_text_width)
-        }
+        AttachmentKind::Voice | AttachmentKind::Audio => render_voice_card(
+            ui,
+            msg,
+            file_name,
+            text_col,
+            pal,
+            max_text_width,
+            voice_playback,
+        ),
         _ => render_doc_card(
             ui,
             msg,
@@ -5118,38 +5143,114 @@ fn render_video_fallback_card(
     None
 }
 
-/// Voice bubble: play button + duration. Playback downloads bytes on the worker
-/// then opens them in the OS default player (no new audio dep).
+/// Voice bubble: in-app play/pause button, interactive seekable waveform, duration, and speed.
 fn render_voice_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
-    kind: AttachmentKind,
     file_name: &str,
     text_col: Color32,
     pal: &ThemePalette,
     max_text_width: f32,
+    voice_playback: Option<&VoicePlaybackView<'_>>,
 ) -> Option<BubbleAction> {
-    let (icon, kind_label) = attachment_kind_label(kind);
-    let duration = voice_duration_secs(msg);
+    let url_opt = msg
+        .link_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let has_source = url_opt.is_some();
+    let is_active = voice_playback
+        .and_then(|vp| vp.active_msg_id)
+        .is_some_and(|id| !msg.id.is_empty() && id == msg.id);
+    let is_loading = !is_active
+        && voice_playback
+            .and_then(|vp| vp.loading_msg_id)
+            .is_some_and(|id| !msg.id.is_empty() && id == msg.id);
+    let is_playing = is_active && voice_playback.is_some_and(|vp| !vp.is_paused);
+    let progress = if is_active {
+        voice_playback.map_or(0.0, |vp| vp.progress.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let duration = voice_duration_secs(msg).or_else(|| {
+        if is_active {
+            voice_playback.map(|vp| vp.duration_secs)
+        } else {
+            None
+        }
+    });
+    let speed_x100 = if is_active {
+        voice_playback.map_or(100, |vp| vp.speed_x100)
+    } else {
+        100
+    };
+    let is_out_dark = pal.is_dark && text_col == pal.bubble_out_text;
+    let active_wave_col = if is_out_dark {
+        Color32::from_rgb(138, 196, 255)
+    } else {
+        pal.primary
+    };
+    let unplayed_wave_col = if has_source {
+        text_col.linear_multiply(0.32)
+    } else {
+        text_col.linear_multiply(0.18)
+    };
     let mut action = None;
+
     ui.horizontal(|ui| {
+        let btn_fill = if has_source {
+            pal.primary
+        } else {
+            text_col.linear_multiply(0.16)
+        };
         let play_resp = ui
-            .add(
+            .add_enabled(
+                has_source,
                 egui::Button::new("")
-                    .min_size(Vec2::new(34.0, 34.0))
-                    .rounding(Rounding::same(17.0))
-                    .fill(pal.primary),
+                    .min_size(Vec2::new(36.0, 36.0))
+                    .rounding(Rounding::same(18.0))
+                    .fill(btn_fill)
+                    .stroke(Stroke::NONE),
             )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Bấm để nghe tin nhắn thoại");
-        draw_icon_play(
-            ui.painter(),
-            play_resp.rect.center() + Vec2::new(1.5, 0.0),
-            15.0,
-            pal.primary_fg,
-        );
+            .on_hover_cursor(if has_source {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Default
+            })
+            .on_hover_text(if is_loading {
+                "Đang tải tin nhắn thoại…"
+            } else if is_playing {
+                "Tạm dừng"
+            } else if is_active {
+                "Phát tiếp"
+            } else if has_source {
+                "Nghe tin nhắn thoại"
+            } else {
+                "Tin nhắn thoại chưa có tệp âm thanh"
+            });
+
+        let c = play_resp.rect.center();
+        if is_loading {
+            let phase = ui.input(|i| i.time as f32) * 5.0;
+            ui.painter().circle_stroke(
+                c,
+                8.0,
+                Stroke::new(2.0_f32, Color32::from_white_alpha(95)),
+            );
+            let dot = Pos2::new(c.x + phase.cos() * 8.0, c.y + phase.sin() * 8.0);
+            ui.painter().circle_filled(dot, 2.5, pal.primary_fg);
+        } else if is_playing {
+            draw_icon_pause(ui.painter(), c, 15.0, pal.primary_fg);
+        } else {
+            let icon_col = if has_source {
+                pal.primary_fg
+            } else {
+                text_col.linear_multiply(0.55)
+            };
+            draw_icon_play(ui.painter(), c + Vec2::new(1.5, 0.0), 15.0, icon_col);
+        }
         if play_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+            if let Some(url) = url_opt {
                 action = Some(BubbleAction::PlayVoice {
                     url: url.to_string(),
                     file_name: file_name.to_string(),
@@ -5157,39 +5258,108 @@ fn render_voice_card(
                 });
             }
         }
+
+        ui.add_space(6.0);
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(format!("{icon}  {kind_label}"))
-                    .size(12.8)
-                    .color(text_col)
-                    .strong(),
-            );
-            // Vector waveform bars deterministically seeded by message id
-            let wave_w = (max_text_width - 52.0).clamp(56.0, 148.0);
-            let bar_count = ((wave_w / 5.0) as usize).clamp(8, 24);
-            let (wave_rect, _) = ui.allocate_exact_size(Vec2::new(wave_w, 16.0), Sense::hover());
+            let wave_w = (max_text_width - 54.0).clamp(112.0, 174.0);
+            let bar_step = 6.0_f32;
+            let bar_count = ((wave_w / bar_step) as usize).clamp(14, 28);
+            let wave_sense = if is_active {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (wave_rect, wave_resp) =
+                ui.allocate_exact_size(Vec2::new(wave_w, 22.0), wave_sense);
+            if is_active {
+                wave_resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+            }
             let mut seed = msg.id.bytes().fold(0x9E37_79B9_7F4A_7C15_u64, |acc, b| {
                 acc.rotate_left(5) ^ (b as u64)
             });
+            let played_bars = ((progress * bar_count as f32).round() as usize).min(bar_count);
             for i in 0..bar_count {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let amp = 0.25 + ((seed >> 48) as f32 / 65535.0) * 0.72;
-                let bh = (14.0 * amp).max(3.5);
-                let bx = wave_rect.left() + (i as f32) * 5.0 + 1.5;
-                if bx + 2.5 <= wave_rect.right() {
+                let amp = 0.24 + ((seed >> 48) as f32 / 65535.0) * 0.72;
+                let bh = (18.0 * amp).max(4.0);
+                let bx = wave_rect.left() + (i as f32) * bar_step + 1.5;
+                if bx + 3.0 <= wave_rect.right() {
+                    let col = if is_active {
+                        if i < played_bars {
+                            active_wave_col
+                        } else {
+                            unplayed_wave_col
+                        }
+                    } else if has_source {
+                        active_wave_col.linear_multiply(0.75)
+                    } else {
+                        unplayed_wave_col
+                    };
                     let bar_r = Rect::from_center_size(
                         Pos2::new(bx, wave_rect.center().y),
-                        Vec2::new(2.5, bh),
+                        Vec2::new(3.0, bh),
                     );
-                    ui.painter()
-                        .rect_filled(bar_r, Rounding::same(1.2), pal.primary);
+                    ui.painter().rect_filled(bar_r, Rounding::same(1.5), col);
                 }
             }
-            ui.label(
-                RichText::new(format_duration_mmss(duration))
-                    .size(11.5)
-                    .color(text_col.linear_multiply(0.75)),
-            );
+            if is_active && wave_resp.clicked() {
+                if let Some(pos) = wave_resp.interact_pointer_pos() {
+                    let frac = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    action = Some(BubbleAction::SeekVoice {
+                        msg_id: msg.id.clone(),
+                        fraction: frac,
+                    });
+                }
+            }
+
+            ui.horizontal(|ui| {
+                let dur_text = if !has_source {
+                    "Chưa tải xong tệp thoại".to_string()
+                } else if is_active {
+                    let pos_s = voice_playback.map_or(0, |vp| vp.position_secs);
+                    format!(
+                        "{} / {}",
+                        format_duration_mmss(Some(pos_s)),
+                        format_duration_mmss(duration)
+                    )
+                } else {
+                    format!("{} · Tin nhắn thoại", format_duration_mmss(duration))
+                };
+                ui.label(
+                    RichText::new(dur_text)
+                        .size(11.3)
+                        .color(text_col.linear_multiply(0.76)),
+                );
+                if is_active {
+                    let speed_lbl = match speed_x100 {
+                        150 => "1.5x",
+                        200 => "2x",
+                        _ => "1x",
+                    };
+                    ui.add_space(4.0);
+                    let speed_btn = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(speed_lbl)
+                                    .size(10.5)
+                                    .color(active_wave_col)
+                                    .strong(),
+                            )
+                            .fill(text_col.linear_multiply(0.14))
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(5.0))
+                            .min_size(Vec2::new(30.0, 16.0)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Đổi tốc độ phát (1x / 1.5x / 2x)");
+                    if speed_btn.clicked() {
+                        action = Some(BubbleAction::CycleVoiceSpeed {
+                            msg_id: msg.id.clone(),
+                        });
+                    }
+                }
+            });
         });
     });
     action
@@ -5521,31 +5691,87 @@ fn render_doc_card(
     action
 }
 
-/// Best-effort voice duration in seconds from `history_source` params (`duration`, `fileSize`).
+fn parse_duration_from_title(title: &str) -> Option<u64> {
+    let start = title.rfind('(')?;
+    let end = title[start + 1..].find(')')?;
+    let inner = title[start + 1..start + 1 + end].trim();
+    let mut parts = inner.split(':');
+    let a = parts.next()?.trim().parse::<u64>().ok()?;
+    let b = parts.next()?.trim().parse::<u64>().ok()?;
+    if let Some(c_str) = parts.next() {
+        let c = c_str.trim().parse::<u64>().ok()?;
+        Some(a.saturating_mul(3600).saturating_add(b.saturating_mul(60)).saturating_add(c))
+    } else {
+        Some(a.saturating_mul(60).saturating_add(b))
+    }
+}
+
+fn duration_field_secs(node: &serde_json::Value) -> Option<u64> {
+    if let Some(ms) = node.get("duration_ms").and_then(|d| match d {
+        serde_json::Value::Number(n) => n.as_u64().or_else(|| n.as_i64().map(|i| i.max(0) as u64)),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }) {
+        if ms > 0 {
+            return Some((ms / 1000).max(1));
+        }
+    }
+    let raw: u64 = node
+        .get("duration")
+        .or_else(|| node.get("dur"))
+        .or_else(|| node.get("time"))
+        .and_then(|d| match d {
+            serde_json::Value::Number(n) => {
+                n.as_u64().or_else(|| n.as_i64().map(|i| i.max(0) as u64))
+            }
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })?;
+    if raw == 0 {
+        return None;
+    }
+    Some(if raw > 600 { (raw / 1000).max(1) } else { raw })
+}
+
+/// Best-effort voice duration in seconds from `history_source` params or `link_title` `(MM:SS)`.
 /// Unknown durations render as `--:--`; never fabricates a value.
-fn voice_duration_secs(msg: &ChatMessage) -> Option<u64> {
-    let from_src = msg.history_source.as_ref().and_then(|v| {
-        v.get("meta")
+pub fn voice_duration_secs(msg: &ChatMessage) -> Option<u64> {
+    if let Some(v) = msg.history_source.as_ref() {
+        if let Some(att) = v
+            .get("meta")
             .and_then(|m| m.get("attachsList"))
             .and_then(|a| a.as_array())
             .and_then(|a| a.first())
-            .or(Some(v))
-    });
-    from_src.and_then(|node| {
-        let raw: u64 = node
-            .get("duration")
-            .or_else(|| node.get("dur"))
-            .or_else(|| node.get("time"))
-            .and_then(|d| match d {
-                serde_json::Value::Number(n) => {
-                    n.as_u64().or_else(|| n.as_i64().map(|i| i.max(0) as u64))
+        {
+            if let Some(s) = duration_field_secs(att) {
+                return Some(s);
+            }
+        }
+        if let Some(p) = v.get("params") {
+            match p {
+                serde_json::Value::Object(_) => {
+                    if let Some(s) = duration_field_secs(p) {
+                        return Some(s);
+                    }
                 }
-                serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
-                _ => None,
-            })?;
-        // Params voice Zalo là ms (vd 1610); >3600 thì chắc chắn là ms.
-        Some(if raw > 3600 { raw / 1000 } else { raw })
-    })
+                serde_json::Value::String(ps) => {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(ps.trim()) {
+                        if let Some(s) = duration_field_secs(&parsed) {
+                            return Some(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = duration_field_secs(v) {
+            return Some(s);
+        }
+    }
+    msg.link_title
+        .as_deref()
+        .and_then(parse_duration_from_title)
+        .filter(|&s| s > 0)
 }
 
 fn format_duration_mmss(secs: Option<u64>) -> String {
@@ -5559,16 +5785,20 @@ pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
     let trimmed = strip_recall_prefix(&msg.text);
     msg.kind == crate::message_model::MessageKind::Video
         || msg.kind == crate::message_model::MessageKind::File
+        || msg.kind == crate::message_model::MessageKind::Voice
         || matches!(
             msg.link_src.as_deref(),
-            Some("Tập tin Zalo") | Some("Video Zalo")
+            Some("Tập tin Zalo") | Some("Video Zalo") | Some("Thoại Zalo")
         )
         || trimmed.starts_with("[Tập tin]")
         || trimmed.starts_with("[Video]")
         || trimmed.starts_with("[Tin nhắn thoại]")
         || msg.link_url.as_deref().is_some_and(|u| {
             let l = u.to_ascii_lowercase();
-            l.contains("/renewmedia") || l.contains("video-") || l.contains(".dlmd.me")
+            l.contains("/renewmedia")
+                || l.contains("video-")
+                || l.contains(".dlmd.me")
+                || crate::chat::is_zalo_voice_cdn_url(u)
         })
 }
 
@@ -6143,6 +6373,7 @@ pub(super) struct ChatBubble<'a, 'cache> {
     pub preview_loading: bool,
     pub preview_error: Option<&'a str>,
     pub md: MdOptions,
+    pub voice_playback: Option<&'a VoicePlaybackView<'a>>,
 }
 
 pub(super) fn render_chat_bubble(
@@ -6173,6 +6404,7 @@ pub(super) fn render_chat_bubble(
         preview_loading,
         preview_error,
         md,
+        voice_playback,
     } = bubble;
     let avail_w = (ui.available_width() - 8.0).max(140.0);
     let max_bubble_width = (avail_w * 0.72).clamp(140.0, 520.0).min(avail_w);
@@ -6443,7 +6675,12 @@ pub(super) fn render_chat_bubble(
                         })
                     }
                 };
-                let w = if is_file_card {
+                let w = if matches!(
+                    att_kind,
+                    Some(AttachmentKind::Voice | AttachmentKind::Audio)
+                ) {
+                    236.0_f32
+                } else if is_file_card {
                     (measure(title, 13.5) + 58.0).max(180.0)
                 } else {
                     measure(title, 13.8)
@@ -6452,13 +6689,23 @@ pub(super) fn render_chat_bubble(
                         .max(measure(&dom, 12.6))
                         + 8.0
                 };
-                let max_w = if is_file_card {
+                let is_voice_card =
+                    matches!(att_kind, Some(AttachmentKind::Voice | AttachmentKind::Audio));
+                let max_w = if is_voice_card {
+                    max_text_width.min(252.0)
+                } else if is_file_card {
                     max_text_width.min(380.0)
                 } else {
                     max_text_width.min(360.0)
                 };
                 let safe_max_w = max_w.max(0.0);
-                let preferred_min = if is_file_card { 280.0_f32 } else { 160.0_f32 };
+                let preferred_min = if is_voice_card {
+                    216.0_f32
+                } else if is_file_card {
+                    280.0_f32
+                } else {
+                    160.0_f32
+                };
                 let min_card_w = preferred_min.min(safe_max_w);
                 w.clamp(min_card_w, safe_max_w.max(min_card_w))
                     .min(max_text_width.max(0.0))
@@ -6613,6 +6860,7 @@ pub(super) fn render_chat_bubble(
                                     preview_loading,
                                     preview_error,
                                     md,
+                                    voice_playback,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -6659,7 +6907,12 @@ pub(super) fn render_chat_bubble(
                                             pal.danger_text,
                                         ),
                                         crate::message_model::DeliveryState::Read if is_latest_outgoing => {
-                                            (format!("{} · Đã xem", msg.time), pal.primary)
+                                            let seen_col = if pal.is_dark {
+                                                Color32::from_rgb(138, 196, 255)
+                                            } else {
+                                                pal.primary
+                                            };
+                                            (format!("{} · Đã xem", msg.time), seen_col)
                                         }
                                         _ if is_latest_outgoing => {
                                             (format!("{} · Đã nhận", msg.time), pal.bubble_out_meta)
@@ -6852,6 +7105,7 @@ pub(super) fn render_chat_bubble(
                                     preview_loading,
                                     preview_error,
                                     md,
+                                    voice_playback,
                                 };
                                 let mut body_media = MessageBodyMedia {
                                     sticker_textures,
@@ -7032,6 +7286,13 @@ pub(super) enum BubbleAction {
     PlayVoice {
         url: String,
         file_name: String,
+        msg_id: String,
+    },
+    SeekVoice {
+        msg_id: String,
+        fraction: f32,
+    },
+    CycleVoiceSpeed {
         msg_id: String,
     },
     Translate,
@@ -8883,5 +9144,28 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+
+    #[test]
+    fn voice_message_with_raw_url_or_video_title_still_classifies_as_voice_not_link() {
+        let broken_incoming = ChatMessage {
+            id: "8602726040986".to_string(),
+            text: "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac"
+                .to_string(),
+            kind: crate::message_model::MessageKind::Voice,
+            link_src: Some("Thoại Zalo".to_string()),
+            link_title: Some("Video".to_string()),
+            link_url: Some(
+                "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert!(is_zalo_file_or_video_message(&broken_incoming));
+        assert!(matches!(
+            classify_attachment(&broken_incoming),
+            Some(AttachmentKind::Voice)
+        ));
+        assert!(!is_zalo_photo_message(&broken_incoming));
     }
 }

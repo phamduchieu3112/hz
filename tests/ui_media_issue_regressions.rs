@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use zalo_rust::gui::{
     clamp_progress_fraction, clickable_row_with_bg, hd_cache_key, image_viewer_fetch_exhausted,
-    run_bounded_pipe_command, toast_has_leading_icon,
+    image_viewer_wheel_zoom, run_bounded_pipe_command, toast_has_leading_icon,
+    IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 
 #[test]
@@ -225,5 +226,39 @@ fn sanitize_message_markers_keeps_line_breaks_and_rewrites_markers() {
     assert_eq!(
         zalo_rust::gui::sanitize_message_markers(raw),
         "Hình ảnh\nxem Nhãn dán nhé\nNhãn dán\tTập tin"
+    );
+}
+
+#[test]
+fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
+    let notch = 40.0;
+    assert_eq!(IMAGE_VIEWER_WHEEL_ZOOM_STEP, 0.25);
+
+    // One notch in, one notch out.
+    let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, notch, notch);
+    assert_eq!((zoom, accum), (1.25, 0.0));
+    let (zoom, _) = image_viewer_wheel_zoom(zoom, accum, -notch, notch);
+    assert_eq!(zoom, 1.0);
+
+    // Frames without wheel input leave the zoom alone.
+    assert_eq!(image_viewer_wheel_zoom(1.5, 0.0, 0.0, notch), (1.5, 0.0));
+
+    // Trackpad deltas add up until they make a whole notch.
+    let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, 15.0, notch);
+    assert_eq!(zoom, 1.0);
+    let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+    assert_eq!(zoom, 1.0);
+    let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+    assert_eq!(zoom, 1.25);
+    assert!((accum - 0.125).abs() < 1e-6);
+
+    // Zoom stays within 25%..800% and resets residual accumulator at the bounds.
+    assert_eq!(
+        image_viewer_wheel_zoom(0.25, -0.3, -notch, notch),
+        (0.25, 0.0)
+    );
+    assert_eq!(
+        image_viewer_wheel_zoom(8.0, 0.3, notch * 3.0, notch),
+        (8.0, 0.0)
     );
 }
