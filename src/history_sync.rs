@@ -7,6 +7,7 @@
 //!   drains `lp_chat` multi-batch queues (`getChatFromPolling`), batch-queries `/api/preloadconvers/get-last-msgs`
 //!   across all 1-1 and group threads in 25-thread chunks, and syncs recent cloud/group history into `zalo_history.db`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,15 +18,17 @@ use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 use crate::chat::{self, Sync2QuerySpec, Sync2RequestType, Thread};
 use crate::session::Session;
 use crate::store::{self, MessageStore, StoredMessage, StoredThread};
-use crate::sync_proto::{
-    backfill_sync2_partition_quotes, decode_sync2_conversation_chunk, decode_sync2_message_chunk,
-    is_global_noised_id, normalize_sync2_conversation, parse_partition_conv_id,
-    sync2_message_to_stored_message, Sync2ConversationRecord, ZNoiseIdMap,
-};
 pub use crate::sync_proto::{
     decompress_sync_payload, format_sync_v2_call_text, parse_colon_duration_secs,
     try_decompress_sync_payload_owned_with_limit, try_decompress_sync_payload_with_limit,
     MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+};
+use crate::sync_proto::{
+    backfill_sync2_partition_quotes, collect_unresolved_sync2_message_global_ids,
+    decode_sync2_conversation_chunk, decode_sync2_message_chunk, is_global_noised_id,
+    is_opaque_global_sender_id, normalize_sync2_conversation, parse_partition_conv_id,
+    sync2_message_to_stored_message_with_names, Sync2ConversationRecord, Sync2MessageChunk,
+    ZNoiseIdMap,
 };
 use crate::sync_state::{
     SyncFailureReason, SyncProgressSnapshot, SyncSessionOptions, SyncSessionRegistry,
@@ -90,7 +93,9 @@ pub fn try_begin_phone_sync(account_epoch: u64, is_manual: bool) -> BeginPhoneSy
     if crate::account_manager::account_epoch() != account_epoch {
         return BeginPhoneSyncOutcome::StaleEpoch;
     }
-    let mut ctrl = PHONE_SYNC_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctrl = PHONE_SYNC_CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if crate::account_manager::account_epoch() != account_epoch {
         return BeginPhoneSyncOutcome::StaleEpoch;
     }
@@ -115,7 +120,9 @@ pub fn try_begin_phone_sync(account_epoch: u64, is_manual: bool) -> BeginPhoneSy
 
 /// Release Phone Sync ownership if `token` is still the active run.
 pub fn finish_phone_sync(token: PhoneSyncRunToken) {
-    let mut ctrl = PHONE_SYNC_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctrl = PHONE_SYNC_CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if ctrl.active.is_some_and(|(active_id, active_epoch, _)| {
         active_id == token.run_id && active_epoch == token.account_epoch
     }) {
@@ -779,6 +786,7 @@ pub fn last_mobile_sync_status() -> Option<String> {
     LAST_MOBILE_SYNC_STATUS.lock().ok().and_then(|g| g.clone())
 }
 
+
 static CURRENT_SYNC_KEYS: std::sync::Mutex<Option<(rsa::RsaPrivateKey, String)>> =
     std::sync::Mutex::new(None);
 
@@ -789,10 +797,7 @@ pub fn get_sync_keys() -> Option<(rsa::RsaPrivateKey, String)> {
 
 /// Retrieve the active RSA 2048 public key.
 pub fn get_sync_public_key() -> Option<String> {
-    CURRENT_SYNC_KEYS
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(_, pub_k)| pub_k.clone()))
+    CURRENT_SYNC_KEYS.lock().ok().and_then(|g| g.as_ref().map(|(_, pub_k)| pub_k.clone()))
 }
 /// Clear the active sync keys once sync is finalized.
 pub fn clear_sync_keys() {
@@ -806,9 +811,9 @@ pub fn clear_sync_keys() {
 /// `pc_name`+`public_key` khi gửi `user_confirm` về — key mới mỗi lần khiến
 /// phone thấy thiết bị lạ, bấm vào thông báo không mở được.
 pub fn generate_sync_public_key_for(uin: &str) -> String {
-    use base64::Engine;
     use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
     use rsa::{RsaPrivateKey, RsaPublicKey};
+    use base64::Engine;
 
     let path = crate::account_manager::sync_rsa_path_for(uin);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1117,7 +1122,11 @@ async fn start_sync_v2_session_with_queries(
     priority: u8,
     queries: &[Sync2QuerySpec],
 ) -> V2StartOutcome {
-    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+    let uin = s
+        .login
+        .as_ref()
+        .map(|l| l.uin.as_str())
+        .unwrap_or_default();
     let sync_id = crate::param_cipher::random_base62(32);
     let (ek_pair, keys_err) = match generate_sync_v2_keys_for(uin) {
         Ok(_) => match current_v2_keypairs() {
@@ -1228,9 +1237,7 @@ async fn start_sync_v2_session_with_queries(
                     diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
                 };
             }
-            let code = ack
-                .error_code
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let diag = format!("Sync V2 không khả dụng (mã {code}: {})", ack.error_message);
             crate::logger::log_sync(&diag);
             let _ = SyncSessionRegistry::global().with_session_mut(&sync_id, |st| {
@@ -1254,9 +1261,7 @@ async fn start_sync_v2_session_with_queries(
                     diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
                 };
             }
-            let code = ack
-                .error_code
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let code = ack.error_code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let diag = format!(
                 "Sync V2 WS cmd 590 bị từ chối (mã {code}): {}",
                 ack.error_message
@@ -1354,8 +1359,8 @@ where
 
     loop {
         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            let _ =
-                SyncSessionRegistry::global().with_session_mut(sync_id, |st| st.mark_cancelled());
+            let _ = SyncSessionRegistry::global()
+                .with_session_mut(sync_id, |st| st.mark_cancelled());
             dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_USER_CANCEL).await;
             return V2SessionWaitOutcome::Cancelled;
         }
@@ -1380,8 +1385,7 @@ where
                     SyncSessionStep::WaitingConfirm => {
                         on_progress(
                             base_progress + progress_span * 0.15,
-                            "📲 Đang chờ bạn bấm 'Đồng bộ' trên màn hình Zalo điện thoại…"
-                                .to_string(),
+                            "📲 Đang chờ bạn bấm 'Đồng bộ' trên màn hình Zalo điện thoại…".to_string(),
                         );
                     }
                     SyncSessionStep::Preparing => {
@@ -1412,7 +1416,9 @@ where
         match snap.step {
             SyncSessionStep::Fulfilled => {
                 for _ in 0..240 {
-                    if sync_v2_inflight_count() == 0 || PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                    if sync_v2_inflight_count() == 0
+                        || PHONE_SYNC_CANCEL.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1523,7 +1529,9 @@ pub fn format_sync_failure_reason(reason: &SyncFailureReason) -> String {
         SyncFailureReason::UserRejected => {
             "⚠️ Bạn đã từ chối yêu cầu đồng bộ tin nhắn trên điện thoại".to_string()
         }
-        SyncFailureReason::UserCancelled => "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
+        SyncFailureReason::UserCancelled => {
+            "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string()
+        }
         SyncFailureReason::MobileBusy => {
             "⚠️ Điện thoại đang bận sao lưu/đồng bộ phiên khác".to_string()
         }
@@ -1539,7 +1547,9 @@ pub fn format_sync_failure_reason(reason: &SyncFailureReason) -> String {
         SyncFailureReason::ProtocolError(code) => {
             format!("⚠️ Lỗi giao thức đồng bộ từ điện thoại (mã {code})")
         }
-        SyncFailureReason::CryptoError => "⚠️ Lỗi giải mã dữ liệu đồng bộ Sync V2".to_string(),
+        SyncFailureReason::CryptoError => {
+            "⚠️ Lỗi giải mã dữ liệu đồng bộ Sync V2".to_string()
+        }
     }
 }
 
@@ -1641,7 +1651,7 @@ async fn resolve_discovered_conversations(
         targets.push(SyncV2PartitionTarget {
             partition,
             thread_id: norm.thread_id,
-            remote_last_ts: norm.last_ts,
+            remote_last_ts: i64::try_from(norm.last_ts).unwrap_or(0),
         });
     }
     targets
@@ -1892,7 +1902,8 @@ where
                                 warnings.push(format_v2_fallback_diagnostic(&diagnostic, false));
                             }
                             DiscoveryPageFailureAction::AbortV2 => {
-                                let clean_diag = format_v2_fallback_diagnostic(&diagnostic, false);
+                                let clean_diag =
+                                    format_v2_fallback_diagnostic(&diagnostic, false);
                                 failure_reason = Some(reason);
                                 phone_error_summary = Some(clean_diag.clone());
                                 set_last_phone_sync_error(Some(clean_diag.clone()));
@@ -1922,10 +1933,7 @@ where
             let known_partitions = chat::resolve_thread_partitions(s, threads).await;
             for part in known_partitions {
                 let (tid, _) = map_sync_v2_partition_id(&part);
-                if !targets
-                    .iter()
-                    .any(|t| t.partition == part || t.thread_id == tid)
-                {
+                if !targets.iter().any(|t| t.partition == part || t.thread_id == tid) {
                     targets.push(SyncV2PartitionTarget {
                         partition: part,
                         thread_id: tid,
@@ -1950,9 +1958,7 @@ where
                     .get(&target.thread_id)
                     .copied()
                     .filter(|&(_, max_ts)| max_ts > 0)
-                    .map_or((0_i64, false), |(_, max_ts)| {
-                        (max_ts.saturating_add(1), true)
-                    });
+                    .map_or((0_i64, false), |(_, max_ts)| (max_ts.saturating_add(1), true));
                 if is_incremental && target.remote_last_ts > 0 && from_ts > target.remote_last_ts {
                     continue;
                 }
@@ -1984,15 +1990,16 @@ where
                 stages.into_iter().enumerate()
             {
                 let filtered_queries;
-                let effective_queries: &[Sync2QuerySpec] = if stage_idx == 1
-                    && !empty_502_partitions.is_empty()
-                {
-                    filtered_queries =
-                        filter_queries_excluding_partitions(stage_queries, &empty_502_partitions);
-                    &filtered_queries
-                } else {
-                    stage_queries
-                };
+                let effective_queries: &[Sync2QuerySpec] =
+                    if stage_idx == 1 && !empty_502_partitions.is_empty() {
+                        filtered_queries = filter_queries_excluding_partitions(
+                            stage_queries,
+                            &empty_502_partitions,
+                        );
+                        &filtered_queries
+                    } else {
+                        stage_queries
+                    };
                 if effective_queries.is_empty() {
                     continue;
                 }
@@ -2247,8 +2254,7 @@ where
                         });
                     }
                     if let Some(st) = last_mobile_sync_status().as_deref() {
-                        if st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại")
-                        {
+                        if st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại") {
                             phone_error_summary = Some(st.to_string());
                             set_last_phone_sync_error(Some(st.to_string()));
                             on_progress(1.0, st.to_string());
@@ -2322,8 +2328,7 @@ where
                     }
                     let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
                     if !ok && !v1_failed && !cancelled {
-                        let err =
-                            "⚠️ Hết thời gian chờ dữ liệu đồng bộ V1 từ điện thoại".to_string();
+                        let err = "⚠️ Hết thời gian chờ dữ liệu đồng bộ V1 từ điện thoại".to_string();
                         failure_reason = Some(SyncFailureReason::BatchTimeout);
                         phone_error_summary = Some(err.clone());
                         set_last_phone_sync_error(Some(err.clone()));
@@ -2567,20 +2572,19 @@ where
     let mut snapshot = threads.clone();
     let db_path_clone = db_path.clone();
     let uin_for_cache = uin_str.clone();
-    let (db_added, hydrated_threads) =
-        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
-            chat::with_account_storage_lock(|| {
-                let mut st = MessageStore::open(&db_path_clone)?;
-                if crate::account_manager::is_safe_uin(&uin_for_cache) {
-                    st.ensure_storage_owner(&uin_for_cache)?;
-                }
-                let n = store::persist_threads(&mut st, &snapshot)?;
-                let _ = st.hydrate_threads(&mut snapshot, 100);
-                chat::save_threads_cache_for(&uin_for_cache, &snapshot);
-                Ok((n, snapshot))
-            })
+    let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
+        chat::with_account_storage_lock(|| {
+            let mut st = MessageStore::open(&db_path_clone)?;
+            if crate::account_manager::is_safe_uin(&uin_for_cache) {
+                st.ensure_storage_owner(&uin_for_cache)?;
+            }
+            let n = store::persist_threads(&mut st, &snapshot)?;
+            let _ = st.hydrate_threads(&mut snapshot, 100);
+            chat::save_threads_cache_for(&uin_for_cache, &snapshot);
+            Ok((n, snapshot))
         })
-        .await??;
+    })
+    .await??;
     *threads = hydrated_threads;
     chat::resolve_thread_names(s, threads).await;
     chat::deduplicate_threads(threads, None);
@@ -2706,9 +2710,7 @@ impl TempDirGuard {
             }
         }
         Err(last_err
-            .unwrap_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp dir collision")
-            })
+            .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp dir collision"))
             .into())
     }
 
@@ -2743,7 +2745,7 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
+    for pair in bytes.chunks_exact(2) {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -2960,8 +2962,8 @@ pub fn decrypt_and_parse_v1_backup(
             anyhow::bail!("duplicate V1 backup TOC entry: {safe_name}");
         }
         let stem = safe_name.trim_end_matches(".db");
-        if let Some(group_id) = stem.strip_prefix("group_") {
-            if let Ok(gid) = group_id.parse::<i64>() {
+        if let Some(rest) = stem.strip_prefix("group_") {
+            if let Ok(gid) = rest.parse::<i64>() {
                 gids.push(gid);
             }
         } else if let Ok(fid) = stem.parse::<i64>() {
@@ -3612,7 +3614,8 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     let (ik, default_ek) = current_v2_keypairs()?;
     let ek = sync_id
         .and_then(|sid| {
-            SyncSessionRegistry::global().with_session(sid, |st| st.ephemeral_keypair().clone())
+            SyncSessionRegistry::global()
+                .with_session(sid, |st| st.ephemeral_keypair().clone())
         })
         .unwrap_or(default_ek);
 
@@ -3707,9 +3710,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
         None,
         &encoded_record,
     ) {
-        anyhow::bail!(
-            "sync V2 session record was not published; active account changed during import"
-        );
+        anyhow::bail!("sync V2 session record was not published; active account changed during import");
     }
     Ok((meta, imported))
 }
@@ -3747,7 +3748,10 @@ static CURRENT_V2_SESSION: std::sync::Mutex<CurrentV2SessionSlot> =
 
 /// Snapshot the current reset generation of [`CURRENT_V2_SESSION`] before async/blocking work.
 pub fn current_v2_session_generation() -> u64 {
-    CURRENT_V2_SESSION.lock().map(|g| g.generation).unwrap_or(0)
+    CURRENT_V2_SESSION
+        .lock()
+        .map(|g| g.generation)
+        .unwrap_or(0)
 }
 
 /// Returns `true` if a Sync V2 session record is currently published in memory.
@@ -3812,13 +3816,13 @@ struct SyncV2RunState {
 }
 
 static ACTIVE_V2_SYNC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static SYNC_V2_RUN_STATE: std::sync::Mutex<SyncV2RunState> =
-    std::sync::Mutex::new(SyncV2RunState {
-        run_gen: 1,
-        inflight: 0,
-        imported_count: 0,
-    });
-static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SYNC_V2_RUN_STATE: std::sync::Mutex<SyncV2RunState> = std::sync::Mutex::new(SyncV2RunState {
+    run_gen: 1,
+    inflight: 0,
+    imported_count: 0,
+});
+static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
 static SYNC_V2_PENDING_LAST_AT_SECS: std::sync::atomic::AtomicU64 =
@@ -3881,7 +3885,10 @@ pub fn is_sync_v2_last_seen() -> bool {
 }
 
 pub fn sync_v2_inflight_count() -> usize {
-    SYNC_V2_RUN_STATE.lock().map(|st| st.inflight).unwrap_or(0)
+    SYNC_V2_RUN_STATE
+        .lock()
+        .map(|st| st.inflight)
+        .unwrap_or(0)
 }
 
 pub fn reset_sync_v2_imported_count() {
@@ -4013,13 +4020,11 @@ pub fn active_v2_sync_id() -> Option<String> {
 static SYNC_V2_BATCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-static PROCESSED_SYNC_V2_URLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static PROCESSED_SYNC_V2_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-static PROCESSED_BACKUP_URLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static PROCESSED_BACKUP_URLS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 static NOISED_TO_THREAD_ID: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (String, bool)>>,
@@ -4032,16 +4037,13 @@ static SYNC_V2_CONV_SESSION_IDS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-type DiscoveredSyncConvs = (
-    u64,
-    std::collections::HashMap<String, Vec<Sync2ConversationRecord>>,
-);
+static SYNC_V2_DISCOVERED_CONVS: std::sync::LazyLock<
+    std::sync::Mutex<(u64, std::collections::HashMap<String, Vec<Sync2ConversationRecord>>)>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashMap::new())));
 
-static SYNC_V2_DISCOVERED_CONVS: std::sync::LazyLock<std::sync::Mutex<DiscoveredSyncConvs>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashMap::new())));
-
-static PENDING_SYNC_MEDIA_ACTIONS: std::sync::LazyLock<std::sync::Mutex<Vec<serde_json::Value>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+static PENDING_SYNC_MEDIA_ACTIONS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<serde_json::Value>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 /// Queue a media sync action for post-sync submission via `/api/sync_action/media` (`16213`).
 pub fn queue_sync_media_action(action: serde_json::Value) {
@@ -4106,11 +4108,7 @@ fn record_discovered_conversations(
         if !account_still_active {
             return;
         }
-        state
-            .1
-            .entry(sync_id.to_string())
-            .or_default()
-            .extend(convs);
+        state.1.entry(sync_id.to_string()).or_default().extend(convs);
     }
 }
 
@@ -4153,7 +4151,9 @@ pub fn committed_phone_imports_for_run(send_phone_prompt: bool) -> usize {
 pub fn reset_for_account_switch() {
     PHONE_SYNC_CANCEL.store(true, Ordering::SeqCst);
     {
-        let mut ctrl = PHONE_SYNC_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctrl = PHONE_SYNC_CONTROL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         ctrl.active = None;
         PHONE_SYNC_IS_MANUAL.store(false, Ordering::SeqCst);
         PHONE_SYNC_RUNNING.store(false, Ordering::SeqCst);
@@ -4329,16 +4329,18 @@ pub fn remove_sync_v2_session(sync_id: &str) {
     clear_pending_sync_v2_batches(Some(sync_id));
 }
 
-/// Decompress, decode (`Sync2.Conversation.SyncChunk` or `Sync2.Message.SyncChunk`), normalize,
-/// and persist decrypted Sync V2 plaintext chunks inside a blocking worker thread using a single
-/// SQLite `conn.transaction()` scoped to the captured `uin`.
-fn decode_and_persist_sync_v2_plaintexts_blocking(
-    uin: &str,
-    my_name: &str,
+
+enum DecodedSyncV2Batch {
+    Empty,
+    Conversations(Vec<Sync2ConversationRecord>),
+    Messages(Sync2MessageChunk),
+}
+
+/// Decompress and decode Sync V2 plaintext chunks into either conversations or messages.
+fn decode_sync_v2_plaintexts_blocking(
     plaintext_chunks: Vec<Vec<u8>>,
     is_conv_session: bool,
-    noise_map: &ZNoiseIdMap,
-) -> Result<(usize, Vec<Sync2ConversationRecord>)> {
+) -> Result<DecodedSyncV2Batch> {
     let mut parts: Vec<u8> = Vec::new();
     for chunk in plaintext_chunks {
         if chunk.is_empty() {
@@ -4359,7 +4361,7 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
         }
     }
     if parts.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok(DecodedSyncV2Batch::Empty);
     }
     let decompressed =
         try_decompress_sync_payload_owned_with_limit(parts, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
@@ -4368,7 +4370,7 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
     if is_conv_session {
         let conv_chunk = decode_sync2_conversation_chunk(&decompressed)
             .map_err(|e| anyhow::anyhow!("decode conversation chunk failed: {e}"))?;
-        return Ok((0, conv_chunk.conversations));
+        return Ok(DecodedSyncV2Batch::Conversations(conv_chunk.conversations));
     }
 
     let msg_chunk = decode_sync2_message_chunk(&decompressed).map_err(|e| {
@@ -4377,15 +4379,52 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             decompressed.len()
         )
     })?;
-    drop(decompressed);
+    Ok(DecodedSyncV2Batch::Messages(msg_chunk))
+}
 
-    chat::with_account_storage_lock(|| -> Result<(usize, Vec<Sync2ConversationRecord>)> {
+fn seed_display_names_from_threads(threads: &[Thread], out: &mut HashMap<String, String>) {
+    for t in threads {
+        if !t.is_group {
+            let name = t.name.trim();
+            if !name.is_empty()
+                && !chat::is_placeholder_thread_name(name, &t.id)
+                && !is_opaque_global_sender_id(name)
+            {
+                out.entry(t.id.clone()).or_insert_with(|| name.to_string());
+            }
+        }
+        for m in &t.presentation.members {
+            let name = m.name.trim();
+            if !m.id.trim().is_empty()
+                && !name.is_empty()
+                && !is_opaque_global_sender_id(name)
+                && !name.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.entry(m.id.trim().to_string())
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+    }
+}
+
+/// Normalize and persist a decoded [`Sync2MessageChunk`] inside a blocking worker thread
+/// using a single SQLite transaction scoped to `uin`.
+fn persist_sync_v2_message_chunk_blocking(
+    uin: &str,
+    my_name: &str,
+    msg_chunk: Sync2MessageChunk,
+    noise_map: &ZNoiseIdMap,
+    resolved_sender_names: &HashMap<String, String>,
+) -> Result<usize> {
+    chat::with_account_storage_lock(|| -> Result<usize> {
         let db_path = store::db_path_for_account(uin);
         let mut store = MessageStore::open(&db_path)?;
         if crate::account_manager::is_safe_uin(uin) {
             store.ensure_storage_owner(uin)?;
         }
         let mut cached_threads = chat::load_threads_cache_for(uin);
+        let mut uid_to_name = resolved_sender_names.clone();
+        seed_display_names_from_threads(&cached_threads, &mut uid_to_name);
         let mut stored_threads: Vec<StoredThread> = Vec::new();
         let mut all_messages: Vec<StoredMessage> = Vec::new();
 
@@ -4425,7 +4464,9 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
                 .find(|t| cached_matches(t) && !t.is_group)
                 .map(|t| t.name.trim().to_owned())
                 .filter(|name| {
-                    !name.is_empty() && !chat::is_placeholder_thread_name(name, &thread_id)
+                    !name.is_empty()
+                        && !chat::is_placeholder_thread_name(name, &thread_id)
+                        && !is_opaque_global_sender_id(name)
                 })
                 .unwrap_or_default();
 
@@ -4433,13 +4474,14 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
                 Vec::with_capacity(part.messages.len());
             let mut max_ts: i64 = 0;
             for rec in &part.messages {
-                if let Some(sm) = sync2_message_to_stored_message(
+                if let Some(sm) = sync2_message_to_stored_message_with_names(
                     rec,
                     &part.id,
                     uin,
                     my_name,
                     &peer_thread_name,
                     noise_map,
+                    Some(&uid_to_name),
                 ) {
                     if sm.ts > max_ts {
                         max_ts = sm.ts;
@@ -4486,8 +4528,211 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
         };
         let _ = store.hydrate_threads(&mut cached_threads, 50);
         chat::save_threads_cache_for(uin, &cached_threads);
-        Ok((imported, Vec::new()))
+        Ok(imported)
     })
+}
+
+/// Decompress, decode (`Sync2.Conversation.SyncChunk` or `Sync2.Message.SyncChunk`), normalize,
+/// and persist decrypted Sync V2 plaintext chunks inside a blocking worker thread.
+fn decode_and_persist_sync_v2_plaintexts_blocking(
+    uin: &str,
+    my_name: &str,
+    plaintext_chunks: Vec<Vec<u8>>,
+    is_conv_session: bool,
+    noise_map: &ZNoiseIdMap,
+) -> Result<(usize, Vec<Sync2ConversationRecord>)> {
+    match decode_sync_v2_plaintexts_blocking(plaintext_chunks, is_conv_session)? {
+        DecodedSyncV2Batch::Empty => Ok((0, Vec::new())),
+        DecodedSyncV2Batch::Conversations(convs) => Ok((0, convs)),
+        DecodedSyncV2Batch::Messages(msg_chunk) => {
+            let empty_names = HashMap::new();
+            let imported = persist_sync_v2_message_chunk_blocking(
+                uin,
+                my_name,
+                msg_chunk,
+                noise_map,
+                &empty_names,
+            )?;
+            Ok((imported, Vec::new()))
+        }
+    }
+}
+
+/// Collect distinct numeric non-self sender/quote UIDs inside a [`Sync2MessageChunk`].
+fn collect_numeric_uids_in_chunk(
+    chunk: &Sync2MessageChunk,
+    self_uid: &str,
+    noise_map: &ZNoiseIdMap,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let self_t = self_uid.trim();
+    let mut push_uid = |raw: &str| {
+        let local = noise_map.resolve_to_local(raw).trim();
+        if !local.is_empty()
+            && local != "0"
+            && local != "-1"
+            && local != self_t
+            && local.bytes().all(|b| b.is_ascii_digit())
+            && seen.insert(local.to_string())
+        {
+            out.push(local.to_string());
+        }
+    };
+    for part in &chunk.partitions {
+        for rec in &part.messages {
+            push_uid(&rec.sender_id);
+            if let Some(q) = rec.meta.as_ref().and_then(|m| m.quote.as_ref()) {
+                push_uid(&q.owner_id);
+            }
+        }
+    }
+    out
+}
+
+/// Fetch display names for numeric `uids` not already present in `known_names`.
+async fn fetch_missing_sender_display_names(
+    s: &Session,
+    uids: &[String],
+    known_names: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let missing: Vec<String> = uids
+        .iter()
+        .filter(|u| !known_names.contains_key(u.as_str()))
+        .cloned()
+        .collect();
+    let mut resolved = HashMap::new();
+    for chunk in missing.chunks(50) {
+        if let Ok(profiles) = chat::get_mini_profiles(s, chunk).await {
+            for (uid, profile) in profiles {
+                if let Some(name) =
+                    chat::pick_str(&profile, &["displayName", "zaloName", "name", "display_name"])
+                {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty()
+                        && !is_opaque_global_sender_id(trimmed)
+                        && !trimmed.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        resolved.insert(uid, trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Decrypt any unresolved base32 `globalNoisedId` entries via `/api/gid/decrypt` (`cmd 12054`).
+async fn decrypt_missing_global_ids(
+    s: &Session,
+    raw_ids: Vec<String>,
+    noise_map: &mut ZNoiseIdMap,
+) -> HashMap<String, String> {
+    let mut unresolved: Vec<String> = raw_ids
+        .into_iter()
+        .filter(|g| noise_map.resolve_to_local(g) == g.as_str())
+        .collect();
+    for attempt in 0..2 {
+        if unresolved.is_empty() {
+            break;
+        }
+        let (decoded, err) = chat::decrypt_global_noise_ids_partial(s, &unresolved).await;
+        for (global, local) in decoded {
+            noise_map.insert_pair(&local, &global);
+        }
+        unresolved.retain(|g| noise_map.resolve_to_local(g) == g.as_str());
+        if let Some(err) = err {
+            crate::logger::log_sync(&format!(
+                "decrypt_global_noise_ids(senders) attempt {} failed (remaining={}): {err}",
+                attempt + 1,
+                unresolved.len()
+            ));
+        }
+    }
+    merge_sync_v2_noise_map(noise_map);
+    let mut gid_to_uid = HashMap::new();
+    for (g, l) in &noise_map.global_to_local {
+        if !l.is_empty() && l != "0" && l.bytes().all(|b| b.is_ascii_digit()) {
+            gid_to_uid.insert(g.clone(), l.clone());
+        }
+    }
+    gid_to_uid
+}
+
+/// Decrypt previously stored base32 `globalNoisedId` senders and resolve missing group member
+/// names in SQLite for `uin`, returning affected `thread_id` values.
+pub async fn repair_unresolved_global_senders_in_store(
+    s: &Session,
+    uin: &str,
+) -> Result<Vec<String>> {
+    if s.login.is_none() || !crate::account_manager::is_safe_uin(uin) {
+        return Ok(Vec::new());
+    }
+    let uin_owned = uin.to_string();
+    let (unresolved_gids, unnamed_uids, mut known_names) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            chat::with_account_storage_lock(|| -> Result<_> {
+                let db_path = store::db_path_for_account(&uin_owned);
+                let store = MessageStore::open(&db_path)?;
+                let gids = store.collect_unresolved_global_sender_ids()?;
+                let uids = store.collect_unnamed_group_sender_uids(500)?;
+                let cached = chat::load_threads_cache_for(&uin_owned);
+                let mut known = HashMap::new();
+                seed_display_names_from_threads(&cached, &mut known);
+                Ok((gids, uids, known))
+            })
+        })
+        .await??;
+
+    if unresolved_gids.is_empty() && unnamed_uids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut noise_map = snapshot_sync_v2_noise_map();
+    let gid_to_uid = if unresolved_gids.is_empty() {
+        HashMap::new()
+    } else {
+        decrypt_missing_global_ids(s, unresolved_gids, &mut noise_map).await
+    };
+
+    let mut candidate_uids: Vec<String> = Vec::new();
+    let mut seen_uids = HashSet::new();
+    for uid in gid_to_uid.values().chain(unnamed_uids.iter()) {
+        let trimmed = uid.trim();
+        if !trimmed.is_empty()
+            && trimmed != "0"
+            && trimmed != uin
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && seen_uids.insert(trimmed.to_string())
+        {
+            candidate_uids.push(trimmed.to_string());
+        }
+    }
+    let fetched_names = fetch_missing_sender_display_names(s, &candidate_uids, &known_names).await;
+    known_names.extend(fetched_names);
+
+    if gid_to_uid.is_empty() && known_names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let uin_write = uin.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        chat::with_account_storage_lock(|| -> Result<Vec<String>> {
+            let db_path = store::db_path_for_account(&uin_write);
+            let mut store = MessageStore::open(&db_path)?;
+            if crate::account_manager::is_safe_uin(&uin_write) {
+                store.ensure_storage_owner(&uin_write)?;
+            }
+            let affected = store.repair_global_sender_identities(&gid_to_uid, &known_names)?;
+            if !affected.is_empty() {
+                let mut cached = chat::load_threads_cache_for(&uin_write);
+                let _ = store.hydrate_threads(&mut cached, 50);
+                chat::save_threads_cache_for(&uin_write, &cached);
+            }
+            Ok(affected)
+        })
+    })
+    .await?
 }
 
 /// Download, decrypt, decompress, normalize, and persist a Sync V2 message batch (`batchType == 1`).
@@ -4534,10 +4779,10 @@ pub(crate) async fn import_sync_v2_messages_inner(
         .map(|l| l.display_name.clone())
         .unwrap_or_else(|| "Tôi".into());
     let is_conv_session = sync_id.is_some_and(is_sync_v2_conv_session);
-    let noise_map = snapshot_sync_v2_noise_map();
+    let mut noise_map = snapshot_sync_v2_noise_map();
+    let uin_decode = uin.clone();
 
-    let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
-    let (imported, convs) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (decoded, mut known_names) = tokio::task::spawn_blocking(move || -> Result<(DecodedSyncV2Batch, HashMap<String, String>)> {
         let frames = split_sync_v2_frames(&bytes)?;
         if frames.is_empty() {
             anyhow::bail!("gói sync rỗng (không có frame nào)");
@@ -4551,16 +4796,46 @@ pub(crate) async fn import_sync_v2_messages_inner(
             plaintexts.push(plaintext);
         }
         drop(bytes);
-        decode_and_persist_sync_v2_plaintexts_blocking(
-            &uin,
-            &my_name,
-            plaintexts,
-            is_conv_session,
-            &noise_map,
-        )
+        let decoded = decode_sync_v2_plaintexts_blocking(plaintexts, is_conv_session)?;
+        let mut known_names = HashMap::new();
+        if matches!(decoded, DecodedSyncV2Batch::Messages(_)) {
+            let cached_for_names =
+                chat::with_account_storage_lock(|| chat::load_threads_cache_for(&uin_decode));
+            seed_display_names_from_threads(&cached_for_names, &mut known_names);
+        }
+        Ok((decoded, known_names))
     })
     .await??;
-    drop(_batch_guard);
+
+    let (imported, convs) = match decoded {
+        DecodedSyncV2Batch::Empty => (0, Vec::new()),
+        DecodedSyncV2Batch::Conversations(convs) => (0, convs),
+        DecodedSyncV2Batch::Messages(msg_chunk) => {
+            let unresolved_gids =
+                collect_unresolved_sync2_message_global_ids(&msg_chunk, &noise_map);
+            if !unresolved_gids.is_empty() {
+                let _ = decrypt_missing_global_ids(s, unresolved_gids, &mut noise_map).await;
+            }
+            let candidate_uids = collect_numeric_uids_in_chunk(&msg_chunk, &uin, &noise_map);
+            let fetched_names =
+                fetch_missing_sender_display_names(s, &candidate_uids, &known_names).await;
+            known_names.extend(fetched_names);
+
+            let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
+            let imported = tokio::task::spawn_blocking(move || -> Result<usize> {
+                persist_sync_v2_message_chunk_blocking(
+                    &uin,
+                    &my_name,
+                    msg_chunk,
+                    &noise_map,
+                    &known_names,
+                )
+            })
+            .await??;
+            drop(_batch_guard);
+            (imported, Vec::new())
+        }
+    };
     drop(_dl_permit);
 
     if let Some(sid) = sync_id {

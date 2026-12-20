@@ -364,6 +364,20 @@ impl ResourceLru {
     ) -> Vec<String> {
         self.insert_with_policy(key, bytes, protected, true)
     }
+    /// Insert `key` and protect it, together with everything already in `painted`, from the
+    /// eviction this insert triggers. `painted` holds the textures drawn last frame; the new key
+    /// joins it until the next frame replaces the set. When the textures on screen already exceed
+    /// the budget, textures arriving in the same batch would otherwise evict each other before
+    /// their first paint, get re-requested and reload forever.
+    pub fn insert_until_painted(
+        &mut self,
+        key: String,
+        bytes: u64,
+        painted: &mut std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        painted.insert(key.clone());
+        self.insert_protecting(key, bytes, painted)
+    }
     /// Evict oldest entries not in `protected` until `used <= target_budget`.
     pub fn shrink_to_budget(
         &mut self,

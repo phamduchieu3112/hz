@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use zalo_rust::gui::{
     clamp_progress_fraction, clickable_row_with_bg, hd_cache_key, image_viewer_fetch_exhausted,
-    image_viewer_wheel_zoom, run_bounded_pipe_command, toast_has_leading_icon,
-    IMAGE_VIEWER_WHEEL_ZOOM_STEP,
+    image_viewer_wheel_zoom, load_app_icon, load_app_icon_with_badge, run_bounded_pipe_command,
+    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 
 #[test]
@@ -261,4 +261,59 @@ fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
         image_viewer_wheel_zoom(8.0, 0.3, notch * 3.0, notch),
         (8.0, 0.0)
     );
+}
+
+#[test]
+fn app_icon_and_unread_badge_rasterize_from_svg_while_png_remains_intact() {
+    let icon = load_app_icon().expect("SVG app icon must rasterize cleanly");
+    assert_eq!(icon.width, 256);
+    assert_eq!(icon.height, 256);
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+
+    let px_at = |rgba: &[u8], w: u32, x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    // Rounded corners (`rx="116"` in 512x512) must remain transparent, not white-filled.
+    assert_eq!(px_at(&icon.rgba, icon.width, 0, 0)[3], 0);
+
+    // Top-center background must be opaque blue matching `#0072FF`.
+    let bg_px = px_at(&icon.rgba, icon.width, 128, 12);
+    assert_eq!(bg_px[3], 255);
+    assert!(bg_px[0] < 20 && bg_px[2] > 200, "unexpected bg pixel: {bg_px:?}");
+
+    // Center artwork must include bright white pixels and cyan accent pixels.
+    let mut has_bright_white = false;
+    let mut has_cyan = false;
+    for y in 32..224_u32 {
+        for x in 32..224_u32 {
+            let [r, g, b, a] = px_at(&icon.rgba, icon.width, x, y);
+            if a == 255 && r > 240 && g > 240 && b > 240 {
+                has_bright_white = true;
+            }
+            if a == 255 && r < 30 && g > 140 && b > 220 {
+                has_cyan = true;
+            }
+        }
+    }
+    assert!(has_bright_white, "expected bright white artwork in SVG logo");
+    assert!(has_cyan, "expected cyan accent strokes in SVG logo");
+
+    // Unread badge version must render at 64x64 with opaque red badge pixels in top-right quadrant.
+    let badged = load_app_icon_with_badge(5).expect("SVG icon with unread badge must render");
+    assert_eq!(badged.width, 64);
+    assert_eq!(badged.height, 64);
+    assert_eq!(badged.rgba.len(), 64 * 64 * 4);
+    let has_red_badge = (0..32_u32).any(|y| {
+        (32..64_u32).any(|x| {
+            let [r, g, b, a] = px_at(&badged.rgba, badged.width, x, y);
+            a == 255 && r > 200 && g < 80 && b < 80
+        })
+    });
+    assert!(has_red_badge, "expected red unread badge in top-right quadrant");
+
+    let png_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/assets/app_icon.png");
+    let png_meta = std::fs::metadata(&png_path).expect("src/assets/app_icon.png must remain on disk");
+    assert!(png_meta.len() > 0, "src/assets/app_icon.png must remain non-empty");
 }

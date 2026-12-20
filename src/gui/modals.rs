@@ -719,6 +719,7 @@ enum PhoneSyncUiAction {
 fn render_phone_sync_controls_ui(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
+    lang: UiLang,
     phone_sync_progress: f32,
     phone_sync_status: &str,
     phone_sync_last_report: Option<&crate::history_sync::PhoneSyncReport>,
@@ -734,7 +735,12 @@ fn render_phone_sync_controls_ui(
             0.05
         };
         let pct = (safe_prog * 100.0).round() as u32;
-        render_labeled_progress_bar(ui, safe_prog, &format!("Tiến độ đồng bộ: {pct}%"), pal);
+        let prog_label = if lang.is_english() {
+            format!("Sync progress: {pct}%")
+        } else {
+            format!("Tiến độ đồng bộ: {pct}%")
+        };
+        render_labeled_progress_bar(ui, safe_prog, &prog_label, pal);
         if let Some(snap) = live_snapshot.as_ref() {
             ui.add_space(6.0);
             let (step_label, step_color) = match &snap.step {
@@ -845,17 +851,32 @@ fn render_phone_sync_controls_ui(
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if settings_btn_secondary(ui, format!("{} Gửi lại yêu cầu", lucide::REFRESH), pal)
-                .clicked()
+            if settings_btn_secondary(
+                ui,
+                format!("{} {}", lucide::REFRESH, lang.pick("Gửi lại yêu cầu", "Resend request")),
+                pal,
+            )
+            .clicked()
             {
                 action = PhoneSyncUiAction::Resend;
             }
-            if settings_btn_danger(ui, "Dừng đồng bộ điện thoại", pal).clicked() {
+            if settings_btn_danger(
+                ui,
+                lang.pick("Dừng đồng bộ điện thoại", "Stop phone sync"),
+                pal,
+            )
+            .clicked()
+            {
                 action = PhoneSyncUiAction::Cancel;
             }
         });
     } else {
-        if settings_btn_primary(ui, format!("{} Bắt đầu đồng bộ", lucide::REFRESH), pal).clicked()
+        if settings_btn_primary(
+            ui,
+            format!("{} {}", lucide::REFRESH, lang.sync_start_btn()),
+            pal,
+        )
+        .clicked()
         {
             action = PhoneSyncUiAction::Start;
         }
@@ -910,6 +931,7 @@ impl ZaloGuiApp {
             return;
         }
 
+        let lang = self.ui_lang();
         let mut close_menu = false;
         let mut do_logout = false;
         let mut do_wipe = false;
@@ -928,7 +950,7 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         ui.set_width(220.0);
                         let display_user = if self.user_name.is_empty() {
-                            "Người dùng Zalo"
+                            lang.pick("Người dùng Zalo", "Zalo User")
                         } else {
                             &self.user_name
                         };
@@ -943,7 +965,7 @@ impl ZaloGuiApp {
                             ui.painter()
                                 .circle_filled(dr.center(), 3.8, pal.accent_online);
                             ui.label(
-                                RichText::new("Đang hoạt động")
+                                RichText::new(lang.profile_active())
                                     .size(11.5)
                                     .color(pal.text_secondary),
                             );
@@ -960,7 +982,7 @@ impl ZaloGuiApp {
                         ui.separator();
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Tài khoản đã đăng nhập")
+                            RichText::new(lang.profile_signed_in_accounts())
                                 .size(10.5)
                                 .color(pal.text_muted),
                         );
@@ -1031,7 +1053,7 @@ impl ZaloGuiApp {
                             if !is_current
                                 && resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Chuyển sang tài khoản này")
+                                    .on_hover_text(lang.pick("Chuyển sang tài khoản này", "Switch to this account"))
                                     .clicked()
                             {
                                 switch_target = Some(acc.uin.clone());
@@ -1060,13 +1082,16 @@ impl ZaloGuiApp {
                             ui.painter().text(
                                 Pos2::new(row.left() + 40.0, row.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "Thêm tài khoản",
+                                lang.pick("Thêm tài khoản", "Add account"),
                                 FontId::proportional(12.5),
                                 pal.primary_hover,
                             );
                             if resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Đăng nhập thêm tài khoản bằng mã QR hoặc số điện thoại")
+                                .on_hover_text(lang.pick(
+                                    "Đăng nhập thêm tài khoản bằng mã QR hoặc số điện thoại",
+                                    "Sign in to another account via QR code or phone number",
+                                ))
                                 .clicked()
                             {
                                 add_account = true;
@@ -1080,7 +1105,7 @@ impl ZaloGuiApp {
                             .add_sized(
                                 [200.0, 28.0],
                                 egui::Button::new(
-                                    RichText::new(format!("{}  Quản lý tài khoản", lucide::USER))
+                                    RichText::new(format!("{}  {}", lucide::USER, lang.settings_header_account()))
                                         .size(12.2)
                                         .color(pal.text_primary),
                                 )
@@ -1098,9 +1123,13 @@ impl ZaloGuiApp {
                             .add_sized(
                                 [200.0, 28.0],
                                 egui::Button::new(
-                                    RichText::new(format!("{}  Nhật ký & Hồ sơ Social", lucide::NEWSPAPER))
-                                        .size(12.2)
-                                        .color(pal.text_primary),
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        lucide::NEWSPAPER,
+                                        lang.pick("Nhật ký & Hồ sơ Social", "Feed & Social Profile")
+                                    ))
+                                    .size(12.2)
+                                    .color(pal.text_primary),
                                 )
                                 .fill(Color32::TRANSPARENT),
                             )
@@ -1116,27 +1145,36 @@ impl ZaloGuiApp {
                             .add_sized(
                                 [200.0, 28.0],
                                 egui::Button::new(
-                                    RichText::new(format!("{}  Làm mới hội thoại", lucide::REFRESH))
-                                        .size(12.2)
-                                        .color(pal.text_primary),
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        lucide::REFRESH,
+                                        lang.pick("Làm mới hội thoại", "Refresh conversations")
+                                    ))
+                                    .size(12.2)
+                                    .color(pal.text_primary),
                                 )
                                 .fill(Color32::TRANSPARENT),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Làm mới danh bạ, nhóm và tin nhắn mới từ máy chủ Zalo")
+                            .on_hover_text(lang.pick(
+                                "Làm mới danh bạ, nhóm và tin nhắn mới từ máy chủ Zalo",
+                                "Refresh contacts, groups, and recent messages from Zalo servers",
+                            ))
                             .clicked()
                         {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::RefreshThreadsManual);
                             }
-                            self.status_msg = "⏳ Đang làm mới danh sách hội thoại…".into();
+                            self.status_msg = lang
+                                .pick("⏳ Đang làm mới danh sách hội thoại…", "⏳ Refreshing conversations…")
+                                .into();
                             close_menu = true;
                         }
 
                         let theme_lbl = if self.dark_mode {
-                            format!("{}  Chuyển giao diện Sáng", lucide::SUN)
+                            format!("{}  {}", lucide::SUN, lang.pick("Chuyển giao diện Sáng", "Switch to Light Theme"))
                         } else {
-                            format!("{}  Chuyển giao diện Tối", lucide::MOON)
+                            format!("{}  {}", lucide::MOON, lang.pick("Chuyển giao diện Tối", "Switch to Dark Theme"))
                         };
                         if ui
                             .add_sized(
@@ -1160,8 +1198,9 @@ impl ZaloGuiApp {
                             .unwrap_or(false);
                         let upd_lbl = if has_upd {
                             format!(
-                                "{}  Cập nhật mới (v{})",
+                                "{}  {} (v{})",
                                 lucide::SPARKLES,
+                                lang.pick("Cập nhật mới", "Update available"),
                                 self.update_info
                                     .as_ref()
                                     .map(|u| u.latest_version.as_str())
@@ -1169,8 +1208,9 @@ impl ZaloGuiApp {
                             )
                         } else {
                             format!(
-                                "{}  Kiểm tra cập nhật (v{})",
+                                "{}  {} (v{})",
                                 lucide::REFRESH,
+                                lang.pick("Kiểm tra cập nhật", "Check for updates"),
                                 env!("CARGO_PKG_VERSION")
                             )
                         };
@@ -1315,7 +1355,7 @@ impl ZaloGuiApp {
         }
 
         if do_logout {
-            // Issue #130: Ask for confirmation before logging out.
+            close_menu = true;
             self.logout_confirm_open = true;
         }
         if do_wipe {
@@ -1405,6 +1445,7 @@ impl ZaloGuiApp {
             return;
         }
 
+        let lang = self.ui_lang();
         let phone_busy =
             crate::history_sync::PHONE_SYNC_RUNNING.load(std::sync::atomic::Ordering::Relaxed);
         let history_busy = crate::history_sync::RUNNING.load(std::sync::atomic::Ordering::Relaxed);
@@ -1421,15 +1462,20 @@ impl ZaloGuiApp {
         let (has_err, has_warn) = sync_report_has_issue(self.phone_sync_last_report.as_ref());
         let (badge_text, badge_color) = if phone_busy {
             let pct = (clamp_progress_fraction(self.phone_sync_progress) * 100.0).round() as u32;
-            (format!("Đang đồng bộ {pct}%"), pal.accent_online)
+            let s = if lang.is_english() {
+                format!("Syncing {pct}%")
+            } else {
+                format!("Đang đồng bộ {pct}%")
+            };
+            (s, pal.accent_online)
         } else if history_busy {
-            ("Nhóm & Cloud".to_string(), pal.primary_hover)
+            (lang.pick("Nhóm & Cloud", "Groups & Cloud").to_string(), pal.primary_hover)
         } else if has_err {
-            ("Lỗi gần nhất".to_string(), pal.danger_text)
+            (lang.pick("Lỗi gần nhất", "Last error").to_string(), pal.danger_text)
         } else if has_warn {
-            ("Cảnh báo".to_string(), pal.warning)
+            (lang.pick("Cảnh báo", "Warning").to_string(), pal.warning)
         } else {
-            ("Sẵn sàng".to_string(), pal.text_secondary)
+            (lang.pick("Sẵn sàng", "Ready").to_string(), pal.text_secondary)
         };
 
         let mut close_popover = false;
@@ -1452,7 +1498,7 @@ impl ZaloGuiApp {
                         ui.set_width(pop_w);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Đồng bộ tin nhắn")
+                                RichText::new(lang.sync_center_title())
                                     .size(14.0)
                                     .color(pal.text_primary)
                                     .strong(),
@@ -1484,7 +1530,7 @@ impl ZaloGuiApp {
                                         .rounding(Rounding::same(6.0)),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Đóng")
+                                    .on_hover_text(lang.pick("Đóng", "Close"))
                                     .clicked()
                                 {
                                     close_popover = true;
@@ -1503,16 +1549,17 @@ impl ZaloGuiApp {
                             .show(ui, |ui| {
                                 ui.set_width(pop_w);
                                 ui.label(
-                                    RichText::new("Đồng bộ từ điện thoại")
+                                    RichText::new(lang.sync_from_phone_title())
                                         .size(13.0)
                                         .color(pal.text_primary)
                                         .strong(),
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(lang.pick(
                                         "Cập nhật tin nhắn cá nhân và nhóm gần đây từ Zalo trên điện thoại (Sync V2/V1).",
-                                    )
+                                        "Pull recent direct and group messages from Zalo on your phone (Sync V2/V1).",
+                                    ))
                                     .size(11.8)
                                     .color(pal.text_secondary),
                                 );
@@ -1520,6 +1567,7 @@ impl ZaloGuiApp {
                                 phone_action = render_phone_sync_controls_ui(
                                     ui,
                                     pal,
+                                    lang,
                                     self.phone_sync_progress,
                                     &self.phone_sync_status,
                                     self.phone_sync_last_report.as_ref(),
@@ -1530,16 +1578,19 @@ impl ZaloGuiApp {
                                 ui.add_space(8.0);
 
                                 ui.label(
-                                    RichText::new("Đồng bộ Nhóm & Cloud của tôi")
+                                    RichText::new(lang.sync_groups_cloud_title())
                                         .size(13.0)
                                         .color(pal.text_primary)
                                         .strong(),
                                 );
                                 ui.add_space(3.0);
+                                let saved_summary = if lang.is_english() {
+                                    format!("Saved {total_threads} conversations ({total_msgs} messages) locally.")
+                                } else {
+                                    format!("Đã lưu {total_threads} hội thoại ({total_msgs} tin nhắn) trên máy.")
+                                };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Đã lưu {total_threads} hội thoại ({total_msgs} tin nhắn) trên máy."
-                                    ))
+                                    RichText::new(saved_summary)
                                     .size(11.8)
                                     .color(pal.text_secondary),
                                 );
@@ -1551,21 +1602,21 @@ impl ZaloGuiApp {
                                             .size(12.2),
                                     );
                                     ui.add_space(6.0);
-                                    if settings_btn_danger(ui, "Dừng", pal).clicked() {
+                                    if settings_btn_danger(ui, lang.pick("Dừng", "Stop"), pal).clicked() {
                                         stop_group_cloud = true;
                                     }
                                 } else {
                                     ui.horizontal_wrapped(|ui| {
                                         if settings_btn_primary(
                                             ui,
-                                            format!("{} Đồng bộ Nhóm & Cloud", lucide::REFRESH),
+                                            format!("{} {}", lucide::REFRESH, lang.sync_groups_cloud_btn()),
                                             pal,
                                         )
                                         .clicked()
                                         {
                                             start_group_cloud = true;
                                         }
-                                        if settings_btn_secondary(ui, "Làm mới danh sách", pal)
+                                        if settings_btn_secondary(ui, lang.sync_refresh_list_btn(), pal)
                                             .clicked()
                                         {
                                             refresh_threads = true;
@@ -1579,7 +1630,7 @@ impl ZaloGuiApp {
 
                                 if settings_btn_accent(
                                     ui,
-                                    format!("{} Mở Cài đặt đồng bộ & Nhập sao lưu…", lucide::SETTINGS),
+                                    format!("{} {}", lucide::SETTINGS, lang.sync_open_settings_btn()),
                                     pal,
                                 )
                                 .clicked()
@@ -2401,9 +2452,19 @@ impl ZaloGuiApp {
         }
         if let Some(path) = reveal_path {
             if reveal_clicked {
-                super::reveal_in_file_manager(&path);
+                // A saved folder (a whole album) opens itself; a saved file is selected inside
+                // its parent folder. Checked on click only, never per frame.
+                let opened = if std::path::Path::new(&path).is_dir() {
+                    crate::storage_manager::try_open_in_file_manager(std::path::Path::new(&path))
+                } else {
+                    super::reveal_in_file_manager(&path);
+                    Ok(())
+                };
                 self.toast_notice = None;
                 self.toast_reveal_path = None;
+                if let Err(e) = opened {
+                    self.show_toast(e);
+                }
                 return;
             }
         }
@@ -2851,7 +2912,9 @@ impl ZaloGuiApp {
             return;
         }
 
+        let lang = self.ui_lang();
         let mut open = true;
+        let mut language_changed_to: Option<UiLang> = None;
         let screen = ctx.screen_rect();
         let win_w = (screen.width() * 0.90)
             .min(screen.width() - 16.0)
@@ -2975,7 +3038,7 @@ impl ZaloGuiApp {
                                 ui.painter().text(
                                     Pos2::new(hdr_r.left() + 18.0, hdr_r.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    "Cài đặt",
+                                    lang.settings_title(),
                                     FontId::new(15.0, font_family_semibold()),
                                     pal.text_primary,
                                 );
@@ -2998,20 +3061,20 @@ impl ZaloGuiApp {
                                                 ui.set_width(tab_w);
                                                 let groups: [&[(SettingsTab, &str, &str)]; 3] = [
                                                     &[
-                                                        (SettingsTab::General, lucide::SETTINGS, "Cài đặt chung"),
-                                                        (SettingsTab::Account, lucide::USER, "Tài khoản"),
-                                                        (SettingsTab::Privacy, lucide::LOCK, "Quyền riêng tư"),
+                                                        (SettingsTab::General, lucide::SETTINGS, lang.settings_tab_general()),
+                                                        (SettingsTab::Account, lucide::USER, lang.settings_tab_account()),
+                                                        (SettingsTab::Privacy, lucide::LOCK, lang.settings_tab_privacy()),
                                                     ],
                                                     &[
-                                                        (SettingsTab::Appearance, lucide::PAINTBRUSH, "Giao diện"),
-                                                        (SettingsTab::Notifications, lucide::BELL, "Thông báo"),
-                                                        (SettingsTab::Messages, lucide::MESSAGE_SQUARE, "Tin nhắn"),
-                                                        (SettingsTab::Utilities, lucide::SLIDERS, "Tiện ích"),
+                                                        (SettingsTab::Appearance, lucide::PAINTBRUSH, lang.settings_tab_appearance()),
+                                                        (SettingsTab::Notifications, lucide::BELL, lang.settings_tab_notifications()),
+                                                        (SettingsTab::Messages, lucide::MESSAGE_SQUARE, lang.settings_tab_messages()),
+                                                        (SettingsTab::Utilities, lucide::SLIDERS, lang.settings_tab_utilities()),
                                                     ],
                                                     &[
-                                                        (SettingsTab::Sync, lucide::REFRESH, "Đồng bộ tin nhắn"),
-                                                        (SettingsTab::DataStorage, lucide::FOLDER_OPEN, "Quản lý dữ liệu"),
-                                                        (SettingsTab::Update, lucide::SPARKLES, "Cập nhật"),
+                                                        (SettingsTab::Sync, lucide::REFRESH, lang.settings_tab_sync()),
+                                                        (SettingsTab::DataStorage, lucide::FOLDER_OPEN, lang.settings_tab_data_storage()),
+                                                        (SettingsTab::Update, lucide::SPARKLES, lang.settings_tab_update()),
                                                     ],
                                                 ];
                                                 let active_icon_col = if pal.is_dark {
@@ -3136,13 +3199,13 @@ impl ZaloGuiApp {
                                 ui.painter().text(
                                     Pos2::new(lo_rect.left() + 36.0, lo_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    "Đăng xuất",
+                                    lang.settings_logout(),
                                     FontId::new(12.5, font_family_semibold()),
                                     pal.danger_text,
                                 );
                                 if lo_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Đăng xuất khỏi tài khoản Zalo hiện tại")
+                                    .on_hover_text(lang.settings_logout_tooltip())
                                     .clicked()
                                 {
                                     do_logout = true;
@@ -3178,16 +3241,16 @@ impl ZaloGuiApp {
                                     Sense::hover(),
                                 );
                                 let tab_title = match self.settings_tab {
-                                    SettingsTab::General => "Cài đặt chung",
-                                    SettingsTab::Account => "Quản lý tài khoản",
-                                    SettingsTab::Privacy => "Quyền riêng tư",
-                                    SettingsTab::Sync => "Đồng bộ tin nhắn",
-                                    SettingsTab::DataStorage => "Quản lý dữ liệu",
-                                    SettingsTab::Appearance => "Giao diện",
-                                    SettingsTab::Notifications => "Thông báo",
-                                    SettingsTab::Messages => "Tin nhắn",
-                                    SettingsTab::Utilities => "Tiện ích",
-                                    SettingsTab::Update => "Cập nhật",
+                                    SettingsTab::General => lang.settings_tab_general(),
+                                    SettingsTab::Account => lang.settings_header_account(),
+                                    SettingsTab::Privacy => lang.settings_tab_privacy(),
+                                    SettingsTab::Sync => lang.settings_tab_sync(),
+                                    SettingsTab::DataStorage => lang.settings_tab_data_storage(),
+                                    SettingsTab::Appearance => lang.settings_tab_appearance(),
+                                    SettingsTab::Notifications => lang.settings_tab_notifications(),
+                                    SettingsTab::Messages => lang.settings_tab_messages(),
+                                    SettingsTab::Utilities => lang.settings_tab_utilities(),
+                                    SettingsTab::Update => lang.settings_tab_update(),
                                 };
                                 ui.painter().text(
                                     Pos2::new(chdr_r.left() + content_pad_x, chdr_r.center().y),
@@ -3266,8 +3329,11 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Danh bạ",
-                                                                Some("Tùy chọn danh sách liên hệ hiển thị trong danh bạ"),
+                                                                lang.pick("Danh bạ", "Contacts"),
+                                                                Some(lang.pick(
+                                                                    "Tùy chọn danh sách liên hệ hiển thị trong danh bạ",
+                                                                    "Choose which contacts appear in your Contacts list",
+                                                                )),
                                                                 None,
                                                                 pal,
                                                             );
@@ -3278,22 +3344,24 @@ impl ZaloGuiApp {
                                                                     ui,
                                                                     card_w,
                                                                     self.settings.show_all_contacts,
-                                                                    "Hiển thị tất cả danh bạ",
+                                                                    lang.pick("Hiển thị tất cả danh bạ", "Show all contacts"),
                                                                     None,
                                                                     pal,
                                                                 ) {
                                                                     self.settings.show_all_contacts = true;
+                                                                    self.settings.save();
                                                                 }
                                                                 settings_row_divider(ui, card_w, pal);
                                                                 if settings_radio_row(
                                                                     ui,
                                                                     card_w,
                                                                     !self.settings.show_all_contacts,
-                                                                    "Chỉ hiển thị bạn bè đang sử dụng Zalo",
+                                                                    lang.pick("Chỉ hiển thị bạn bè đang sử dụng Zalo", "Show only friends using Zalo"),
                                                                     None,
                                                                     pal,
                                                                 ) {
                                                                     self.settings.show_all_contacts = false;
+                                                                    self.settings.save();
                                                                 }
                                                             });
 
@@ -3301,7 +3369,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Ngôn ngữ & Dịch thuật",
+                                                                lang.pick("Ngôn ngữ & Dịch thuật", "Language & Translation"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -3313,21 +3381,29 @@ impl ZaloGuiApp {
                                                                     ui.set_width(card_w);
                                                                     ui.horizontal(|ui| {
                                                                         ui.label(
-                                                                            RichText::new("Ngôn ngữ hiển thị")
+                                                                            RichText::new(lang.pick("Ngôn ngữ hiển thị", "Display language"))
                                                                                 .color(pal.text_primary)
                                                                                 .size(13.0),
                                                                         );
                                                                         ui.with_layout(
                                                                             Layout::right_to_left(Align::Center),
                                                                             |ui| {
+                                                                                let prev_lang = self.settings.language.clone();
                                                                                 egui::ComboBox::from_id_salt("setting_lang_combo")
                                                                                     .width(156.0)
                                                                                     .truncate()
-                                                                                    .selected_text(&self.settings.language)
+                                                                                    .selected_text(lang.canonical_setting())
                                                                                     .show_ui(ui, |ui| {
                                                                                         ui.selectable_value(&mut self.settings.language, "Tiếng Việt".into(), "Tiếng Việt");
                                                                                         ui.selectable_value(&mut self.settings.language, "English".into(), "English");
                                                                                     });
+                                                                                if self.settings.language != prev_lang {
+                                                                                    let next_lang = UiLang::from_setting(&self.settings.language);
+                                                                                    self.settings.language = next_lang.canonical_setting().to_owned();
+                                                                                    self.settings.save();
+                                                                                    language_changed_to = Some(next_lang);
+                                                                                    ctx.request_repaint();
+                                                                                }
                                                                             },
                                                                         );
                                                                     });
@@ -3337,7 +3413,7 @@ impl ZaloGuiApp {
                                                                     ui.set_width(card_w);
                                                                     ui.horizontal(|ui| {
                                                                         ui.label(
-                                                                            RichText::new("Dịch tin nhắn sang ngôn ngữ")
+                                                                            RichText::new(lang.pick("Dịch tin nhắn sang ngôn ngữ", "Translate messages to"))
                                                                                 .color(pal.text_primary)
                                                                                 .size(13.0),
                                                                         );
@@ -3367,7 +3443,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Khởi động & Lưu trữ",
+                                                                lang.pick("Khởi động & Lưu trữ", "Startup & Storage"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -3378,7 +3454,7 @@ impl ZaloGuiApp {
                                                                 settings_toggle_row(
                                                                     ui,
                                                                     card_w,
-                                                                    "Khởi động Zalo khi mở máy",
+                                                                    lang.pick("Khởi động Zalo khi mở máy", "Launch Zalo on system startup"),
                                                                     None,
                                                                     &mut self.settings.autostart_on_boot,
                                                                     pal,
@@ -3386,16 +3462,25 @@ impl ZaloGuiApp {
                                                                 settings_row_divider(ui, card_w, pal);
                                                                 let previous_close_to_tray = self.settings.close_to_tray;
                                                                 let close_to_tray_desc = if cfg!(target_os = "macos") {
-                                                                    "Nhấn nút đóng (X) sẽ thu nhỏ ứng dụng xuống Dock thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                                    lang.pick(
+                                                                        "Nhấn nút đóng (X) sẽ thu nhỏ ứng dụng xuống Dock thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)",
+                                                                        "Clicking Close (X) minimizes the app to the Dock instead of quitting (Ctrl+Q to quit)",
+                                                                    )
                                                                 } else if cfg!(target_os = "linux") {
-                                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống khi phiên làm việc hỗ trợ khay (X11); trên Wayland hoặc khi không có khay ứng dụng sẽ thoát (Ctrl+Q để thoát hẳn)"
+                                                                    lang.pick(
+                                                                        "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống khi phiên làm việc hỗ trợ khay (X11); trên Wayland hoặc khi không có khay ứng dụng sẽ thoát (Ctrl+Q để thoát hẳn)",
+                                                                        "Clicking Close (X) hides the app to the system tray on supported sessions (X11); on Wayland or without a tray it exits (Ctrl+Q to quit)",
+                                                                    )
                                                                 } else {
-                                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                                    lang.pick(
+                                                                        "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)",
+                                                                        "Clicking Close (X) hides the app to the system tray instead of quitting (Ctrl+Q to quit)",
+                                                                    )
                                                                 };
                                                                 settings_toggle_row(
                                                                     ui,
                                                                     card_w,
-                                                                    "Thu nhỏ xuống khay hệ thống khi đóng cửa sổ",
+                                                                    lang.pick("Thu nhỏ xuống khay hệ thống khi đóng cửa sổ", "Minimize to system tray on close"),
                                                                     Some(close_to_tray_desc),
                                                                     &mut self.settings.close_to_tray,
                                                                     pal,
@@ -3407,7 +3492,7 @@ impl ZaloGuiApp {
                                                                 settings_toggle_row(
                                                                     ui,
                                                                     card_w,
-                                                                    "Ghi nhớ tài khoản đăng nhập lần trước",
+                                                                    lang.pick("Ghi nhớ tài khoản đăng nhập lần trước", "Remember last signed-in account"),
                                                                     None,
                                                                     &mut self.settings.remember_login,
                                                                     pal,
@@ -3642,8 +3727,11 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Máy chủ Proxy",
-                                                                Some("Định tuyến kết nối mạng của ứng dụng qua máy chủ Proxy"),
+                                                                lang.pick("Máy chủ Proxy", "Proxy Server"),
+                                                                Some(lang.pick(
+                                                                    "Định tuyến kết nối mạng của ứng dụng qua máy chủ Proxy",
+                                                                    "Route application network traffic through a proxy server",
+                                                                )),
                                                                 None,
                                                                 pal,
                                                             );
@@ -3651,7 +3739,7 @@ impl ZaloGuiApp {
                                                                 ui.set_min_width(card_w);
                                                                 ui.set_max_width(card_w);
                                                                 ui.label(
-                                                                    RichText::new("Địa chỉ Proxy")
+                                                                    RichText::new(lang.pick("Địa chỉ Proxy", "Proxy Address"))
                                                                         .color(pal.text_primary)
                                                                         .size(12.5),
                                                                 );
@@ -3661,12 +3749,15 @@ impl ZaloGuiApp {
                                                                         [(card_w - 156.0).max(140.0), 30.0],
                                                                         egui::TextEdit::singleline(&mut self.settings.proxy_url)
                                                                             .vertical_align(Align::Center)
-                                                                            .hint_text("http://user:pass@ip:port hoặc socks5://127.0.0.1:1080"),
+                                                                            .hint_text(lang.pick(
+                                                                                "http://user:pass@ip:port hoặc socks5://127.0.0.1:1080",
+                                                                                "http://user:pass@ip:port or socks5://127.0.0.1:1080",
+                                                                            )),
                                                                     );
-                                                                    if settings_btn_primary(ui, "Áp dụng", pal).clicked() {
+                                                                    if settings_btn_primary(ui, lang.pick("Áp dụng", "Apply"), pal).clicked() {
                                                                         apply_proxy_now = true;
                                                                     }
-                                                                    if settings_btn_secondary(ui, "Tắt", pal).clicked() {
+                                                                    if settings_btn_secondary(ui, lang.pick("Tắt", "Disable"), pal).clicked() {
                                                                         clear_proxy_now = true;
                                                                     }
                                                                 });
@@ -3676,7 +3767,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Tài khoản đang đăng nhập",
+                                                                lang.pick("Tài khoản đang đăng nhập", "Signed-in account"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -3913,7 +4004,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Cá nhân",
+                                                                lang.pick("Cá nhân", "Personal"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -3924,7 +4015,7 @@ impl ZaloGuiApp {
                                                                 ui.allocate_ui(Vec2::new(card_w, 30.0), |ui| {
                                                                     ui.set_width(card_w);
                                                                     ui.horizontal(|ui| {
-                                                                        ui.label(RichText::new("Hiện ngày sinh").color(pal.text_primary).size(13.0));
+                                                                        ui.label(RichText::new(lang.pick("Hiện ngày sinh", "Show birthday")).color(pal.text_primary).size(13.0));
                                                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                                             egui::ComboBox::from_id_salt("setting_bday_combo")
                                                                                 .width(180.0)
@@ -4121,7 +4212,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Đồng bộ tin nhắn từ điện thoại",
+                                                                lang.pick("Đồng bộ tin nhắn từ điện thoại", "Sync messages from phone"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -4130,17 +4221,19 @@ impl ZaloGuiApp {
                                                                 ui.set_min_width(card_w);
                                                                 ui.set_max_width(card_w);
                                                                 ui.label(
-                                                                    RichText::new(
+                                                                    RichText::new(lang.pick(
                                                                         "Gửi yêu cầu đến ứng dụng Zalo trên điện thoại để cập nhật tin nhắn cá nhân và nhóm gần đây về máy tính.",
-                                                                    )
+                                                                        "Send a request to the Zalo mobile app to sync recent direct and group messages to this desktop.",
+                                                                    ))
                                                                     .color(pal.text_primary)
                                                                     .size(13.0),
                                                                 );
                                                                 ui.add_space(4.0);
                                                                 ui.label(
-                                                                    RichText::new(
+                                                                    RichText::new(lang.pick(
                                                                         "Điện thoại cần kết nối mạng và mở ứng dụng Zalo để xác nhận yêu cầu đồng bộ.",
-                                                                    )
+                                                                        "Your phone needs an active connection with Zalo open to confirm the sync request.",
+                                                                    ))
                                                                     .color(pal.text_muted)
                                                                     .size(11.5),
                                                                 );
@@ -4148,6 +4241,7 @@ impl ZaloGuiApp {
                                                                 match render_phone_sync_controls_ui(
                                                                     ui,
                                                                     pal,
+                                                                    lang,
                                                                     self.phone_sync_progress,
                                                                     &self.phone_sync_status,
                                                                     self.phone_sync_last_report.as_ref(),
@@ -4352,7 +4446,7 @@ impl ZaloGuiApp {
                                                             settings_section_header(
                                                                 ui,
                                                                 inner_w,
-                                                                "Tổng quan dung lượng",
+                                                                lang.pick("Tổng quan dung lượng", "Storage overview"),
                                                                 None,
                                                                 None,
                                                                 pal,
@@ -4641,8 +4735,11 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Chế độ hiển thị",
-                                                Some("Chọn chủ đề Sáng, Tối hoặc tự động theo hệ điều hành"),
+                                                lang.pick("Chế độ hiển thị", "Display Theme"),
+                                                Some(lang.pick(
+                                                    "Chọn chủ đề Sáng, Tối hoặc tự động theo hệ điều hành",
+                                                    "Choose Light, Dark, or follow the system theme",
+                                                )),
                                                 None,
                                                 pal,
                                             );
@@ -4664,9 +4761,9 @@ impl ZaloGuiApp {
                                                     }
                                                     ui.spacing_mut().item_spacing.x = gap;
                                                     for (mode_key, label, is_dark_val) in [
-                                                        ("light", "Sáng", false),
-                                                        ("dark", "Tối", true),
-                                                        ("system", "Hệ thống", true),
+                                                        ("light", lang.pick("Sáng", "Light"), false),
+                                                        ("dark", lang.pick("Tối", "Dark"), true),
+                                                        ("system", lang.pick("Hệ thống", "System"), true),
                                                     ] {
                                                         let selected = self.settings.theme_mode == mode_key;
                                                         ui.allocate_ui_with_layout(
@@ -5528,8 +5625,11 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Thông báo tin nhắn mới",
-                                                Some("Hiển thị thông báo nổi trên màn hình khi có tin nhắn mới"),
+                                                lang.pick("Thông báo tin nhắn mới", "New Message Notifications"),
+                                                Some(lang.pick(
+                                                    "Hiển thị thông báo nổi trên màn hình khi có tin nhắn mới",
+                                                    "Show popup notifications when new messages arrive",
+                                                )),
                                                 None,
                                                 pal,
                                             );
@@ -5545,7 +5645,10 @@ impl ZaloGuiApp {
                                                         ui.add_space(left_pad);
                                                     }
                                                     ui.spacing_mut().item_spacing.x = gap;
-                                                    for (en_val, label) in [(true, "Bật"), (false, "Tắt")] {
+                                                    for (en_val, label) in [
+                                                        (true, lang.pick("Bật", "On")),
+                                                        (false, lang.pick("Tắt", "Off")),
+                                                    ] {
                                                         let selected = self.settings.enable_notifications == en_val;
                                                         ui.allocate_ui_with_layout(
                                                             Vec2::new(col_w, 118.0),
@@ -5724,7 +5827,7 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Tổ chức & Soạn thảo nhanh",
+                                                lang.pick("Tổ chức & Soạn thảo nhanh", "Organization & Quick Compose"),
                                                 None,
                                                 None,
                                                 pal,
@@ -5735,8 +5838,11 @@ impl ZaloGuiApp {
                                                 settings_toggle_row(
                                                     ui,
                                                     card_w,
-                                                    "Tin nhắn nhanh",
-                                                    Some("Cho phép chèn nhanh các câu trả lời đã lưu từ thanh soạn thảo"),
+                                                    lang.pick("Tin nhắn nhanh", "Quick messages"),
+                                                    Some(lang.pick(
+                                                        "Cho phép chèn nhanh các câu trả lời đã lưu từ thanh soạn thảo",
+                                                        "Quickly insert saved replies from the composer bar",
+                                                    )),
                                                     &mut self.settings.quick_messages_enabled,
                                                     pal,
                                                 );
@@ -5744,8 +5850,11 @@ impl ZaloGuiApp {
                                                 if settings_toggle_row(
                                                     ui,
                                                     card_w,
-                                                    "Chia mục Ưu tiên và Khác",
-                                                    Some("Tách danh sách trò chuyện thành hai thẻ Ưu tiên và Khác"),
+                                                    lang.pick("Chia mục Ưu tiên và Khác", "Split Priority and Other tabs"),
+                                                    Some(lang.pick(
+                                                        "Tách danh sách trò chuyện thành hai thẻ Ưu tiên và Khác",
+                                                        "Split conversations into Priority and Other inbox tabs",
+                                                    )),
                                                     &mut self.settings.split_priority_inbox,
                                                     pal,
                                                 )
@@ -6137,7 +6246,7 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Gợi ý nhãn dán",
+                                                lang.pick("Gợi ý nhãn dán", "Sticker Suggestions"),
                                                 None,
                                                 None,
                                                 pal,
@@ -6148,7 +6257,10 @@ impl ZaloGuiApp {
                                                 settings_toggle_row(
                                                     ui,
                                                     card_w,
-                                                    "Gợi ý nhãn dán phù hợp khi soạn tin nhắn",
+                                                    lang.pick(
+                                                        "Gợi ý nhãn dán phù hợp khi soạn tin nhắn",
+                                                        "Suggest matching stickers while typing",
+                                                    ),
                                                     None,
                                                     &mut self.settings.suggest_stickers_while_typing,
                                                     pal,
@@ -6159,7 +6271,7 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Gợi ý khi soạn tin nhắn",
+                                                lang.pick("Gợi ý khi soạn tin nhắn", "Compose Suggestions"),
                                                 None,
                                                 None,
                                                 pal,
@@ -6425,7 +6537,7 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
-                                                "Phiên bản ứng dụng",
+                                                lang.pick("Phiên bản ứng dụng", "App Version"),
                                                 None,
                                                 None,
                                                 pal,
@@ -6758,8 +6870,13 @@ impl ZaloGuiApp {
                 });
             });
 
+        if let Some(next_lang) = language_changed_to {
+            self.show_toast(next_lang.pick(
+                "Đã chuyển ngôn ngữ hiển thị sang Tiếng Việt",
+                "Display language switched to English",
+            ));
+        }
         if do_logout {
-            // Issue #130: Ask for confirmation before logging out.
             self.settings_modal_open = false;
             self.logout_confirm_open = true;
         }
@@ -12607,8 +12724,11 @@ impl ZaloGuiApp {
             self.image_viewer = None;
             return;
         }
-        let mut open_print_from_shortcut = !viewer.full_url.is_empty()
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
+        let mut open_print_from_shortcut =
+            !viewer.full_url.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P));
+        let copy_image_from_shortcut = !viewer.full_url.is_empty()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::C));
 
         // First frame: collect the conversation's photos so the user can browse them.
         if viewer.gallery.is_empty() {
@@ -12658,12 +12778,12 @@ impl ZaloGuiApp {
             let end = (start + half * 2 + 1).min(gallery_len);
             (start..end)
                 .map(|i| {
-                    (
-                        i,
-                        self.sticker_textures
-                            .get(&viewer.gallery[i].tex_key)
-                            .cloned(),
-                    )
+                    let key = &viewer.gallery[i].tex_key;
+                    let tex = self.sticker_textures.get(key).cloned();
+                    if tex.is_some() {
+                        crate::gui::mark_texture_used(key);
+                    }
+                    (i, tex)
                 })
                 .collect()
         } else {
@@ -13201,22 +13321,41 @@ impl ZaloGuiApp {
                                         }
                                     }
 
-                                    let copy_btn = egui::Button::new(
-                                        RichText::new(format!("{} Sao chép", lucide::COPY))
+                                    let copy_link_btn = egui::Button::new(
+                                        RichText::new(format!("{} Sao chép link", lucide::COPY))
                                             .size(11.8)
                                             .color(pal.text_secondary),
                                     )
                                     .fill(pal.bg_elevated)
                                     .stroke(Stroke::new(1.0_f32, pal.border))
                                     .rounding(Rounding::same(6.0))
-                                    .min_size(Vec2::new(78.0, 28.0));
+                                    .min_size(Vec2::new(96.0, 28.0));
                                     if ui
-                                        .add(copy_btn)
+                                        .add(copy_link_btn)
                                         .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Sao chép đường dẫn ảnh")
                                         .clicked()
                                     {
                                         ui.ctx().copy_text(viewer.full_url.clone());
                                         self.show_toast("Đã sao chép đường dẫn ảnh vào bộ nhớ tạm");
+                                    }
+
+                                    let copy_img_btn = egui::Button::new(
+                                        RichText::new(format!("{} Sao chép ảnh", lucide::COPY))
+                                            .size(11.8)
+                                            .color(pal.text_primary),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(96.0, 28.0));
+                                    if ui
+                                        .add(copy_img_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Sao chép hình ảnh vào bộ nhớ tạm (Ctrl+C)")
+                                        .clicked()
+                                    {
+                                        self.copy_image_to_clipboard(viewer.full_url.clone());
                                     }
                                 }
 
@@ -13294,6 +13433,9 @@ impl ZaloGuiApp {
                 .map(|g| g.thumb_url.clone())
                 .filter(|s| !s.is_empty());
             self.open_image_print_modal(viewer.full_url.clone(), fallback, viewer.title.clone());
+        }
+        if copy_image_from_shortcut && !should_close {
+            self.copy_image_to_clipboard(viewer.full_url.clone());
         }
         if should_close {
             if let Some(ref hk) = viewer.hd_tex_key {

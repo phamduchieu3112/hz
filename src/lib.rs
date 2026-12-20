@@ -28,6 +28,7 @@ pub mod message_model;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
 pub mod param_cipher;
+pub mod photo_album_layout;
 /// Group poll detail, vote state and request params.
 pub mod poll;
 pub mod qr;
@@ -78,9 +79,10 @@ pub mod updater;
 pub mod image_print;
 /// Native notification authorization without delivery.
 pub mod native_notifications;
+pub mod startup_diagnostics;
 
-#[cfg(any(windows, test))]
-mod clipboard_dib;
+/// Clipboard DIB/PNG encoding & checked decoding across platforms.
+pub mod clipboard_dib;
 
 /// Display name used in the desktop interface, terminal, and notifications.
 pub const APP_NAME: &str = "Gia Lô";

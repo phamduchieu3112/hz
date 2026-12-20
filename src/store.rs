@@ -373,6 +373,7 @@ fn is_placeholder_sender_label(s: &str) -> bool {
         || trimmed.starts_with("Hội thoại ")
         || trimmed.starts_with("Người dùng ")
         || trimmed.bytes().all(|b| b.is_ascii_digit())
+        || crate::sync_proto::is_opaque_global_sender_id(trimmed)
 }
 
 fn json_link_url(raw_json: &str) -> String {
@@ -4380,6 +4381,19 @@ impl MessageStore {
             let sender_resolved =
                 if !sm.sender_name.is_empty() && !is_placeholder_sender_label(&sm.sender_name) {
                     sm.sender_name
+                } else if t.is_group && !sm.is_outgoing {
+                    t.presentation
+                        .members
+                        .iter()
+                        .find(|m| m.id == sm.sender_id && !is_placeholder_sender_label(&m.name))
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| {
+                            if !sm.sender_name.is_empty() {
+                                sm.sender_name
+                            } else {
+                                sm.sender_id.clone()
+                            }
+                        })
                 } else if !t.is_group
                     && !sm.is_outgoing
                     && !t.name.trim().is_empty()
@@ -4389,8 +4403,13 @@ impl MessageStore {
                 } else if !sm.sender_name.is_empty() {
                     sm.sender_name
                 } else {
-                    sm.sender_id
+                    sm.sender_id.clone()
                 };
+            let numeric_sender_id = {
+                let s = sm.sender_id.trim();
+                (!s.is_empty() && s != "0" && s.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| s.to_string())
+            };
             let mut cm = ChatMessage {
                 id: sm.msg_id,
                 client_message_id: cli_from_raw,
@@ -4439,6 +4458,11 @@ impl MessageStore {
                 cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                 cm.backup_local_id = Some(cm.id.clone());
             }
+            if cm.wire_ref.sender.is_none() {
+                if let Some(sid) = numeric_sender_id {
+                    cm.wire_ref.sender = Some(serde_json::Value::String(sid));
+                }
+            }
             let outgoing_recalled = cm.is_outgoing
                 && (matches!(sm.msg_type.as_str(), "chat.undo" | "undo")
                     || cm.text.trim() == "[Tin nhắn đã thu hồi]");
@@ -4471,6 +4495,12 @@ impl MessageStore {
             }) {
                 if !cm.client_message_id.is_empty() && existing.client_message_id.is_empty() {
                     existing.client_message_id = cm.client_message_id.clone();
+                }
+                if should_upgrade_sender_name(&existing.sender, &cm.sender, cm.is_outgoing) {
+                    existing.sender = cm.sender.clone();
+                }
+                if existing.wire_ref.sender.is_none() && cm.wire_ref.sender.is_some() {
+                    existing.wire_ref.sender = cm.wire_ref.sender.clone();
                 }
                 if is_canonical_server_msg_id(&cm.id)
                     && !is_canonical_server_msg_id(&existing.id)
@@ -4610,6 +4640,126 @@ impl MessageStore {
             }
         }
         Ok((raw_rows, loaded_count))
+    }
+
+    /// Collect unresolved base32 `globalNoisedId` strings stored in `messages.sender_id` or `messages.sender_name`.
+    pub fn collect_unresolved_global_sender_ids(&self) -> Result<Vec<String>> {
+        let mut seen = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT sender_id FROM messages WHERE length(COALESCE(sender_id, '')) >= 20",
+            "SELECT DISTINCT sender_name FROM messages WHERE length(COALESCE(sender_name, '')) >= 20",
+        ] {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let trimmed = raw.trim();
+                if crate::sync_proto::is_opaque_global_sender_id(trimmed) {
+                    seen.insert(trimmed.to_string());
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    /// Collect distinct numeric incoming group `sender_id`s whose stored `sender_name` is missing or a placeholder.
+    pub fn collect_unnamed_group_sender_uids(&self, limit: usize) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT m.sender_id, COALESCE(m.sender_name, '')
+             FROM messages m
+             INNER JOIN threads t ON m.thread_id = t.thread_id
+             WHERE t.is_group = 1 AND COALESCE(m.is_outgoing, 0) = 0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let sname: String = row.get(1)?;
+            let sid_t = sid.trim();
+            if sid_t.is_empty() || sid_t == "0" || !sid_t.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if is_placeholder_sender_label(&sname) && seen.insert(sid_t.to_string()) {
+                out.push(sid_t.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rewrite decrypted `globalNoisedId` senders and missing group member display names in SQLite.
+    /// Returns the sorted list of affected `thread_id` values.
+    pub fn repair_global_sender_identities(
+        &mut self,
+        gid_to_uid: &std::collections::HashMap<String, String>,
+        uid_to_name: &std::collections::HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut affected = std::collections::BTreeSet::new();
+        {
+            let mut q_gid_threads =
+                tx.prepare("SELECT DISTINCT thread_id FROM messages WHERE sender_id = ?1 OR sender_name = ?1")?;
+            let mut u_sid = tx.prepare("UPDATE messages SET sender_id = ?2 WHERE sender_id = ?1")?;
+            let mut u_clear_gid_name =
+                tx.prepare("UPDATE messages SET sender_name = '' WHERE sender_name = ?1")?;
+            for (gid, uid) in gid_to_uid {
+                let g_t = gid.trim();
+                let u_t = uid.trim();
+                if g_t.is_empty()
+                    || u_t.is_empty()
+                    || u_t == "0"
+                    || !u_t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    continue;
+                }
+                let mut rows = q_gid_threads.query([g_t])?;
+                while let Some(r) = rows.next()? {
+                    affected.insert(r.get::<_, String>(0)?);
+                }
+                drop(rows);
+                u_sid.execute(params![g_t, u_t])?;
+                u_clear_gid_name.execute(params![g_t])?;
+            }
+        }
+        {
+            let mut q_uid_rows = tx.prepare(
+                "SELECT msg_id, thread_id, COALESCE(sender_name, '')
+                 FROM messages
+                 WHERE sender_id = ?1 AND COALESCE(is_outgoing, 0) = 0",
+            )?;
+            let mut u_name = tx.prepare("UPDATE messages SET sender_name = ?2 WHERE msg_id = ?1")?;
+            for (uid, name) in uid_to_name {
+                let u_t = uid.trim();
+                let n_t = name.trim();
+                if u_t.is_empty()
+                    || u_t == "0"
+                    || !u_t.bytes().all(|b| b.is_ascii_digit())
+                    || is_placeholder_sender_label(n_t)
+                {
+                    continue;
+                }
+                let mut pending = Vec::new();
+                let mut rows = q_uid_rows.query([u_t])?;
+                while let Some(r) = rows.next()? {
+                    let msg_id: String = r.get(0)?;
+                    let tid: String = r.get(1)?;
+                    let cur_name: String = r.get(2)?;
+                    if is_placeholder_sender_label(&cur_name) {
+                        pending.push((msg_id, tid));
+                    }
+                }
+                drop(rows);
+                for (msg_id, tid) in pending {
+                    u_name.execute(params![msg_id, n_t])?;
+                    affected.insert(tid);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(affected.into_iter().collect())
     }
 }
 

@@ -1003,6 +1003,8 @@ pub mod lucide {
     pub const CHEVRON_LEFT: &str = "\u{e06e}";
     pub const CHEVRON_RIGHT: &str = "\u{e06f}";
     pub const CHEVRON_DOWN: &str = "\u{e06d}";
+    /// Upward chevron glyph used by collapse controls.
+    pub const CHEVRON_UP: &str = "\u{e070}";
     pub const USER: &str = "\u{e19f}";
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
@@ -1260,14 +1262,25 @@ pub fn emoji_to_tex_key(emoji: &str) -> &'static str {
 
 pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
 
-/// Decode the embedded 256x256 RGBA application icon for the OS window/taskbar (`ViewportBuilder::with_icon`).
+/// Resize the embedded PNG application logo into a straight (unpremultiplied) RGBA buffer
+/// of `size x size` pixels with transparent corners preserved.
+pub(super) fn render_app_logo_rgba(size: u32) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let resized = image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3);
+    Some(resized.into_raw())
+}
+
+/// Rasterize the embedded SVG application icon to a 256x256 RGBA bitmap for the OS window/taskbar (`ViewportBuilder::with_icon`).
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
     Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
+        rgba,
+        width: size,
+        height: size,
     })
 }
 
@@ -1277,15 +1290,8 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     if unread_count == 0 {
         return load_app_icon();
     }
-    let base = image::load_from_memory(APP_ICON_PNG).ok()?;
     let size: u32 = 64;
-    let mut rgba = image::imageops::resize(
-        &base.to_rgba8(),
-        size,
-        size,
-        image::imageops::FilterType::Lanczos3,
-    )
-    .into_raw();
+    let mut rgba = render_app_logo_rgba(size)?;
 
     let label = if unread_count > 99 {
         "99+".to_string()
@@ -1423,10 +1429,10 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
 }
 
 pub(super) fn load_app_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
     let color_img =
-        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+        egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
     Some(ctx.load_texture("zalo_app_logo", color_img, TextureOptions::LINEAR))
 }
 

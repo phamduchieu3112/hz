@@ -24,6 +24,7 @@ use crate::session::Session;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
+pub mod i18n;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -38,25 +39,33 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use crate::media::run_bounded_pipe_command;
+pub use workspace::{
+    render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
+    ChatStreamFrameOpts,
+};
 use messages::*;
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
     compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
-    media_source_size, normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
-    parse_inline_md_runs_for_message, photo_display_size, resolve_oa_card_header,
-    resolve_oa_card_primary_url, sanitize_message_markers, voice_duration_secs, InlineMdRun,
-    OaBannerState,
+    is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
+    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
+    render_oa_card_for_test, resolve_oa_card_header, resolve_oa_card_primary_url,
+    sanitize_message_markers, voice_duration_secs, InlineMdRun, OaBannerState,
 };
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
     compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
+pub use i18n::UiLang;
 use poll_card::*;
 use stickers::*;
 pub use stickers::{compute_sticker_popover_layout, StickerPopoverLayout};
 use theme::*;
-pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
+pub use theme::{
+    clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
+    REACTION_LIST,
+};
 pub use worker::WorkerCmd;
 use worker::*;
 #[cfg(windows)]
@@ -65,8 +74,8 @@ pub use worker::{
     write_app_settings, SettingsRequest,
 };
 pub use workspace::{
-    compute_chat_stream_height, compute_composer_layout, sanitize_sidebar_preview_text,
-    ComposerLayoutMetrics, COMPOSER_BASE_HEIGHT,
+    compute_chat_stream_height, compute_composer_layout, ComposerLayoutMetrics,
+    COMPOSER_BASE_HEIGHT,
 };
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
@@ -1255,6 +1264,8 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Answer from background clipboard image encoding/writing (#306).
+    ImageCopyFinished(Result<(), String>),
     /// Decoded preview texture + original image payload + OS printer list for print dialog.
     PrintImageReady {
         request_id: u64,
@@ -1278,6 +1289,11 @@ pub enum GuiEvent {
     PrintPageExported {
         request_id: u64,
         result: Result<(String, String), String>,
+    },
+    /// Answer to `WorkerCmd::SaveAlbum`; `result` is `(saved, failed, folder_path)`.
+    AlbumSaved {
+        album_key: String,
+        result: Result<(usize, usize, String), String>,
     },
     /// Worker đã tải + trích text xem trước tài liệu (session-only).
     DocPreviewReady {
@@ -2229,6 +2245,9 @@ impl AppSettings {
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
+        settings.language = UiLang::from_setting(&settings.language)
+            .canonical_setting()
+            .to_owned();
         settings.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now());
         crate::storage_manager::set_storage_root(&settings.storage_root);
@@ -2365,6 +2384,16 @@ pub fn switch_account_settings_json(
     let mut settings: AppSettings = serde_json::from_str(settings_json)?;
     settings.switch_account_preferences(prev_uin, next_uin, now_unix);
     serde_json::to_string(&settings)
+}
+
+/// Round-trips serialized `AppSettings` JSON and returns the resolved [`UiLang`] plus canonical label.
+pub fn roundtrip_settings_language_json(settings_json: &str) -> serde_json::Result<(UiLang, String)> {
+    let mut settings: AppSettings = serde_json::from_str(settings_json)?;
+    let lang = UiLang::from_setting(&settings.language);
+    settings.language = lang.canonical_setting().to_owned();
+    let encoded = serde_json::to_string(&settings)?;
+    let reloaded: AppSettings = serde_json::from_str(&encoded)?;
+    Ok((UiLang::from_setting(&reloaded.language), reloaded.language))
 }
 
 /// A loaded-message jump stays bound to its conversation and exact reference.
@@ -3033,6 +3062,7 @@ pub struct ZaloGuiApp {
     tray: Option<tray::TrayHandle>,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
+    egui_ctx: egui::Context,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
     local_history_request: Option<LocalHistoryRequest>,
@@ -3515,6 +3545,7 @@ impl ZaloGuiApp {
             tray: tray::spawn(cc.egui_ctx.clone()),
             event_rx: rx,
             event_tx: tx.clone(),
+            egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             local_history_request: None,
             local_history_sequence: 0,
@@ -3896,8 +3927,9 @@ pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video_5",
 ];
 
-/// Inserts or replaces a texture in both `textures` and `texture_lru`, protecting active call
-/// video frames from same-batch eviction before their first paint in `render_call_overlay`.
+/// Inserts or replaces a texture in both `textures` and `texture_lru`, protected until its first
+/// paint (see [`crate::media_resources::ResourceLru::insert_until_painted`]); otherwise a viewer
+/// flips between its HD image and the thumbnail. Active call video frames are also marked used.
 pub(super) fn insert_texture_with_lru<T>(
     textures: &mut HashMap<String, T>,
     texture_lru: &mut crate::media_resources::ResourceLru,
@@ -3910,9 +3942,8 @@ pub(super) fn insert_texture_with_lru<T>(
     textures.insert(key.clone(), tex);
     if protect_call_frame && key.starts_with("call_") {
         mark_texture_used(&key);
-        last_frame_textures.insert(key.clone());
     }
-    for evicted_key in texture_lru.insert_protecting(key, bytes, last_frame_textures) {
+    for evicted_key in texture_lru.insert_until_painted(key, bytes, last_frame_textures) {
         textures.remove(&evicted_key);
     }
 }
@@ -4155,6 +4186,11 @@ fn push_thread_chat_notification(
 }
 
 impl ZaloGuiApp {
+    /// Active UI localization resolved from persisted [`AppSettings::language`].
+    pub(super) fn ui_lang(&self) -> UiLang {
+        UiLang::from_setting(&self.settings.language)
+    }
+
     /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
     /// when FFmpeg is absent versus when no local camera device is detected.
     pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
@@ -4315,6 +4351,61 @@ impl ZaloGuiApp {
             self.show_toast("Đang lưu tập tin về máy…");
         } else {
             self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Ask the worker to save every photo of an album into a new subfolder of the configured
+    /// download directory, named after the chat and the download time; repeat clicks are
+    /// ignored while it is still saving.
+    pub(super) fn save_album(
+        &mut self,
+        album_key: String,
+        chat_name: String,
+        items: Vec<(String, String)>,
+    ) {
+        if self.saving_media.contains(&album_key) {
+            self.show_toast("Album đang được tải, vui lòng chờ…");
+            return;
+        }
+        let count = items.len();
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::SaveAlbum {
+                album_key: album_key.clone(),
+                chat_name,
+                download_dir: self.settings.download_dir.clone(),
+                items,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        }) {
+            self.saving_media.insert(album_key);
+            self.show_toast(format!("Đang tải {count} ảnh…"));
+        } else {
+            self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Resolve an image source off the UI thread and write both PNG and 32-bit DIB data to the OS clipboard.
+    pub(super) fn copy_image_to_clipboard(&mut self, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.show_toast("⚠️ Không thể sao chép hình ảnh: Thiếu đường dẫn ảnh");
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let uin = self.user_uin.clone();
+        let proxy_url = self.settings.proxy_url.clone();
+        let scope = backup_media_scope();
+        if let Err(err) = std::thread::Builder::new()
+            .name("copy-image".into())
+            .spawn(move || {
+                let result = copy_image_source_to_clipboard(&trimmed, &uin, &proxy_url, &scope);
+                let _ = tx.send(GuiEvent::ImageCopyFinished(result));
+                ctx.request_repaint();
+            })
+        {
+            self.show_toast(format!("⚠️ Không thể sao chép hình ảnh: {err}"));
         }
     }
 
@@ -7693,6 +7784,28 @@ impl ZaloGuiApp {
                         }
                     }
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
+                        let name_by_id: HashMap<&str, &str> = members
+                            .iter()
+                            .filter(|m| is_displayable_sender_name(&m.name))
+                            .map(|m| (m.id.as_str(), m.name.trim()))
+                            .collect();
+                        if !name_by_id.is_empty() {
+                            for msg in &mut t.messages {
+                                if is_displayable_sender_name(&msg.sender) {
+                                    continue;
+                                }
+                                let uid_opt = crate::chat::sidebar_sender_id(msg).or_else(|| {
+                                    let s = msg.sender.trim();
+                                    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                                        .then(|| s.to_string())
+                                });
+                                if let Some(uid) = uid_opt {
+                                    if let Some(&real_name) = name_by_id.get(uid.as_str()) {
+                                        msg.sender = real_name.to_string();
+                                    }
+                                }
+                            }
+                        }
                         t.presentation.members = members.clone();
                         t.presentation.member_count = Some(members.len() as u64);
                     }
@@ -7848,6 +7961,10 @@ impl ZaloGuiApp {
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
+                GuiEvent::ImageCopyFinished(result) => match result {
+                    Ok(()) => self.show_toast("Đã sao chép hình ảnh vào bộ nhớ tạm"),
+                    Err(err) => self.show_toast(format!("⚠️ Không thể sao chép hình ảnh: {err}")),
+                },
                 GuiEvent::GroupLeft {
                     uin,
                     activation_gen,
@@ -8681,6 +8798,23 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                GuiEvent::AlbumSaved { album_key, result } => {
+                    self.saving_media.remove(&album_key);
+                    match result {
+                        Ok((saved, 0, dir)) => self.show_toast_with_reveal(
+                            format!("Đã lưu {saved} ảnh vào thư mục \"{}\"", folder_label(&dir)),
+                            dir,
+                        ),
+                        Ok((saved, failed, dir)) => self.show_toast_with_reveal(
+                            format!(
+                                "Đã lưu {saved} ảnh vào \"{}\", {failed} ảnh lỗi",
+                                folder_label(&dir)
+                            ),
+                            dir,
+                        ),
+                        Err(e) => self.show_toast(format!("Lỗi tải album: {e}")),
+                    }
+                }
                 GuiEvent::DocPreviewReady {
                     msg_id,
                     text,
@@ -8812,6 +8946,180 @@ impl ZaloGuiApp {
             }
         }
     }
+}
+
+/// Last component of a folder path, for toasts that name the folder without the full path.
+fn folder_label(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+fn read_backup_clipboard_image_bytes(
+    scope: &BackupMediaScope,
+    msg_id: &str,
+) -> Result<Vec<u8>, String> {
+    if !scope.is_current() {
+        return Err("Tài khoản đã thay đổi".to_string());
+    }
+    let max_bytes = crate::clipboard_dib::MAX_RAW as i64;
+    let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
+        .map_err(|_| "Không thể mở dữ liệu sao lưu cục bộ".to_string())?;
+    store
+        .conn
+        .query_row(
+            "SELECT CASE
+                WHEN data IS NOT NULL AND length(data) <= ?2 THEN data
+                WHEN preview_data IS NOT NULL AND length(preview_data) <= ?2 THEN preview_data
+             END FROM backup_media WHERE msg_id=?1",
+            rusqlite::params![msg_id, max_bytes],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|_| "Không tìm thấy ảnh trong bản sao lưu".to_string())?
+        .ok_or_else(|| "Ảnh sao lưu vượt quá giới hạn hoặc trống".to_string())
+}
+
+fn read_bounded_local_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn ảnh không phải tệp hợp lệ".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp ảnh trống".to_string());
+    }
+    if meta.len() > crate::clipboard_dib::MAX_RAW as u64 {
+        return Err("Tệp ảnh vượt quá giới hạn kích thước cho phép".to_string());
+    }
+    std::fs::read(path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))
+}
+
+async fn download_clipboard_image_once(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .header("Referer", crate::endpoints::CHAT_REFERER)
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải ảnh: {e}"))?;
+    if !crate::chat::is_safe_external_image_url(resp.url().as_str()) {
+        return Err("Đường dẫn chuyển hướng ảnh không an toàn".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > crate::clipboard_dib::MAX_RAW as u64)
+    {
+        return Err("Ảnh vượt quá giới hạn kích thước cho phép".to_string());
+    }
+    let cap = resp
+        .content_length()
+        .map(|len| len.min(crate::clipboard_dib::MAX_RAW as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu ảnh: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > crate::clipboard_dib::MAX_RAW {
+            return Err("Ảnh vượt quá giới hạn kích thước cho phép".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn download_clipboard_image_bytes(url: &str, proxy_url: &str) -> Result<Vec<u8>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Không thể khởi tạo runtime tải ảnh: {e}"))?;
+    rt.block_on(async {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
+            );
+        if let Some(raw_proxy) = Some(proxy_url.trim()).filter(|s| !s.is_empty()) {
+            if let Ok(Some(norm)) = crate::session::normalize_proxy_url(raw_proxy) {
+                if let Ok(mut proxy) = reqwest::Proxy::all(&norm) {
+                    if let Ok(parsed) = reqwest::Url::parse(&norm) {
+                        let user = parsed.username();
+                        if !user.is_empty() {
+                            let pass = parsed.password().unwrap_or("");
+                            proxy = proxy.basic_auth(user, pass);
+                        }
+                    }
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Không thể khởi tạo HTTP client: {e}"))?;
+        let fetch_url = crate::store::jxl_to_jpg_url(url);
+        match download_clipboard_image_once(&client, &fetch_url).await {
+            Ok(bytes) => Ok(bytes),
+            Err(primary_err) if fetch_url != url => {
+                download_clipboard_image_once(&client, url)
+                    .await
+                    .map_err(|_| primary_err)
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
+
+fn copy_image_source_to_clipboard(
+    target: &str,
+    uin: &str,
+    proxy_url: &str,
+    scope: &BackupMediaScope,
+) -> Result<(), String> {
+    if let Some(msg_id) = target.strip_prefix("backup-media:") {
+        let bytes = read_backup_clipboard_image_bytes(scope, msg_id)?;
+        return attachments::write_image_bytes_to_clipboard(&bytes);
+    }
+    if !target.starts_with("http://") && !target.starts_with("https://") {
+        let file_path = target.strip_prefix("local://").unwrap_or(target);
+        let bytes = read_bounded_local_image(std::path::Path::new(file_path))?;
+        return attachments::write_image_bytes_to_clipboard(&bytes);
+    }
+    if !crate::chat::is_safe_external_image_url(target) {
+        return Err("Đường dẫn ảnh không an toàn".to_string());
+    }
+
+    let hd_key = hd_cache_key(target);
+    let hd_path = crate::storage_manager::ensure_media_category_dir(
+        uin,
+        crate::storage_manager::MediaCategory::Photos,
+    )
+    .join(format!("{hd_key}.png"));
+    if let Ok(bytes) = read_bounded_local_image(&hd_path) {
+        if attachments::write_image_bytes_to_clipboard(&bytes).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let thumb_key = thumb_cache_key(target);
+    let thumb_path =
+        crate::account_manager::media_cache_dir_for(uin).join(format!("{thumb_key}.png"));
+    if let Ok(bytes) = read_bounded_local_image(&thumb_path) {
+        if attachments::write_image_bytes_to_clipboard(&bytes).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let bytes = download_clipboard_image_bytes(target, proxy_url)?;
+    attachments::write_image_bytes_to_clipboard(&bytes)
 }
 
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).

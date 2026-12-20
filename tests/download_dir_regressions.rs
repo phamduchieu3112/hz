@@ -5,10 +5,11 @@ use tempfile::tempdir;
 use zalo_rust::account_manager::os_downloads_dir;
 use zalo_rust::chat::resolve_attachment_file_name;
 use zalo_rust::storage_manager::{
-    cache_dir_for, copy_file_to_user_download_dir, create_unique_file_atomic,
-    ensure_media_category_dir, ensure_user_download_dir, ensure_writable_download_dir,
-    resolve_user_download_dir_path, sanitize_media_file_name, set_storage_root,
-    windows_explorer_select_arg, MediaCategory,
+    album_folder_name, cache_dir_for, copy_file_to_user_download_dir, create_unique_dir,
+    create_unique_file_atomic, ensure_media_category_dir, ensure_user_download_dir,
+    ensure_writable_download_dir, resolve_user_download_dir_path, sanitize_media_file_name,
+    set_storage_root, windows_explorer_select_arg, MediaCategory, ALBUM_FOLDER_CHAT_MAX,
+    ALBUM_FOLDER_CHAT_MAX_BYTES,
 };
 
 struct StorageRootReset;
@@ -235,4 +236,68 @@ fn formats_explorer_select_arg_when_path_has_spaces_slashes_or_verbatim_prefix()
 fn rejects_explorer_select_arg_when_path_empty_or_contains_quote() {
     assert_eq!(windows_explorer_select_arg("   "), None);
     assert_eq!(windows_explorer_select_arg(r#"D:\bad"path\a.txt"#), None);
+}
+
+fn album_saved_at(h: u32, m: u32, s: u32) -> chrono::NaiveDateTime {
+    chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+        .and_then(|d| d.and_hms_opt(h, m, s))
+        .unwrap_or_default()
+}
+
+#[test]
+fn names_album_folder_after_chat_and_save_time_when_chat_name_is_plain() {
+    assert_eq!(
+        album_folder_name("Trần Hùng", album_saved_at(9, 5, 7)),
+        "Trần Hùng 2026-12-01 09-05-07"
+    );
+}
+
+#[test]
+fn replaces_forbidden_characters_when_chat_name_has_them() {
+    assert_eq!(
+        album_folder_name(" Nhóm: A/B? ", album_saved_at(23, 59, 0)),
+        "Nhóm_ A_B_ 2026-12-01 23-59-00"
+    );
+}
+
+#[test]
+fn falls_back_to_zalo_when_chat_name_is_unusable() {
+    assert_eq!(
+        album_folder_name("  ...  ", album_saved_at(0, 0, 1)),
+        "Zalo 2026-12-01 00-00-01"
+    );
+}
+
+#[test]
+fn truncates_chat_name_when_it_is_longer_than_the_limit() {
+    let long = "x".repeat(200);
+    assert_eq!(
+        album_folder_name(&long, album_saved_at(0, 0, 1)).len(),
+        ALBUM_FOLDER_CHAT_MAX + " 2026-12-01 00-00-01".len()
+    );
+}
+
+#[test]
+fn keeps_folder_name_within_name_max_when_chat_name_is_multibyte() {
+    let emoji = "😀".repeat(59);
+    let name = album_folder_name(&emoji, album_saved_at(0, 0, 1));
+    let chat = name.strip_suffix(" 2026-12-01 00-00-01").unwrap();
+    assert!(
+        chat.len() <= ALBUM_FOLDER_CHAT_MAX_BYTES,
+        "{} bytes",
+        chat.len()
+    );
+    assert!(chat.chars().all(|c| c == '😀'));
+    // Room left for a ` (999)` collision suffix under the 255-byte NAME_MAX.
+    assert!(name.len() + " (999)".len() <= 255, "{} bytes", name.len());
+}
+
+#[test]
+fn creates_a_distinct_folder_when_album_folder_name_is_taken() {
+    let tmp = tempdir().unwrap();
+    let first = create_unique_dir(tmp.path(), "Trần Hùng 2026-12-01 09-05-07").unwrap();
+    let second = create_unique_dir(tmp.path(), "Trần Hùng 2026-12-01 09-05-07").unwrap();
+    assert_eq!(first, tmp.path().join("Trần Hùng 2026-12-01 09-05-07"));
+    assert_eq!(second, tmp.path().join("Trần Hùng 2026-12-01 09-05-07 (2)"));
+    assert!(first.is_dir() && second.is_dir());
 }

@@ -1023,20 +1023,31 @@ impl Thread {
                         .then(|| self.presentation.last_sender_id.clone())
                     })
                     .unwrap_or_default();
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && !self.presentation.last_sender.is_empty()
+                let is_placeholder_msg_sender = message.sender.trim().is_empty()
+                    || message.sender.trim() == "0"
+                    || message.sender.bytes().all(|b| b.is_ascii_digit())
+                    || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
+                let prev_is_real = !self.presentation.last_sender.trim().is_empty()
+                    && self.presentation.last_sender.trim() != "0"
                     && !self
                         .presentation
                         .last_sender
                         .bytes()
                         .all(|b| b.is_ascii_digit())
-                    && message.sender.bytes().all(|b| b.is_ascii_digit());
+                    && !crate::sync_proto::is_opaque_global_sender_id(&self.presentation.last_sender);
+                let keep_resolved = message.id == self.presentation.last_message_id
+                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
+                    && sender_id == self.presentation.last_sender_id
+                    && prev_is_real
+                    && is_placeholder_msg_sender;
                 self.presentation.last_message_ts = message.ts;
                 self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved {
-                    self.presentation.last_sender = message.sender.clone();
+                if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
+                    self.presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
+                        sender_id.clone()
+                    } else {
+                        message.sender.clone()
+                    };
                 }
                 self.presentation.last_sender_id = sender_id;
                 self.presentation.last_outgoing = message.is_outgoing;
@@ -1079,7 +1090,9 @@ impl Thread {
             }
         } else if self.is_group
             && !sender.trim().is_empty()
+            && sender.trim() != "0"
             && !sender.trim().chars().all(|c| c.is_ascii_digit())
+            && !crate::sync_proto::is_opaque_global_sender_id(sender.trim())
         {
             let prefix = format!("{}: ", sender.trim());
             if text.starts_with(&prefix) {

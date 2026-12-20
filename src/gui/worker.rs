@@ -514,7 +514,7 @@ pub(super) async fn handle_mobile_sync_controls(
                     let gui_tx_batch = gui_tx.clone();
                     let ctx_batch = ctx.clone();
                     tokio::spawn(async move {
-                        process_sync_v2_msg_batch(
+                        Box::pin(process_sync_v2_msg_batch(
                             &s_batch,
                             &uin_batch,
                             SyncV2MessageBatch {
@@ -525,7 +525,7 @@ pub(super) async fn handle_mobile_sync_controls(
                             &gui_tx_batch,
                             &ctx_batch,
                             Some(inflight),
-                        )
+                        ))
                         .await;
                     });
                 } else {
@@ -1055,6 +1055,17 @@ pub enum WorkerCmd {
         doc_name: String,
         options: crate::image_print::PrintOptions,
         download_dir: String,
+    },
+    /// Save every photo of an album into a new `<download_dir>/<chat> <YYYY-MM-DD HH-MM-SS>`
+    /// folder; answered with `GuiEvent::AlbumSaved`.
+    SaveAlbum {
+        album_key: String,
+        /// Name of the conversation the album came from.
+        chat_name: String,
+        download_dir: String,
+        /// `(url, file-name hint)` per photo; `backup-media:<msg_id>` urls read the local backup.
+        items: Vec<(String, String)>,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
     },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
     FetchDocPreview {
@@ -2096,9 +2107,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     let gui_tx_spawn_err = gui_tx.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("zalo-worker".into())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()
             {
@@ -2428,6 +2441,79 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                     }
                     let _ = crate::login::get_server_info(&s).await;
+                    if let Some(li) = s.login.as_ref() {
+                        if crate::account_manager::is_safe_uin(&li.uin) {
+                            let s_repair = s.clone();
+                            let uin_repair = li.uin.clone();
+                            let epoch_repair = crate::account_manager::account_epoch();
+                            let gui_tx_repair = gui_tx.clone();
+                            let ctx_repair = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let Ok(affected_tids) =
+                                    crate::history_sync::repair_unresolved_global_senders_in_store(
+                                        &s_repair,
+                                        &uin_repair,
+                                    )
+                                    .await
+                                else {
+                                    return;
+                                };
+                                if affected_tids.is_empty()
+                                    || uin_repair != crate::account_manager::active_uin()
+                                    || epoch_repair != crate::account_manager::account_epoch()
+                                {
+                                    return;
+                                }
+                                let uin_load = uin_repair.clone();
+                                if let Ok(Ok(updated)) = tokio::task::spawn_blocking(move || {
+                                    crate::chat::with_account_storage_lock(|| {
+                                        let db_path = crate::store::db_path_for_account(&uin_load);
+                                        let store = crate::store::MessageStore::open(&db_path)?;
+                                        let mut out = Vec::new();
+                                        let cached = crate::chat::load_threads_cache_for(&uin_load);
+                                        for tid in affected_tids {
+                                            let mut th = cached
+                                                .iter()
+                                                .find(|t| t.id == tid)
+                                                .cloned()
+                                                .unwrap_or_else(|| crate::chat::Thread {
+                                                    id: tid.clone(),
+                                                    ..Default::default()
+                                                });
+                                            if store
+                                                .hydrate_single_thread(
+                                                    &mut th,
+                                                    crate::store::MessageStore::PRELOAD_MSGS,
+                                                )
+                                                .is_ok()
+                                            {
+                                                out.push(th);
+                                            }
+                                        }
+                                        Ok::<Vec<crate::chat::Thread>, anyhow::Error>(out)
+                                    })
+                                })
+                                .await
+                                {
+                                    if !updated.is_empty()
+                                        && uin_repair == crate::account_manager::active_uin()
+                                        && epoch_repair == crate::account_manager::account_epoch()
+                                    {
+                                        let _ = gui_tx_repair.send(
+                                            GuiEvent::HistoryThreadsLoaded {
+                                                threads: updated,
+                                                account_uin: uin_repair,
+                                                epoch: epoch_repair,
+                                                user_initiated: false,
+                                                window_edge_ts: None,
+                                            },
+                                        );
+                                        ctx_repair.request_repaint();
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
@@ -3023,13 +3109,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 let gui_tx_sync = gui_tx_ws.clone();
                                                 let ctx_sync = ctx_ws.clone();
                                                 tokio::spawn(async move {
-                                                    handle_mobile_sync_controls(
+                                                    Box::pin(handle_mobile_sync_controls(
                                                         sync_evs,
                                                         s_sync,
                                                         gui_tx_sync,
                                                         ctx_sync,
                                                         true,
-                                                    )
+                                                    ))
                                                     .await;
                                                 });
                                             }
@@ -3254,13 +3340,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let ctx_sync = ctx_ctrl.clone();
                                         let sync_evs = batch.sync;
                                         tokio::spawn(async move {
-                                            handle_mobile_sync_controls(
+                                            Box::pin(handle_mobile_sync_controls(
                                                 sync_evs,
                                                 s_sync,
                                                 gui_tx_sync,
                                                 ctx_sync,
                                                 false,
-                                            )
+                                            ))
                                             .await;
                                         });
                                     }
@@ -4819,13 +4905,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     let gui_tx_sync = gui_tx_clone.clone();
                                                     let ctx_sync = ctx_clone.clone();
                                                     tokio::spawn(async move {
-                                                        handle_mobile_sync_controls(
+                                                        Box::pin(handle_mobile_sync_controls(
                                                             sync_evs,
                                                             s_sync,
                                                             gui_tx_sync,
                                                             ctx_sync,
                                                             false,
-                                                        )
+                                                        ))
                                                         .await;
                                                     });
                                                 }
@@ -8509,7 +8595,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let sync_uin_prog = sync_uin.clone();
                                 let gui_tx_prog = gui_tx_clone.clone();
                                 let ctx_prog = ctx_clone.clone();
-                                let res = crate::history_sync::sync_phone_messages_with_report(
+                                let res = Box::pin(crate::history_sync::sync_phone_messages_with_report(
                                     &s,
                                     &poll_clone,
                                     &mut threads,
@@ -8527,7 +8613,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             ctx_prog.request_repaint();
                                         }
                                     },
-                                )
+                                ))
                                 .await;
                                 let cancelled = crate::history_sync::PHONE_SYNC_CANCEL
                                     .load(Ordering::Relaxed);
@@ -8854,6 +8940,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     request_id,
                                     result,
                                 });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::SaveAlbum {
+                            album_key,
+                            chat_name,
+                            download_dir,
+                            items,
+                            backup_scope,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let client = session_clone.lock().await.http.clone();
+                                let folder = crate::storage_manager::album_folder_name(
+                                    &chat_name,
+                                    chrono::Local::now().naive_local(),
+                                );
+                                let result = save_album_to_folder(
+                                    &client,
+                                    items,
+                                    backup_scope,
+                                    &download_dir,
+                                    &folder,
+                                )
+                                .await;
+                                let _ =
+                                    gui_tx_clone.send(GuiEvent::AlbumSaved { album_key, result });
                                 ctx_clone.request_repaint();
                             });
                         }
@@ -9533,7 +9648,67 @@ async fn save_media_to_downloads(
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
+    save_media_to_dir(client, url, hint, target_dir).await
+}
 
+/// Save every album photo into a new folder `<download_dir>/<folder>` (suffixed when that name
+/// is taken), one after another so a large album does not flood the CDN. An empty URL counts as
+/// a failed photo. Returns `(saved, failed, folder path)`; fails only when nothing was saved.
+async fn save_album_to_folder(
+    client: &reqwest::Client,
+    items: Vec<(String, String)>,
+    backup_scope: std::sync::Arc<BackupMediaScope>,
+    download_dir: &str,
+    folder: &str,
+) -> Result<(usize, usize, String), String> {
+    if items.is_empty() {
+        return Err("Album không có ảnh nào để tải".into());
+    }
+    let dl_dir = download_dir.to_owned();
+    let folder = folder.to_owned();
+    let dir = tokio::task::spawn_blocking(move || {
+        let base = crate::storage_manager::ensure_writable_download_dir(&dl_dir)?;
+        crate::storage_manager::create_unique_dir(&base, &folder)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ tạo thư mục: {e}"))??;
+    let (mut saved, mut failed) = (0usize, 0usize);
+    let mut last_err = String::new();
+    for (url, hint) in items {
+        let result = if url.is_empty() {
+            Err("Ảnh không có đường dẫn để tải".to_string())
+        } else if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
+            let scope = backup_scope.clone();
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || save_backup_media(&scope, &id, &hint, &dir))
+                .await
+                .unwrap_or_else(|e| Err(format!("Lỗi tác vụ lưu ảnh: {e}")))
+        } else {
+            save_media_to_dir(client, &url, &hint, dir.clone()).await
+        };
+        match result {
+            Ok(_) => saved += 1,
+            Err(e) => {
+                failed += 1;
+                last_err = e;
+            }
+        }
+    }
+    if saved == 0 {
+        // Nothing landed in the new folder; `remove_dir` only removes it while empty.
+        let _ = std::fs::remove_dir(&dir);
+        return Err(last_err);
+    }
+    Ok((saved, failed, dir.display().to_string()))
+}
+
+/// Download a photo or video into `target_dir` under a unique name, streaming to disk.
+async fn save_media_to_dir(
+    client: &reqwest::Client,
+    url: &str,
+    hint: &str,
+    target_dir: std::path::PathBuf,
+) -> Result<(String, String), String> {
     let mut resp = client
         .get(url)
         .send()

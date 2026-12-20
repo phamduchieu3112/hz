@@ -161,6 +161,76 @@ pub fn ensure_writable_download_dir(configured: &str) -> Result<PathBuf, String>
     ))
 }
 
+/// Make `name` safe as one path component on every OS: path separators, characters Windows
+/// forbids and control characters become `_`; surrounding spaces and dots are dropped.
+pub fn sanitize_path_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    cleaned.trim().trim_matches('.').to_string()
+}
+
+/// Longest chat-name prefix kept in an album folder name, in characters.
+pub const ALBUM_FOLDER_CHAT_MAX: usize = 60;
+
+/// Longest chat-name prefix kept in an album folder name, in UTF-8 bytes. With the timestamp
+/// and a ` (999)` collision suffix the folder name stays well under the 255-byte `NAME_MAX`.
+pub const ALBUM_FOLDER_CHAT_MAX_BYTES: usize = 180;
+
+/// Folder a photo album saved at `now` goes into: `<chat> <YYYY-MM-DD HH-MM-SS>`. The time uses
+/// `-` because Windows forbids `:` in names; an empty or unusable chat name falls back to `Zalo`.
+pub fn album_folder_name(chat_name: &str, now: chrono::NaiveDateTime) -> String {
+    let mut chat = String::new();
+    for c in sanitize_path_component(chat_name)
+        .chars()
+        .take(ALBUM_FOLDER_CHAT_MAX)
+    {
+        if chat.len() + c.len_utf8() > ALBUM_FOLDER_CHAT_MAX_BYTES {
+            break;
+        }
+        chat.push(c);
+    }
+    let chat = chat.trim().trim_end_matches('.');
+    let chat = if chat.is_empty() { "Zalo" } else { chat };
+    format!("{chat} {}", now.format("%Y-%m-%d %H-%M-%S"))
+}
+
+/// Create a new, empty folder named `name` inside `parent`, adding ` (2)`, ` (3)`… when that
+/// name is taken, so every caller gets a folder of its own. `create_dir` is atomic, so two
+/// concurrent callers never share one.
+///
+/// # Errors
+/// Returns a Vietnamese error message when the folder cannot be created or every candidate
+/// name is taken.
+pub fn create_unique_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    for n in 1..=999u32 {
+        let candidate = if n == 1 {
+            parent.join(name)
+        } else {
+            parent.join(format!("{name} ({n})"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Không thể tạo thư mục {}: {e}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "Không còn tên trống cho thư mục {}",
+        parent.join(name).display()
+    ))
+}
+
 /// Pick a safe flat file name for saved media: uses `hint` when it already carries a known media
 /// extension, else the URL's last path segment, else `zalo_<ts>.<ext>` derived from `content_type`.
 pub fn sanitize_media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {
@@ -169,24 +239,12 @@ pub fn sanitize_media_file_name(hint: &str, url: &str, content_type: &str, ts: i
         (!stem.is_empty() && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
             .then_some(ext)
     }
-    fn sanitize(name: &str) -> String {
-        let cleaned: String = name
-            .chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                c if c.is_control() => '_',
-                c => c,
-            })
-            .collect();
-        cleaned.trim().trim_matches('.').to_string()
-    }
-
-    let hint = sanitize(hint);
+    let hint = sanitize_path_component(hint);
     if media_ext(&hint).is_some() {
         return hint;
     }
     let path = url.split(['?', '#']).next().unwrap_or_default();
-    let segment = sanitize(path.rsplit(['/', '\\']).next().unwrap_or_default());
+    let segment = sanitize_path_component(path.rsplit(['/', '\\']).next().unwrap_or_default());
     if media_ext(&segment).is_some() {
         return segment;
     }
