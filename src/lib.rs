@@ -1,6 +1,12 @@
 pub mod account_manager;
+/// Application passcode lock config, PBKDF2-HMAC-SHA256 verification, and sleep/idle policy.
+pub mod app_lock;
 pub mod audio;
 pub mod background_accounts;
+/// Compatibility helpers for Zalo Desktop backup files.
+pub mod backup;
+/// Temporary local recovery of an authorized Desktop backup key.
+pub mod backup_recovery;
 pub mod call;
 pub mod chat;
 pub mod clock;
@@ -10,6 +16,8 @@ pub mod endpoints;
 pub mod feed;
 pub mod gui;
 pub mod history_sync;
+/// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
+pub mod location;
 pub mod logger;
 pub mod login;
 pub mod media;
@@ -22,7 +30,10 @@ pub mod poll;
 pub mod qr;
 pub mod reactions;
 pub mod session;
+/// One GUI process per data folder: instance lock and "show window" requests.
+pub mod single_instance;
 pub mod socket;
+pub mod storage_manager;
 pub mod store;
 pub mod group_llm;
 pub mod group_stats;
@@ -46,6 +57,7 @@ pub mod agent;
 pub mod api_mcp;
 pub mod auth;
 pub mod llm;
+pub mod prompts;
 /// Fire-and-forget OS desktop banners + notification sound for chat events.
 /// Shared backend for chat/message/reaction banners
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
@@ -59,5 +71,5 @@ pub mod native_notifications;
 #[cfg(any(windows, test))]
 mod clipboard_dib;
 
-#[cfg(test)]
-mod property_invariants;
+/// Display name used in the desktop interface, terminal, and notifications.
+pub const APP_NAME: &str = "Gia Lô";

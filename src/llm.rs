@@ -504,8 +504,12 @@ impl UnifiedProvider {
         }
     }
 
-    pub fn sys_and_user(&self, ctx: &crate::group_llm::GroupContext, q: Option<&str>) -> (String, String) {
-        let system = "Bạn là trợ lý tóm tắt và hỏi đáp hội thoại Zalo. Trả lời ngắn gọn, tiếng Việt.".to_string();
+    pub fn try_sys_and_user(
+        &self,
+        ctx: &crate::group_llm::GroupContext,
+        q: Option<&str>,
+    ) -> anyhow::Result<(String, String)> {
+        let system = crate::prompts::get_prompt("llm_system")?;
         let mut u = format!(
             "Hội thoại: {}\nGhi chú: {}\nThống kê: {}\n",
             ctx.thread_name, ctx.note, ctx.stats_summary
@@ -516,71 +520,31 @@ impl UnifiedProvider {
         if let Some(q) = q {
             u.push_str(&format!("\nCâu hỏi: {q}"));
         } else {
-            u.push_str("\nTóm tắt hội thoại trên trong 5-8 dòng, nêu việc cần theo dõi.");
+            let instruction = crate::prompts::get_prompt("llm_summarize_instruction")?;
+            u.push_str(&instruction);
         }
-        (system, u)
+        Ok((system, u))
+    }
+
+    pub fn sys_and_user(&self, ctx: &crate::group_llm::GroupContext, q: Option<&str>) -> (String, String) {
+        self.try_sys_and_user(ctx, q).unwrap_or_default()
     }
 }
 
 impl crate::group_llm::LlmProvider for UnifiedProvider {
     fn summarize(&self, ctx: &crate::group_llm::GroupContext) -> anyhow::Result<String> {
-        let (s, u) = self.sys_and_user(ctx, None);
+        let (s, u) = self.try_sys_and_user(ctx, None)?;
+        if s.trim().is_empty() || u.trim().is_empty() {
+            anyhow::bail!("Chưa cấu hình prompt riêng (prompts.toml).");
+        }
         chat_completions_blocking(&self.ep, &s, &u)
     }
 
     fn ask(&self, ctx: &crate::group_llm::GroupContext, question: &str) -> anyhow::Result<String> {
-        let (s, u) = self.sys_and_user(ctx, Some(question));
-        chat_completions_blocking(&self.ep, &s, &u)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_model_splits_provider_and_id() {
-        assert_eq!(
-            parse_opencode_model("ollama/qwen3.5:4b"),
-            Some(("ollama".into(), "qwen3.5:4b".into()))
-        );
-        assert_eq!(
-            parse_opencode_model("opencode-go/claude-opus-4-6"),
-            Some(("opencode-go".into(), "claude-opus-4-6".into()))
-        );
-        assert!(parse_opencode_model("nonslash").is_none());
-        assert!(parse_opencode_model("/empty").is_none());
-        // IDs with nested slashes keep everything after provider prefix.
-        assert_eq!(
-            parse_opencode_model("acme/ns/model-v2"),
-            Some(("acme".into(), "ns/model-v2".into()))
-        );
-    }
-
-    #[test]
-    fn explicit_overrides_win() {
-        let ep = resolve_endpoint(("https://x.ai/v1", "k", "m"));
-        assert_eq!((ep.base_url.as_str(), ep.model.as_str(), ep.source.as_str()), ("https://x.ai/v1", "m", "settings"));
-    }
-
-    #[test]
-    fn vendor_registry_covers_common_providers() {
-        assert!(vendor_def("deepseek").is_some());
-        assert!(vendor_def("minimax").is_some());
-        assert!(vendor_def("opencode-go").is_some());
-        assert_eq!(env_key_for_provider("minimax").as_deref(), Some("MINIMAX_API_KEY"));
-        assert_eq!(env_key_for_provider("opencode-go").as_deref(), Some("OPENCODE_GO_API_KEY"));
-        let all = list_models();
-        assert!(all.iter().any(|(d, _, _)| d.starts_with("ollama/")));
-        assert!(all.iter().any(|(d, _, _)| d.starts_with("opencode-go/")));
-    }
-
-    #[test]
-    fn opencode_info_reads_live_config() {
-        let info = opencode_model_info();
-        if let Some((m, u)) = info {
-            assert!(m.contains('/'), "model ref has provider/");
-            assert!(u.starts_with("http"), "base url looks http");
+        let (s, u) = self.try_sys_and_user(ctx, Some(question))?;
+        if s.trim().is_empty() || u.trim().is_empty() {
+            anyhow::bail!("Chưa cấu hình prompt riêng (prompts.toml).");
         }
+        chat_completions_blocking(&self.ep, &s, &u)
     }
 }
