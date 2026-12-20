@@ -1023,20 +1023,34 @@ impl Thread {
                         .then(|| self.presentation.last_sender_id.clone())
                     })
                     .unwrap_or_default();
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && !self.presentation.last_sender.is_empty()
+                let is_placeholder_msg_sender = message.sender.trim().is_empty()
+                    || message.sender.trim() == "0"
+                    || message.sender.bytes().all(|b| b.is_ascii_digit())
+                    || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
+                let prev_is_real = !self.presentation.last_sender.trim().is_empty()
+                    && self.presentation.last_sender.trim() != "0"
                     && !self
                         .presentation
                         .last_sender
                         .bytes()
                         .all(|b| b.is_ascii_digit())
-                    && message.sender.bytes().all(|b| b.is_ascii_digit());
+                    && !crate::sync_proto::is_opaque_global_sender_id(
+                        &self.presentation.last_sender,
+                    );
+                let keep_resolved = message.id == self.presentation.last_message_id
+                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
+                    && sender_id == self.presentation.last_sender_id
+                    && prev_is_real
+                    && is_placeholder_msg_sender;
                 self.presentation.last_message_ts = message.ts;
                 self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved {
-                    self.presentation.last_sender = message.sender.clone();
+                if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
+                    self.presentation.last_sender =
+                        if is_placeholder_msg_sender && !sender_id.is_empty() {
+                            sender_id.clone()
+                        } else {
+                            message.sender.clone()
+                        };
                 }
                 self.presentation.last_sender_id = sender_id;
                 self.presentation.last_outgoing = message.is_outgoing;
@@ -1079,7 +1093,9 @@ impl Thread {
             }
         } else if self.is_group
             && !sender.trim().is_empty()
+            && sender.trim() != "0"
             && !sender.trim().chars().all(|c| c.is_ascii_digit())
+            && !crate::sync_proto::is_opaque_global_sender_id(sender.trim())
         {
             let prefix = format!("{}: ", sender.trim());
             if text.starts_with(&prefix) {
@@ -2816,15 +2832,20 @@ const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90
 /// How long an unclaimed `file_done` event is kept for a waiter that registers late.
 const FILE_DONE_EARLY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Async file uploads waiting for their `act_type: "file_done"` control event, keyed by `fileId`.
-///
-/// `asyncfile/upload` only returns a `fileId`; Zalo pushes the final `fileUrl` later over the
-/// WebSocket (`cmd 601`) or `lp_control`, and `asyncfile/msg` is rejected without it.
+/// Resolved CDN URLs returned by Zalo's async upload WS/poll control events
+/// (`file_done`, `video_done`, `voice_aac_success`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncUploadDone {
+    pub file_id: String,
+    pub primary_url: String,
+    pub aac_url: Option<String>,
+}
+
+/// Async file uploads waiting for their `file_done`/`voice_aac_success` control event, keyed by `fileId`.
 #[derive(Default)]
 struct FileDoneRegistry {
-    waiters: std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>,
-    /// Events that arrived before their waiter registered (`fileId` -> (`fileUrl`, received at)).
-    early: std::collections::HashMap<String, (String, std::time::Instant)>,
+    waiters: std::collections::HashMap<String, tokio::sync::oneshot::Sender<AsyncUploadDone>>,
+    early: std::collections::HashMap<String, (AsyncUploadDone, std::time::Instant)>,
 }
 
 static FILE_DONE_REGISTRY: std::sync::LazyLock<std::sync::Mutex<FileDoneRegistry>> =
@@ -2843,8 +2864,8 @@ fn file_id_key(v: &Value) -> Option<String> {
     }
 }
 
-/// Parse `act_type: "file_done"` items (`{fileId, data: {url}}`) into `(fileId, fileUrl)` pairs.
-pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
+/// Parse `file_done`, `video_done`, and `voice_aac_success` async upload completion events.
+pub fn extract_async_upload_controls(data_node: &Value) -> Vec<AsyncUploadDone> {
     let mut candidates: Vec<&Value> = Vec::new();
     if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
         candidates.extend(arr.iter());
@@ -2863,7 +2884,8 @@ pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for item in candidates {
         let c = item.get("content").unwrap_or(item);
-        if c.get("act_type").and_then(Value::as_str) != Some("file_done") {
+        let act_type = c.get("act_type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(act_type, "file_done" | "video_done" | "voice_aac_success") {
             continue;
         }
         let raw_data = c.get("data").unwrap_or(&Value::Null);
@@ -2881,19 +2903,47 @@ pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
         else {
             continue;
         };
-        let Some(url) = pick_str(d, &["url", "fileUrl"]) else {
-            continue;
-        };
-        out.push((file_id, url));
+        if act_type == "voice_aac_success" {
+            let aac = pick_str(d, &["6", "aac", "m4a", "m4aUrl", "url", "fileUrl"]);
+            let amr = pick_str(d, &["5", "amr", "voiceUrl"]);
+            let Some(primary_url) = amr.clone().or_else(|| aac.clone()) else {
+                continue;
+            };
+            out.push(AsyncUploadDone {
+                file_id,
+                primary_url,
+                aac_url: aac,
+            });
+        } else {
+            let Some(url) = pick_str(d, &["url", "fileUrl"]) else {
+                continue;
+            };
+            out.push(AsyncUploadDone {
+                file_id,
+                primary_url: url,
+                aac_url: None,
+            });
+        }
     }
     out
 }
 
-/// Resolve pending async file uploads from a decrypted control payload (WebSocket `cmd 601` or
-/// `lp_control`). Unclaimed events are kept briefly for uploads whose waiter registers late.
+/// Parse `act_type: "file_done"` / `"voice_aac_success"` items into `(fileId, fileUrl)` pairs.
+pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
+    extract_async_upload_controls(data_node)
+        .into_iter()
+        .map(|ev| {
+            let u = ev.aac_url.unwrap_or(ev.primary_url);
+            (ev.file_id, u)
+        })
+        .collect()
+}
+
+/// Resolve pending async file/voice uploads from a decrypted control payload (WebSocket `cmd 601`
+/// or `lp_control`). Unclaimed events are kept briefly for uploads whose waiter registers late.
 pub fn dispatch_file_done_controls(data_node: &Value) {
     FILE_DONE_LISTENER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let events = extract_file_done_controls(data_node);
+    let events = extract_async_upload_controls(data_node);
     if events.is_empty() {
         return;
     }
@@ -2903,43 +2953,53 @@ pub fn dispatch_file_done_controls(data_node: &Value) {
     };
     reg.early
         .retain(|_, (_, at)| at.elapsed() < FILE_DONE_EARLY_TTL);
-    for (file_id, url) in events {
-        match reg.waiters.remove(&file_id) {
+    for ev in events {
+        let fid = ev.file_id.clone();
+        match reg.waiters.remove(&fid) {
             Some(tx) => {
-                let _ = tx.send(url);
+                let _ = tx.send(ev);
             }
             None => {
-                reg.early.insert(file_id, (url, std::time::Instant::now()));
+                reg.early.insert(fid, (ev, std::time::Instant::now()));
             }
         }
     }
 }
 
-fn register_file_done_waiter(file_id: &str) -> tokio::sync::oneshot::Receiver<String> {
+fn register_file_done_waiter(file_id: &str) -> tokio::sync::oneshot::Receiver<AsyncUploadDone> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     match FILE_DONE_REGISTRY.lock() {
         Ok(mut reg) => match reg.early.remove(file_id) {
-            Some((url, _)) => {
-                let _ = tx.send(url);
+            Some((ev, _)) => {
+                let _ = tx.send(ev);
             }
             None => {
                 reg.waiters.insert(file_id.to_string(), tx);
             }
         },
-        // Dropping `tx` makes the receiver resolve immediately with an error.
         Err(_) => crate::logger::log_error("chat::file_done", "registry mutex poisoned"),
     }
     rx
 }
 
-/// Wait up to `timeout` for the `file_done` event of `file_id`; `None` on timeout.
-async fn wait_for_file_done(file_id: &str, timeout: std::time::Duration) -> Option<String> {
+/// Wait up to `timeout` for the async upload completion event of `file_id`; `None` on timeout.
+async fn wait_for_async_upload_done(
+    file_id: &str,
+    timeout: std::time::Duration,
+) -> Option<AsyncUploadDone> {
     let rx = register_file_done_waiter(file_id);
     let res = tokio::time::timeout(timeout, rx).await;
     if let Ok(mut reg) = FILE_DONE_REGISTRY.lock() {
         reg.waiters.remove(file_id);
     }
     res.ok().and_then(Result::ok)
+}
+
+/// Wait up to `timeout` for the `file_done` event of `file_id`; `None` on timeout.
+async fn wait_for_file_done(file_id: &str, timeout: std::time::Duration) -> Option<String> {
+    wait_for_async_upload_done(file_id, timeout)
+        .await
+        .map(|ev| ev.aac_url.unwrap_or(ev.primary_url))
 }
 
 /// Upload and send a photo, video, or general file attachment to a 1-1 or group conversation.
@@ -4005,6 +4065,51 @@ pub async fn send_attachment_in_layout(
 /// Lựa chọn format: **M4A/AAC** (ffmpeg) — đúng chuẩn voice Zalo (bundle map
 /// `MSG_VOICE → aac`). Thực nghiệm: gửi MP3 thì server tạo message nhưng không
 /// gắn URL voice, bên nhận chỉ thấy chữ "[Tin nhắn thoại]".
+const VOICE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Inputs required to commit an uploaded voice note via `/api/*/forward`.
+pub struct NativeVoiceForward<'a> {
+    pub clean_target: &'a str,
+    pub is_group: bool,
+    pub client_id: u64,
+    pub imei: &'a str,
+    pub voice_url: &'a str,
+    pub m4a_url: &'a str,
+    pub file_size: u64,
+    pub duration_ms: u64,
+}
+
+/// Build `params` JSON for `/api/message/forward` (`11199`) or `/api/group/forward` (`11818`)
+/// with `msgType = 3` (`MSGTYPE_FORWARD_VOICE`) after voice upload completes.
+pub fn build_native_voice_forward_params(spec: &NativeVoiceForward<'_>) -> Value {
+    let effective_m4a = if spec.m4a_url.trim().is_empty() {
+        spec.voice_url
+    } else {
+        spec.m4a_url
+    };
+    let msg_info = json!({
+        "voiceUrl": spec.voice_url,
+        "m4aUrl": effective_m4a,
+        "fileSize": spec.file_size,
+        "duration": spec.duration_ms,
+    });
+    let mut params = serde_json::Map::new();
+    if spec.is_group {
+        params.insert("grid".into(), json!(spec.clean_target));
+        params.insert("visibility".into(), json!(0));
+    } else {
+        params.insert("toId".into(), json!(spec.clean_target));
+    }
+    params.insert("clientId".into(), json!(spec.client_id.to_string()));
+    params.insert("ttl".into(), json!(0));
+    params.insert("zsource".into(), json!(704));
+    params.insert("msgType".into(), json!(3));
+    params.insert("msgInfo".into(), json!(msg_info.to_string()));
+    params.insert("imei".into(), json!(spec.imei));
+    Value::Object(params)
+}
+
+/// Upload and commit a voice message (`12060`/`12063` + `voice_aac_success` + `forward msgType=3`).
 pub async fn send_voice_message(
     s: &Session,
     to_id: &str,
@@ -4020,6 +4125,7 @@ pub async fn send_voice_message(
     if voice_bytes.is_empty() {
         anyhow::bail!("File ghi âm rỗng (0 byte)");
     }
+    let file_size = voice_bytes.len() as u64;
     let file_name = voice_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -4031,17 +4137,11 @@ pub async fn send_voice_message(
         s.domains.file.trim_end_matches('/')
     };
     let clean_target = if is_group {
-        to_id
-            .trim_start_matches("group_")
-            .trim_start_matches('g')
-            .trim_start_matches('G')
+        canonical_group_id(to_id)
     } else {
-        to_id
+        to_id.to_string()
     };
-    // Zalo PC truyền `clientId` là string trong params của `sendVoice`.
-    // Endpoint mới (cmd 12060/12063): voicemp3/sendmp3 cũ đã 404 mọi host.
     let client_id = next_client_message_id();
-    // Zalo yêu cầu fileType cho voice: "amr" nếu tên file chứa .amr, else "aac".
     let file_type = if file_name.to_ascii_lowercase().contains(".amr") {
         "amr"
     } else {
@@ -4052,8 +4152,8 @@ pub async fn send_voice_message(
             ("grid", json!(clean_target)),
             ("clientId", json!(client_id.to_string())),
             ("fileName", json!(file_name.clone())),
-            ("fileSize", json!(voice_bytes.len() as u64)),
-            ("totalSize", json!(voice_bytes.len() as u64)),
+            ("fileSize", json!(file_size)),
+            ("totalSize", json!(file_size)),
             ("totalChunk", json!(1)),
             ("chunkId", json!(1)),
             ("duration", json!(duration_secs)),
@@ -4067,8 +4167,8 @@ pub async fn send_voice_message(
             ("toid", json!(clean_target)),
             ("clientId", json!(client_id.to_string())),
             ("fileName", json!(file_name.clone())),
-            ("fileSize", json!(voice_bytes.len() as u64)),
-            ("totalSize", json!(voice_bytes.len() as u64)),
+            ("fileSize", json!(file_size)),
+            ("totalSize", json!(file_size)),
             ("totalChunk", json!(1)),
             ("chunkId", json!(1)),
             ("duration", json!(duration_secs)),
@@ -4088,33 +4188,135 @@ pub async fn send_voice_message(
         .await
         .map_err(|e| anyhow::anyhow!("tải lên tin nhắn thoại thất bại: {e}"))?;
     let mut send_resp = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-    // Async upload chỉ trả fileId; fileUrl tới sau qua WS file_done (như attachment).
-    // Chờ event rồi nhét URL vào response để parse ra message đầy đủ.
-    let need_url = send_resp
-        .get("data")
-        .and_then(|d| pick_str(d, &["fileUrl", "url", "normalUrl", "href"]))
-        .unwrap_or_default()
-        .is_empty();
-    if need_url && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-        let fid = send_resp
-            .get("data")
-            .and_then(|d| pick_str(d, &["fileId"]).filter(|id| id != "-1"))
+    if let Some(code) = send_resp.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = send_resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+
+    let data_node = send_resp.get("data").unwrap_or(&send_resp);
+    let direct_msg_id = pick_str(data_node, &["msgId"]).filter(|id| !id.is_empty() && id != "0");
+    let mut amr_url = pick_str(
+        data_node,
+        &["5", "amr", "voiceUrl", "fileUrl", "url", "href"],
+    )
+    .unwrap_or_default();
+    let mut aac_url = pick_str(data_node, &["6", "aac", "m4a", "m4aUrl"]).unwrap_or_default();
+
+    if amr_url.is_empty()
+        && aac_url.is_empty()
+        && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let fid = pick_str(data_node, &["fileId"])
+            .filter(|id| id != "-1")
             .unwrap_or_default();
         if !fid.is_empty() {
-            if let Some(url) = wait_for_file_done(&fid, FILE_DONE_TIMEOUT).await {
+            if let Some(done) = wait_for_async_upload_done(&fid, VOICE_DONE_TIMEOUT).await {
+                amr_url = done.primary_url;
+                aac_url = done.aac_url.unwrap_or_default();
                 if let Some(obj) = send_resp.get_mut("data").and_then(Value::as_object_mut) {
-                    obj.insert("fileUrl".into(), Value::String(url));
+                    obj.insert("fileUrl".into(), Value::String(amr_url.clone()));
+                    if !aac_url.is_empty() {
+                        obj.insert("aac".into(), Value::String(aac_url.clone()));
+                    }
                 }
             } else {
                 crate::logger::log_error(
                     "chat::send_voice",
-                    &format!("no file_done event for fileId {fid} within {FILE_DONE_TIMEOUT:?}"),
+                    &format!(
+                        "no voice_aac_success event for fileId {fid} within {VOICE_DONE_TIMEOUT:?}"
+                    ),
                 );
             }
         }
     }
-    let cm = parse_voice_send_response(&send_resp, client_id, duration_secs)?;
-    Ok((send_resp, cm))
+
+    if let Some(msg_id) = direct_msg_id {
+        if !amr_url.is_empty() || !aac_url.is_empty() {
+            let _ = msg_id;
+            let cm = parse_voice_send_response(&send_resp, client_id, duration_secs)?;
+            return Ok((send_resp, cm));
+        }
+    }
+
+    let voice_url = if !amr_url.is_empty() {
+        amr_url.clone()
+    } else {
+        aac_url.clone()
+    };
+    let m4a_url = if !aac_url.is_empty() {
+        aac_url.clone()
+    } else {
+        voice_url.clone()
+    };
+    if voice_url.is_empty() {
+        anyhow::bail!("Không nhận được liên kết tệp thoại từ máy chủ Zalo");
+    }
+
+    let fwd_ep = if is_group {
+        "/api/group/forward"
+    } else {
+        "/api/message/forward"
+    };
+    let duration_ms = duration_secs.saturating_mul(1000);
+    let fwd_params = build_native_voice_forward_params(&NativeVoiceForward {
+        clean_target: &clean_target,
+        is_group,
+        client_id,
+        imei: &s.imei,
+        voice_url: &voice_url,
+        m4a_url: &m4a_url,
+        file_size,
+        duration_ms,
+    });
+    let enc = s.encoded_params(&fwd_params)?;
+    let fwd_url = format!("{file_host}{fwd_ep}?{}", s.common_params());
+    let fwd_raw = s
+        .post_form(&fwd_url, format!("params={enc}"))
+        .await
+        .map_err(|e| anyhow::anyhow!("gửi tin nhắn thoại thất bại: {e}"))?;
+    let fwd_resp = s.maybe_decrypt(fwd_raw, s.session_key_bytes()).await;
+    if let Some(code) = fwd_resp.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = fwd_resp
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+    let msg_id = fwd_resp
+        .get("data")
+        .and_then(|d| pick_str(d, &["msgId"]))
+        .unwrap_or_else(|| format!("out_{client_id}"));
+    let mm = duration_secs / 60;
+    let ss = duration_secs % 60;
+    let cm = ChatMessage {
+        id: msg_id,
+        client_message_id: client_id.to_string(),
+        sender: "Tôi".into(),
+        text: "[Tin nhắn thoại]".into(),
+        time: crate::ui::clock(),
+        is_outgoing: true,
+        ts: client_id as i64,
+        delivery: crate::message_model::DeliveryState::ServerAccepted,
+        kind: crate::message_model::MessageKind::Voice,
+        link_url: Some(m4a_url.clone()),
+        link_title: Some(format!("Tin nhắn thoại ({mm:02}:{ss:02})")),
+        link_desc: None,
+        link_src: Some("Thoại Zalo".into()),
+        history_source: Some(json!({
+            "duration": duration_ms,
+            "m4a": m4a_url,
+            "href": voice_url,
+        })),
+        ..Default::default()
+    };
+    Ok((fwd_resp, cm))
 }
 
 /// Parse envelope `sendVoice`/`sendmp3`: success giữ voice URL, error_code
@@ -4134,8 +4336,23 @@ pub fn parse_voice_send_response(
         }
     }
     let data_node = send_resp.get("data").unwrap_or(send_resp);
-    let file_url =
-        pick_str(data_node, &["fileUrl", "url", "normalUrl", "href"]).unwrap_or_default();
+    let file_url = pick_str(
+        data_node,
+        &[
+            "6",
+            "aac",
+            "m4a",
+            "m4aUrl",
+            "5",
+            "amr",
+            "voiceUrl",
+            "fileUrl",
+            "url",
+            "normalUrl",
+            "href",
+        ],
+    )
+    .unwrap_or_default();
     let msg_id = pick_str(data_node, &["msgId"]).unwrap_or_else(|| format!("out_{client_id}"));
     let mm = duration_secs / 60;
     let ss = duration_secs % 60;
@@ -4157,6 +4374,9 @@ pub fn parse_voice_send_response(
         link_title: Some(format!("Tin nhắn thoại ({mm:02}:{ss:02})")),
         link_desc: None,
         link_src: Some("Thoại Zalo".into()),
+        history_source: Some(json!({
+            "duration": duration_secs.saturating_mul(1000),
+        })),
         ..Default::default()
     })
 }
@@ -8809,6 +9029,69 @@ type LinkCardFields = (
     Option<String>,
 );
 
+/// True when `url` points to a Zalo voice delivery CDN host (`*-voice-*.zdn.vn`, etc.).
+pub fn is_zalo_voice_cdn_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some((_, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    let trusted_domain = host.ends_with(".zdn.vn")
+        || host.ends_with(".zadn.vn")
+        || host.ends_with(".zalo.me")
+        || host.ends_with(".zaloapp.com");
+    trusted_domain
+        && (host.contains("-voice-") || host.starts_with("voice.") || host.contains(".voice."))
+}
+
+fn is_audio_or_voice_url(url: &str) -> bool {
+    if is_zalo_voice_cdn_url(url) {
+        return true;
+    }
+    let path = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        path.rsplit('.').next(),
+        Some("aac" | "amr" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "awb")
+    )
+}
+
+fn parse_voice_duration_secs_num(val: &Value) -> Option<u64> {
+    let raw = match val {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f.round() as u64)),
+        Value::String(s) => s.trim().parse::<f64>().ok().map(|f| f.round() as u64),
+        _ => None,
+    }?;
+    let secs = if raw > 600 { raw / 1000 } else { raw };
+    (secs > 0).then_some(secs)
+}
+
+fn extract_voice_duration_secs_from_value(val: &Value) -> Option<u64> {
+    for key in ["duration_ms", "duration", "dur", "time"] {
+        if let Some(secs) = val.get(key).and_then(parse_voice_duration_secs_num) {
+            return Some(secs);
+        }
+    }
+    if let Some(params) = val.get("params").and_then(parse_embedded_json) {
+        for key in ["duration_ms", "duration", "dur", "time"] {
+            if let Some(secs) = params.get(key).and_then(parse_voice_duration_secs_num) {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
 /// Extract rich link/media card metadata (`link_url`, `link_title`, `link_desc`, `link_thumb`, `link_src`)
 /// from a Zalo `chat.recommended` (`recommened.link`) or rich-object `content`.
 fn extract_link_info(v: &Value) -> LinkCardFields {
@@ -8827,6 +9110,8 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
             // hoặc mỗi thumb (#118) — fallback theo thứ tự để không mất URL.
             let href = [
                 "href",
+                "m4aUrl",
+                "voiceUrl",
                 "normalUrl",
                 "hdUrl",
                 "oriUrl",
@@ -8879,50 +9164,59 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
             let mut has_file_params =
                 o.get("fileName").is_some() || url.to_ascii_lowercase().contains("/renewmedia");
             let mut has_duration = o.get("duration").is_some();
+            let mut is_voice = o.get("m4aUrl").is_some()
+                || o.get("voiceUrl").is_some()
+                || o.get("m4a").is_some()
+                || is_audio_or_voice_url(&url);
 
-            let mut is_video = o.get("videoUrl").is_some()
-                || o.get("video_width").is_some()
-                || o.get("video_height").is_some()
-                || url.to_ascii_lowercase().contains("video-")
-                || url.to_ascii_lowercase().contains(".dlmd.me")
-                || url.to_ascii_lowercase().contains("/video/")
-                || file_ext.as_deref().is_some_and(is_video_file_extension);
+            let mut is_video = !is_voice
+                && (o.get("videoUrl").is_some()
+                    || o.get("video_width").is_some()
+                    || o.get("video_height").is_some()
+                    || url.to_ascii_lowercase().contains("video-")
+                    || url.to_ascii_lowercase().contains(".dlmd.me")
+                    || url.to_ascii_lowercase().contains("/video/")
+                    || file_ext.as_deref().is_some_and(is_video_file_extension));
 
-            if let Some(params_str) = o.get("params").and_then(Value::as_str) {
-                if let Ok(p_json) = serde_json::from_str::<Value>(params_str.trim()) {
-                    if title.is_none() {
-                        title = p_json
-                            .get("fileName")
-                            .or_else(|| p_json.get("mediaTitle"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                    if file_ext.is_none() {
-                        file_ext = p_json
-                            .get("fileExt")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().trim_start_matches('.').to_string())
-                            .filter(|s| !s.is_empty());
-                    }
-                    if p_json.get("video_width").is_some() || p_json.get("video_height").is_some() {
-                        is_video = true;
-                    }
-                    has_duration |= p_json.get("duration").is_some();
-                    if p_json.get("fileExt").is_some()
-                        || p_json.get("fileSize").is_some()
-                        || p_json.get("checksum").is_some()
-                    {
-                        has_file_params = true;
-                    }
-                    src = p_json
-                        .get("src")
+            if let Some(p_json) = o.get("params").and_then(parse_embedded_json) {
+                if title.is_none() {
+                    title = p_json
+                        .get("fileName")
+                        .or_else(|| p_json.get("mediaTitle"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                 }
+                if file_ext.is_none() {
+                    file_ext = p_json
+                        .get("fileExt")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('.').to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if p_json.get("m4a").is_some()
+                    || p_json.get("m4aUrl").is_some()
+                    || p_json.get("voiceUrl").is_some()
+                {
+                    is_voice = true;
+                }
+                if p_json.get("video_width").is_some() || p_json.get("video_height").is_some() {
+                    is_video = true;
+                }
+                has_duration |= p_json.get("duration").is_some();
+                if p_json.get("fileExt").is_some()
+                    || p_json.get("fileSize").is_some()
+                    || p_json.get("checksum").is_some()
+                {
+                    has_file_params = true;
+                }
+                src = p_json
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
             let title_ext = title
                 .as_deref()
@@ -8933,9 +9227,14 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
                 })
                 .map(|(_, ext)| ext);
             let has_file_extension = file_ext.is_some() || title_ext.is_some();
-            is_video |= file_ext.as_deref().is_some_and(is_video_file_extension)
-                || title_ext.is_some_and(is_video_file_extension);
-            is_video |= has_duration && !has_file_extension;
+            if is_voice {
+                is_video = false;
+                src = Some("Thoại Zalo".to_string());
+            } else {
+                is_video |= file_ext.as_deref().is_some_and(is_video_file_extension)
+                    || title_ext.is_some_and(is_video_file_extension);
+                is_video |= has_duration && !has_file_extension;
+            }
             if title.is_none() && file_ext.is_some() {
                 title = Some(resolve_attachment_file_name(None, "", &url));
             }
@@ -8950,7 +9249,9 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
                     t.push_str(&suffix);
                 }
             }
-            if is_video {
+            if is_voice {
+                src = Some("Thoại Zalo".to_string());
+            } else if is_video {
                 src = Some("Video Zalo".to_string());
                 if title.is_none()
                     || title
@@ -9849,7 +10150,9 @@ pub(crate) fn parse_chat_message_for_account(
 
     // Voice & Video ưu tiên trước file: params voice/video có fileSize khiến extract_link_info
     // gán nhầm "Tập tin Zalo" (tin thoại/video hiện thành [Tập tin] token).
-    let is_voice_msg = matches!(msg_type.as_str(), "chat.voice" | "voice" | "3");
+    let is_voice_msg = matches!(msg_type.as_str(), "chat.voice" | "voice" | "3")
+        || link_src.as_deref() == Some("Thoại Zalo")
+        || link_url.as_deref().is_some_and(is_zalo_voice_cdn_url);
     if is_voice_msg {
         link_src = Some("Thoại Zalo".to_string());
     }
@@ -10311,22 +10614,75 @@ pub(crate) fn parse_chat_message_for_account(
     // Voice: giữ params (duration/waveform/m4a) vào history_source để bubble
     // thoại hiển thị duration + waveform + nút chuyển thành chữ.
     let history_source = if is_voice_msg {
-        raw_content_val.and_then(|rv| {
-            let params_str = rv.get("params").and_then(Value::as_str)?;
-            let mut params: Value = serde_json::from_str(params_str.trim()).ok()?;
-            if let Some(obj) = params.as_object_mut() {
-                // Giữ cả href để bubble biết URL gốc.
-                if obj.get("href").is_none() {
-                    if let Some(h) = rv.get("href").and_then(Value::as_str) {
-                        obj.insert("href".into(), Value::String(h.to_string()));
+        raw_content_val.map(|rv| {
+            if let Some(params_val) = rv.get("params") {
+                let parsed = match params_val {
+                    Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok(),
+                    Value::Object(_) => Some(params_val.clone()),
+                    _ => None,
+                };
+                if let Some(mut params) = parsed {
+                    if let Some(obj) = params.as_object_mut() {
+                        if obj.get("href").is_none() {
+                            if let Some(h) = rv.get("href").and_then(Value::as_str) {
+                                obj.insert("href".into(), Value::String(h.to_string()));
+                            }
+                        }
+                        if obj.get("duration").is_none() {
+                            if let Some(d) = rv.get("duration") {
+                                obj.insert("duration".into(), d.clone());
+                            }
+                        }
                     }
+                    return params;
                 }
             }
-            Some(params)
+            rv.clone()
         })
     } else {
         None
     };
+
+    if is_voice_msg {
+        if let Some(ref hs) = history_source {
+            let preferred = pick_str(hs, &["m4a", "m4aUrl", "aac", "href", "voiceUrl"]);
+            if let Some(pref_url) = preferred {
+                let replace_amr = link_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty() || u.to_ascii_lowercase().contains(".amr"));
+                if replace_amr {
+                    link_url = Some(pref_url);
+                }
+            }
+        }
+        link_src = Some("Thoại Zalo".to_string());
+        link_thumb = None;
+        let trimmed_c = content.trim();
+        let is_raw_voice_text = trimmed_c.is_empty()
+            || trimmed_c.starts_with("http://")
+            || trimmed_c.starts_with("https://")
+            || (trimmed_c.len() > 20 && !trimmed_c.contains(' ') && !trimmed_c.starts_with('['));
+        if is_raw_voice_text {
+            content = "[Tin nhắn thoại]".to_string();
+        }
+        let dur_secs = history_source
+            .as_ref()
+            .and_then(extract_voice_duration_secs_from_value);
+        let title_needs_clean = link_title.as_deref().is_none_or(|t| {
+            let tt = t.trim();
+            tt.is_empty()
+                || tt == "Video"
+                || tt.starts_with("http://")
+                || tt.starts_with("https://")
+                || (tt.len() > 20 && !tt.contains(' '))
+        });
+        if title_needs_clean {
+            link_title = Some(match dur_secs {
+                Some(s) => format!("Tin nhắn thoại ({:02}:{:02})", s / 60, s % 60),
+                None => "Tin nhắn thoại".to_string(),
+            });
+        }
+    }
 
     let parsed_client_id = if is_undo_type {
         undo_client_id
@@ -12424,6 +12780,92 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
     (typing_events, seen_events)
 }
 
+fn value_as_id_string(v: Option<&Value>) -> String {
+    v.and_then(|val| {
+        val.as_str()
+            .map(|s| s.trim().to_string())
+            .or_else(|| val.as_i64().map(|n| n.to_string()))
+            .or_else(|| val.as_u64().map(|n| n.to_string()))
+    })
+    .unwrap_or_default()
+}
+
+fn value_as_i64(v: Option<&Value>) -> Option<i64> {
+    v.and_then(|val| {
+        val.as_i64()
+            .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+/// Extract partner read-receipt updates from WS status frames (`502`/`522`: `seens`, `groupSeens`,
+/// `delivereds` with `seen != 0`, or `statusMap.seen`).
+pub fn extract_status_seen_events(data_node: &Value, default_is_group: bool) -> Vec<SeenEvent> {
+    let mut out = Vec::new();
+    let seen_arrays = [
+        data_node.get("seens"),
+        data_node.get("seen"),
+        data_node.get("statusMap").and_then(|m| m.get("seen")),
+    ];
+    for arr_opt in seen_arrays {
+        for item in arr_opt.and_then(Value::as_array).into_iter().flatten() {
+            let group_id = value_as_id_string(item.get("groupId").or_else(|| item.get("grid")));
+            let id_to = value_as_id_string(item.get("idTo").or_else(|| item.get("toUid")));
+            let from_uid = value_as_id_string(
+                item.get("fromUid")
+                    .or_else(|| item.get("uid"))
+                    .or_else(|| item.get("seenUid")),
+            );
+            let is_group = !group_id.is_empty()
+                || item.get("isGroup").map_or(default_is_group, |v| {
+                    v.as_bool() == Some(true) || v.as_i64() == Some(1)
+                });
+            let thread_id = if !group_id.is_empty() {
+                canonical_group_id(&group_id)
+            } else if is_group && !id_to.is_empty() {
+                canonical_group_id(&id_to)
+            } else if !id_to.is_empty() {
+                id_to
+            } else {
+                from_uid.clone()
+            };
+            if thread_id.is_empty() || thread_id == "0" {
+                continue;
+            }
+            let seen_ts = value_as_i64(
+                item.get("seenTime")
+                    .or_else(|| item.get("lastSeenTime"))
+                    .or_else(|| item.get("ts")),
+            )
+            .unwrap_or(0);
+            out.push(SeenEvent {
+                thread_id,
+                uid: from_uid,
+                seen_ts,
+            });
+        }
+    }
+    for item in data_node
+        .get("groupSeens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let group_id = value_as_id_string(item.get("groupId").or_else(|| item.get("grid")));
+        if group_id.is_empty() {
+            continue;
+        }
+        let thread_id = canonical_group_id(&group_id);
+        let seen_ts = value_as_i64(item.get("seenTime").or_else(|| item.get("ts"))).unwrap_or(0);
+        out.push(SeenEvent {
+            thread_id,
+            uid: String::new(),
+            seen_ts,
+        });
+    }
+    out
+}
+
 /// Send typing indicator signal to recipient or group (`/api/message/typing` or `/api/group/typing`).
 pub async fn send_typing(s: &Session, to_id: &str, is_group: bool) -> Result<Value> {
     if s.login.is_none() {
@@ -12506,6 +12948,197 @@ pub async fn send_typing_indicator(s: &Session, thread_id: &str, is_group: bool)
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
+/// Full `msgInfos.data[]` payload for `seenv2` read-receipt requests (`cmd 12118` / `12124`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenReceiptTarget {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub gmi: String,
+    pub cmi: String,
+    pub si: String,
+    pub di: String,
+    pub mt: String,
+    pub st: i64,
+    pub at: i64,
+    pub cmd: i64,
+    pub ts: i64,
+}
+
+fn clean_seen_thread_id(thread_id: &str) -> &str {
+    thread_id
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G')
+        .trim_start_matches('u')
+        .trim()
+}
+
+fn wire_name_for_kind(kind: crate::message_model::MessageKind) -> &'static str {
+    use crate::message_model::MessageKind;
+    match kind {
+        MessageKind::Text => "webchat",
+        MessageKind::Photo => "chat.photo",
+        MessageKind::Video => "chat.video.msg",
+        MessageKind::Voice => "chat.voice",
+        MessageKind::Sticker => "chat.sticker",
+        MessageKind::File => "share.file",
+        MessageKind::Link => "chat.recommended",
+        MessageKind::Location => "chat.location.new",
+        MessageKind::Contact => "chat.contact",
+        MessageKind::Gif => "chat.gif",
+        MessageKind::Recall => "chat.undo",
+        MessageKind::System => "chat.system",
+        MessageKind::Action => "chat.list.action",
+        MessageKind::WebContent => "chat.webcontent",
+        MessageKind::Delete => "chat.delete",
+        MessageKind::Unknown => "webchat",
+    }
+}
+
+/// Build a `SeenReceiptTarget` from the newest numeric incoming message in `thread`.
+pub fn seen_receipt_target_for_thread(
+    thread: &Thread,
+    self_uin: &str,
+) -> Option<SeenReceiptTarget> {
+    let clean_tid = clean_seen_thread_id(&thread.id);
+    if clean_tid.is_empty() || clean_tid == "0" {
+        return None;
+    }
+    let msg = thread.messages.iter().rev().find(|m| {
+        !m.is_outgoing
+            && m.kind != crate::message_model::MessageKind::System
+            && !m.id.is_empty()
+            && m.id.bytes().all(|b| b.is_ascii_digit())
+    })?;
+    let gmi = value_as_id_string(msg.wire_ref.server_id.as_ref());
+    let gmi = if gmi.is_empty() { msg.id.clone() } else { gmi };
+    let cmi_wire = value_as_id_string(msg.wire_ref.client_id.as_ref());
+    let cmi = if cmi_wire.is_empty() {
+        gmi.clone()
+    } else {
+        cmi_wire
+    };
+    let si_wire = value_as_id_string(msg.wire_ref.sender.as_ref());
+    let si = if si_wire.is_empty() && !thread.is_group {
+        clean_tid.to_string()
+    } else {
+        si_wire
+    };
+    let raw_di = value_as_id_string(msg.wire_ref.destination.as_ref());
+    let di_norm = if thread.is_group {
+        canonical_group_id(&raw_di)
+    } else {
+        raw_di
+    };
+    let di = if thread.is_group {
+        if di_norm.is_empty() {
+            clean_tid.to_string()
+        } else {
+            di_norm
+        }
+    } else if di_norm.is_empty() || di_norm == si || (!self_uin.is_empty() && di_norm == self_uin) {
+        "0".to_string()
+    } else {
+        di_norm
+    };
+    let mt_wire = msg
+        .wire_ref
+        .original_type
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| wire_name_for_kind(msg.kind).to_string());
+    let st = value_as_i64(msg.wire_ref.st.as_ref()).unwrap_or(-1);
+    let at = value_as_i64(msg.wire_ref.at.as_ref()).unwrap_or(-1);
+    let cmd = value_as_i64(msg.wire_ref.cmd.as_ref()).unwrap_or(-1);
+    let ts = value_as_i64(msg.wire_ref.ts.as_ref())
+        .or_else(|| (msg.ts > 0).then_some(msg.ts))
+        .unwrap_or(-1);
+
+    Some(SeenReceiptTarget {
+        thread_id: thread.id.clone(),
+        is_group: thread.is_group,
+        gmi,
+        cmi,
+        si,
+        di,
+        mt: mt_wire,
+        st,
+        at,
+        cmd,
+        ts,
+    })
+}
+
+/// Build the `(endpoint, path, params_body)` tuple for `/api/message/seenv2` or `/api/group/seenv2`
+/// matching Zalo PC's `msgInfos` structure.
+pub fn build_seen_v2_request(
+    target: &SeenReceiptTarget,
+    imei: &str,
+) -> (&'static str, &'static str, Value) {
+    let clean = clean_seen_thread_id(&target.thread_id);
+    let entry = json!({
+        "cmi": target.cmi,
+        "gmi": target.gmi,
+        "si": target.si,
+        "di": target.di,
+        "mt": target.mt,
+        "st": target.st,
+        "at": target.at,
+        "cmd": target.cmd,
+        "ts": target.ts,
+    });
+    if target.is_group {
+        (
+            "group",
+            "/api/group/seenv2",
+            json!({
+                "msgInfos": json!({
+                    "data": [entry],
+                    "grid": clean,
+                }).to_string(),
+                "imei": imei,
+            }),
+        )
+    } else {
+        (
+            "chat",
+            "/api/message/seenv2",
+            json!({
+                "msgInfos": json!({
+                    "data": [entry],
+                    "senderId": clean,
+                }).to_string(),
+                "imei": imei,
+            }),
+        )
+    }
+}
+
+/// Send a structured "seen" receipt (`cmd 12118` `/api/message/seenv2` or `cmd 12124` `/api/group/seenv2`),
+/// unless blocked by `block_seen`.
+pub async fn send_seen_v2_target(s: &Session, target: &SeenReceiptTarget) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    if crate::session::privacy_blocker_state().2 {
+        return Ok(json!({"error_code": 0, "data": {}}));
+    }
+    let clean = clean_seen_thread_id(&target.thread_id);
+    if clean.is_empty() || target.gmi.trim().is_empty() {
+        return Ok(json!({"error_code": 0, "data": {}}));
+    }
+    let (endpoint, api_path, body) = build_seen_v2_request(target, &s.imei);
+    let path_and_q = format!("{api_path}?{}", s.common_params());
+    let params = s.encoded_params(&body)?;
+    let resp = s
+        .post_endpoint_form(endpoint, &path_and_q, format!("params={params}"))
+        .await?;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
 /// Send a "seen" receipt (`cmd 12118` `/api/message/seenv2` or `cmd 12124` `/api/group/seenv2`),
 /// unless blocked by `block_seen`.
 pub async fn send_seen_v2(
@@ -12514,51 +13147,28 @@ pub async fn send_seen_v2(
     is_group: bool,
     last_msg_id: &str,
 ) -> Result<Value> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    if crate::session::privacy_blocker_state().2 {
-        return Ok(json!({"error_code": 0, "data": {}}));
-    }
-    let clean = thread_id
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G')
-        .trim_start_matches('u')
-        .trim();
-    if clean.is_empty() || last_msg_id.trim().is_empty() {
-        return Ok(json!({"error_code": 0, "data": {}}));
-    }
-    let (endpoint, path_and_q, body) = if is_group {
-        (
-            "group",
-            format!("/api/group/seenv2?{}", s.common_params()),
-            json!({
-                "msgInfos": json!({
-                    "data": [{ "gmi": last_msg_id, "cmi": last_msg_id }],
-                    "grid": clean,
-                }).to_string(),
-                "imei": s.imei,
-            }),
-        )
-    } else {
-        (
-            "chat",
-            format!("/api/message/seenv2?{}", s.common_params()),
-            json!({
-                "msgInfos": json!({
-                    "data": [{ "gmi": last_msg_id, "cmi": last_msg_id }],
-                    "senderId": clean,
-                }).to_string(),
-                "imei": s.imei,
-            }),
-        )
+    let target = SeenReceiptTarget {
+        thread_id: thread_id.to_string(),
+        is_group,
+        gmi: last_msg_id.to_string(),
+        cmi: last_msg_id.to_string(),
+        si: if is_group {
+            String::new()
+        } else {
+            clean_seen_thread_id(thread_id).to_string()
+        },
+        di: if is_group {
+            clean_seen_thread_id(thread_id).to_string()
+        } else {
+            "0".to_string()
+        },
+        mt: "webchat".to_string(),
+        st: -1,
+        at: -1,
+        cmd: -1,
+        ts: -1,
     };
-    let params = s.encoded_params(&body)?;
-    let resp = s
-        .post_endpoint_form(endpoint, &path_and_q, format!("params={params}"))
-        .await?;
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    send_seen_v2_target(s, &target).await
 }
 
 /// Request mobile message sync (`pullMobileMsg` @ `app.asar`, cmd `12000`, `file` endpoint, #68, #73).
@@ -15497,5 +16107,81 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+}
+
+#[cfg(test)]
+mod voice_parse_tests {
+    use super::*;
+
+    #[test]
+    fn incoming_zalo_voice_message_parses_as_voice_not_video_link() {
+        let raw_num_type = json!({
+            "msgId": "8602726040986",
+            "cliMsgId": "1797357835578",
+            "msgType": 3,
+            "uidFrom": "3910832277430553325",
+            "dName": "Partner",
+            "ts": "1797357844091",
+            "content": {
+                "title": "",
+                "description": "",
+                "href": "https://f1-voice-talk.zdn.vn/1199765638478242634/edd3d72884836edd3792.amr",
+                "thumb": "",
+                "params": "{\"m4a\":\"https://f2-voice-aac-dl.zdn.vn/1199765638478242634/edd3d72884836edd3792.aac\",\"duration\":3000}"
+            }
+        });
+        let parsed = parse_chat_message(&raw_num_type).expect("numeric msgType voice message");
+        assert_eq!(parsed.kind, crate::message_model::MessageKind::Voice);
+        assert_eq!(parsed.text, "[Tin nhắn thoại]");
+        assert_eq!(parsed.link_src.as_deref(), Some("Thoại Zalo"));
+        assert_eq!(parsed.link_title.as_deref(), Some("Tin nhắn thoại (00:03)"));
+        assert_eq!(
+            parsed.link_url.as_deref(),
+            Some("https://f2-voice-aac-dl.zdn.vn/1199765638478242634/edd3d72884836edd3792.aac")
+        );
+        assert!(parsed.link_thumb.is_none());
+
+        let raw_chat_voice = json!({
+            "msgId": "8602726040987",
+            "cliMsgId": "1797357835579",
+            "msgType": "chat.voice",
+            "uidFrom": "3910832277430553325",
+            "dName": "Partner",
+            "ts": "1797357844092",
+            "content": {
+                "title": "",
+                "href": "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac",
+                "params": {
+                    "m4a": "https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac",
+                    "duration": 3000
+                }
+            }
+        });
+        let parsed2 = parse_chat_message(&raw_chat_voice).expect("chat.voice message");
+        assert_eq!(parsed2.kind, crate::message_model::MessageKind::Voice);
+        assert_eq!(parsed2.text, "[Tin nhắn thoại]");
+        assert_eq!(parsed2.link_src.as_deref(), Some("Thoại Zalo"));
+        assert_eq!(
+            parsed2.link_title.as_deref(),
+            Some("Tin nhắn thoại (00:03)")
+        );
+        assert_eq!(
+            parsed2.link_url.as_deref(),
+            Some("https://f2-voice-aac-dl.zdn.vn/3910832277430553325/cb1c29b21c49fe17a758.aac")
+        );
+        assert!(parsed2.link_thumb.is_none());
+
+        let plain_text_link = json!({
+            "msgId": "8602726040988",
+            "cliMsgId": "1797357835580",
+            "msgType": "webchat",
+            "uidFrom": "3910832277430553325",
+            "dName": "Partner",
+            "ts": "1797357844093",
+            "content": "https://example.com/audio.m4a"
+        });
+        let parsed_text = parse_chat_message(&plain_text_link).expect("plain text link");
+        assert_ne!(parsed_text.kind, crate::message_model::MessageKind::Voice);
     }
 }

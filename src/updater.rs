@@ -954,8 +954,12 @@ pub fn parse_github_release_for_install_mode(
     }
 }
 
-/// Dispatch a non-blocking native OS desktop notification announcing a new GitHub release.
-pub fn notify_os_new_update(latest_version: &str, current_version: &str, release_title: &str) {
+/// Title and body shared by the updater's OS notifications.
+fn update_banner_text(
+    latest_version: &str,
+    current_version: &str,
+    release_title: &str,
+) -> (String, String) {
     let title = format!(
         "{} — Có bản cập nhật mới v{latest_version}",
         crate::APP_NAME
@@ -965,6 +969,12 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
     } else {
         format!("{release_title} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật ngay!")
     };
+    (title, body)
+}
+
+/// Dispatch a non-blocking native OS desktop notification announcing a new GitHub release.
+pub fn notify_os_new_update(latest_version: &str, current_version: &str, release_title: &str) {
+    let (title, body) = update_banner_text(latest_version, current_version, release_title);
 
     #[cfg(target_os = "macos")]
     {
@@ -983,19 +993,7 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
 
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("notify-send")
-            .args([
-                "-a",
-                crate::APP_NAME,
-                "-i",
-                "software-update-available",
-                &title,
-                &body,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        crate::os_notify::notify_update(&title, &body);
     }
 
     #[cfg(target_os = "windows")]
@@ -1029,5 +1027,27 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+/// One-shot variant for a process that exits immediately (`--check-update`).
+///
+/// GNOME removes a notification once its sender leaves the bus, so the
+/// app-owned path cannot serve a one-shot run; Linux uses a persistent
+/// `notify-send` banner instead. Other platforms already persist. TUI
+/// `--check-update` uses this because no GUI-owned notifier outlives the TUI
+/// exit.
+pub fn notify_os_new_update_detached(
+    latest_version: &str,
+    current_version: &str,
+    release_title: &str,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let (title, body) = update_banner_text(latest_version, current_version, release_title);
+        crate::os_notify::notify_update_detached(&title, &body);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        notify_os_new_update(latest_version, current_version, release_title);
     }
 }

@@ -24,6 +24,7 @@ use crate::session::Session;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
+pub mod i18n;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -38,23 +39,29 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use crate::media::run_bounded_pipe_command;
+pub use i18n::UiLang;
 use messages::*;
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
     compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
-    media_source_size, normalize_oa_card_copy, oa_card_has_banner, parse_inline_md_runs,
-    parse_inline_md_runs_for_message, photo_display_size, resolve_oa_card_header,
-    resolve_oa_card_primary_url, sanitize_message_markers, InlineMdRun, OaBannerState,
+    is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
+    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
+    render_oa_card_for_test, resolve_oa_card_header, resolve_oa_card_primary_url,
+    sanitize_message_markers, voice_duration_secs, InlineMdRun, OaBannerState,
 };
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
-    compute_call_top_bar_layout, image_viewer_fetch_exhausted, toast_has_leading_icon,
+    compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
+    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 use poll_card::*;
 use stickers::*;
 pub use stickers::{compute_sticker_popover_layout, StickerPopoverLayout};
 use theme::*;
-pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
+pub use theme::{
+    clickable_row_with_bg, emoji_to_tex_key, load_app_icon, load_app_icon_with_badge, lucide,
+    REACTION_LIST,
+};
 pub use worker::WorkerCmd;
 use worker::*;
 #[cfg(windows)]
@@ -63,8 +70,12 @@ pub use worker::{
     write_app_settings, SettingsRequest,
 };
 pub use workspace::{
-    compute_chat_stream_height, compute_composer_layout, sanitize_sidebar_preview_text,
-    ComposerLayoutMetrics, COMPOSER_BASE_HEIGHT,
+    compute_chat_stream_height, compute_composer_layout, ComposerLayoutMetrics,
+    COMPOSER_BASE_HEIGHT,
+};
+pub use workspace::{
+    render_chat_stream_frame, render_clamped_centered_banner, sanitize_sidebar_preview_text,
+    ChatStreamFrameOpts,
 };
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
@@ -93,86 +104,218 @@ impl WinRect {
     }
 }
 
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug)]
-struct WinResizeDrag {
-    dir: egui::ResizeDirection,
-    start_cursor_x: i32,
-    start_cursor_y: i32,
-    start_rect: WinRect,
-    last_rect: WinRect,
+/// Geometry and border thresholds for frameless Win32 `WM_NCHITTEST` hit-testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramelessHitTestParams {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub border_px: i32,
+    pub corner_px: i32,
+    pub reserve_top_right_px: i32,
+    pub title_reserve_h_px: i32,
 }
 
-/// Computes the target Win32 window rectangle during an 8-direction border drag,
-/// clamping width and height to `(min_w, min_h)` without flipping opposite edges.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn compute_resized_rect(
-    start: WinRect,
-    dir: egui::ResizeDirection,
-    dx: i32,
-    dy: i32,
-    min_w: i32,
-    min_h: i32,
-) -> WinRect {
-    let min_w = min_w.max(1);
-    let min_h = min_h.max(1);
-    let mut r = start;
+/// Hit-test a frameless window rectangle against screen coordinates `(cursor_x, cursor_y)`
+/// and return the Win32 `HT*` code (`HTCLIENT`, `HTLEFT`..`HTBOTTOMRIGHT`), preserving the
+/// top-right title-bar button area as `HTCLIENT`.
+pub fn compute_win32_frameless_hit_test(
+    params: &FramelessHitTestParams,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> isize {
+    const HTCLIENT: isize = 1;
+    const HTLEFT: isize = 10;
+    const HTRIGHT: isize = 11;
+    const HTTOP: isize = 12;
+    const HTTOPLEFT: isize = 13;
+    const HTTOPRIGHT: isize = 14;
+    const HTBOTTOM: isize = 15;
+    const HTBOTTOMLEFT: isize = 16;
+    const HTBOTTOMRIGHT: isize = 17;
 
-    match dir {
-        egui::ResizeDirection::West
-        | egui::ResizeDirection::NorthWest
-        | egui::ResizeDirection::SouthWest => {
-            let max_left = r.right.saturating_sub(min_w);
-            r.left = start.left.saturating_add(dx).min(max_left);
-        }
-        egui::ResizeDirection::East
-        | egui::ResizeDirection::NorthEast
-        | egui::ResizeDirection::SouthEast => {
-            let min_right = r.left.saturating_add(min_w);
-            r.right = start.right.saturating_add(dx).max(min_right);
-        }
-        egui::ResizeDirection::North | egui::ResizeDirection::South => {}
+    let left = params.left;
+    let top = params.top;
+    let right = params.right;
+    let bottom = params.bottom;
+
+    if cursor_x < left || cursor_x >= right || cursor_y < top || cursor_y >= bottom {
+        return HTCLIENT;
     }
 
-    match dir {
-        egui::ResizeDirection::North
-        | egui::ResizeDirection::NorthWest
-        | egui::ResizeDirection::NorthEast => {
-            let max_top = r.bottom.saturating_sub(min_h);
-            r.top = start.top.saturating_add(dy).min(max_top);
-        }
-        egui::ResizeDirection::South
-        | egui::ResizeDirection::SouthWest
-        | egui::ResizeDirection::SouthEast => {
-            let min_bottom = r.top.saturating_add(min_h);
-            r.bottom = start.bottom.saturating_add(dy).max(min_bottom);
-        }
-        egui::ResizeDirection::West | egui::ResizeDirection::East => {}
+    let border = params.border_px.max(1);
+    let corner = params.corner_px.max(border);
+    if params.title_reserve_h_px > 0
+        && params.reserve_top_right_px > 0
+        && cursor_y < top.saturating_add(params.title_reserve_h_px)
+        && cursor_x >= right.saturating_sub(params.reserve_top_right_px)
+    {
+        return HTCLIENT;
     }
 
-    r
+    let dist_left = cursor_x.saturating_sub(left);
+    let dist_right = right.saturating_sub(1).saturating_sub(cursor_x);
+    let dist_top = cursor_y.saturating_sub(top);
+    let dist_bottom = bottom.saturating_sub(1).saturating_sub(cursor_y);
+
+    let on_left = dist_left < border;
+    let on_right = dist_right < border;
+    let on_top = dist_top < border;
+    let on_bottom = dist_bottom < border;
+
+    let near_left = dist_left < corner;
+    let near_right = dist_right < corner;
+    let near_top = dist_top < corner;
+    let near_bottom = dist_bottom < corner;
+
+    let horiz_corner_is_left = near_left && (!near_right || dist_left <= dist_right);
+    let horiz_corner_is_right = near_right && (!near_left || dist_right < dist_left);
+    let vert_corner_is_top = near_top && (!near_bottom || dist_top <= dist_bottom);
+    let vert_corner_is_bottom = near_bottom && (!near_top || dist_bottom < dist_top);
+
+    if vert_corner_is_top && horiz_corner_is_left && (on_top || on_left) {
+        HTTOPLEFT
+    } else if vert_corner_is_top && horiz_corner_is_right && (on_top || on_right) {
+        HTTOPRIGHT
+    } else if vert_corner_is_bottom && horiz_corner_is_left && (on_bottom || on_left) {
+        HTBOTTOMLEFT
+    } else if vert_corner_is_bottom && horiz_corner_is_right && (on_bottom || on_right) {
+        HTBOTTOMRIGHT
+    } else if on_left && (!on_right || dist_left <= dist_right) {
+        HTLEFT
+    } else if on_right {
+        HTRIGHT
+    } else if on_top && (!on_bottom || dist_top <= dist_bottom) {
+        HTTOP
+    } else if on_bottom {
+        HTBOTTOM
+    } else {
+        HTCLIENT
+    }
+}
+
+/// Dispatch-level `WM_NCHITTEST` classifier for the Win32 frameless subclass.
+///
+/// Preserves non-`HTCLIENT` results from the underlying window proc and non-main windows,
+/// returns `HTMAXBUTTON` over `max_button_rect` (both restored and maximized), and suppresses
+/// edge resizing when `is_zoomed` is true.
+pub fn dispatch_win32_frameless_nchittest(
+    orig_hit: isize,
+    is_main_window: bool,
+    is_zoomed: bool,
+    params: &FramelessHitTestParams,
+    max_button_rect: Option<(i32, i32, i32, i32)>,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> isize {
+    const HTCLIENT: isize = 1;
+    const HTMAXBUTTON: isize = 9;
+
+    if orig_hit != HTCLIENT || !is_main_window {
+        return orig_hit;
+    }
+    if cursor_x < params.left
+        || cursor_x >= params.right
+        || cursor_y < params.top
+        || cursor_y >= params.bottom
+    {
+        return HTCLIENT;
+    }
+    if let Some((ml, mt, mr, mb)) = max_button_rect {
+        if cursor_x >= ml && cursor_x < mr && cursor_y >= mt && cursor_y < mb {
+            return HTMAXBUTTON;
+        }
+    }
+    if is_zoomed {
+        return HTCLIENT;
+    }
+    compute_win32_frameless_hit_test(params, cursor_x, cursor_y)
+}
+
+/// State transition for non-client `HTMAXBUTTON` clicks (`WM_NCLBUTTONDOWN` / `WM_NCLBUTTONUP`).
+///
+/// Returns `(handled, toggle_maximize)` so a single press-and-release over `HTMAXBUTTON` toggles
+/// maximize/restore exactly once without invoking `DefWindowProcW`'s classic caption button draw.
+pub fn step_win32_nc_max_button(pressed: &mut bool, msg: u32, w_param: usize) -> (bool, bool) {
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_NCLBUTTONUP: u32 = 0x00A2;
+    const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    const HTMAXBUTTON: usize = 9;
+
+    match msg {
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w_param == HTMAXBUTTON => {
+            *pressed = true;
+            (true, false)
+        }
+        WM_NCLBUTTONUP if w_param == HTMAXBUTTON => {
+            let toggle = std::mem::take(pressed);
+            (true, toggle)
+        }
+        WM_NCLBUTTONUP | WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            *pressed = false;
+            (false, false)
+        }
+        _ => (false, false),
+    }
+}
+
+/// State transition for non-client `HTMAXBUTTON` hover (`WM_NCMOUSEMOVE` / `WM_NCMOUSELEAVE`).
+///
+/// Returns `(changed, arm_nc_leave_track)` so the UI repaints only on transitions and
+/// `TrackMouseEvent(TME_NONCLIENT | TME_LEAVE)` is armed when entering `HTMAXBUTTON`.
+pub fn step_win32_nc_max_hover(hovered: &mut bool, msg: u32, w_param: usize) -> (bool, bool) {
+    const WM_NCMOUSEMOVE: u32 = 0x00A0;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_NCMOUSELEAVE: u32 = 0x02A2;
+    const HTMAXBUTTON: usize = 9;
+
+    match msg {
+        WM_NCMOUSEMOVE if w_param == HTMAXBUTTON => {
+            let entered = !*hovered;
+            *hovered = true;
+            (entered, entered)
+        }
+        WM_NCMOUSEMOVE | WM_MOUSEMOVE | WM_NCMOUSELEAVE => {
+            let left = std::mem::take(hovered);
+            (left, false)
+        }
+        _ => (false, false),
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod win32_frameless {
-    use super::WinRect;
+    use super::{
+        dispatch_win32_frameless_nchittest, step_win32_nc_max_button, step_win32_nc_max_hover,
+        FramelessHitTestParams, WinRect,
+    };
     use std::sync::{Mutex, OnceLock};
 
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
 
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_SETCURSOR: u32 = 0x0020;
     const WM_STYLECHANGING: u32 = 0x007C;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 
-    // winit 0.30 keeps WS_CAPTION | WS_THICKFRAME and WS_EX_WINDOWEDGE even for undecorated
-    // windows. Intel/hybrid WGL drivers use AdjustWindowRectEx on those bits and shift rendering,
-    /// leaving an unrendered black border on the top/left edges.
     const WS_BORDER: u32 = 0x0080_0000;
     const WS_DLGFRAME: u32 = 0x0040_0000;
     const WS_CAPTION: u32 = WS_BORDER | WS_DLGFRAME;
     const WS_THICKFRAME: u32 = 0x0004_0000;
-    const STRIP_STYLE_MASK: u32 = WS_CAPTION | WS_THICKFRAME;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const MAIN_REQUIRED_STYLE_MASK: u32 =
+        WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    const POPUP_STRIP_STYLE_MASK: u32 = WS_CAPTION | WS_THICKFRAME;
 
     const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
     const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
@@ -185,11 +328,60 @@ mod win32_frameless {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
 
+    const SW_MAXIMIZE: i32 = 3;
+    const SW_RESTORE: i32 = 9;
+
+    const RDW_INTERNALPAINT: u32 = 0x0002;
+    const TME_LEAVE: u32 = 0x0000_0002;
+    const TME_NONCLIENT: u32 = 0x0000_0010;
+    const HOVER_DEFAULT: u32 = 0xFFFF_FFFF;
+
+    const HTCLIENT: isize = 1;
+    const HTLEFT: isize = 10;
+    const HTRIGHT: isize = 11;
+    const HTTOP: isize = 12;
+    const HTTOPLEFT: isize = 13;
+    const HTTOPRIGHT: isize = 14;
+    const HTBOTTOM: isize = 15;
+    const HTBOTTOMLEFT: isize = 16;
+    const HTBOTTOMRIGHT: isize = 17;
+
+    const IDC_ARROW: usize = 32512;
+    const IDC_SIZENWSE: usize = 32642;
+    const IDC_SIZENESW: usize = 32643;
+    const IDC_SIZEWE: usize = 32644;
+    const IDC_SIZENS: usize = 32645;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
     const GW_OWNER: u32 = 4;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SPI_GETWORKAREA: u32 = 0x0030;
 
-    static ORIG_WNDPROCS: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SubclassKind {
+        Main,
+        Popup,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SubclassEntry {
+        hwnd: usize,
+        orig_wndproc: usize,
+        kind: SubclassKind,
+        reserve_top_right_px: i32,
+        title_reserve_h_px: i32,
+        border_px: i32,
+        corner_px: i32,
+        dark_mode: Option<bool>,
+        max_btn_rel_rect: Option<(i32, i32, i32, i32)>,
+        max_btn_pressed: bool,
+        max_btn_hovered: bool,
+    }
+
+    static ORIG_WNDPROCS: OnceLock<Mutex<Vec<SubclassEntry>>> = OnceLock::new();
 
     #[repr(C)]
     struct StyleStruct {
@@ -209,6 +401,22 @@ mod win32_frameless {
         rc_monitor: WinRect,
         rc_work: WinRect,
         dw_flags: u32,
+    }
+
+    #[repr(C)]
+    struct DwmMargins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[repr(C)]
+    struct TrackMouseEventStruct {
+        cb_size: u32,
+        dw_flags: u32,
+        hwnd_track: usize,
+        dw_hover_time: u32,
     }
 
     struct EnumSearchState {
@@ -239,6 +447,7 @@ mod win32_frameless {
             pv_attribute: *const u32,
             cb_attribute: u32,
         ) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: usize, p_mar_inset: *const DwmMargins) -> i32;
     }
 
     #[link(name = "user32")]
@@ -254,6 +463,8 @@ mod win32_frameless {
         fn GetWindowTextW(hwnd: usize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn IsWindow(hwnd: usize) -> i32;
         fn IsWindowVisible(hwnd: usize) -> i32;
+        fn IsZoomed(hwnd: usize) -> i32;
+        fn ShowWindow(hwnd: usize, n_cmd_show: i32) -> i32;
         fn GetWindowLongW(hwnd: usize, n_index: i32) -> i32;
         fn SetWindowLongW(hwnd: usize, n_index: i32, dw_new_long: i32) -> i32;
         #[cfg(target_pointer_width = "64")]
@@ -275,7 +486,18 @@ mod win32_frameless {
             u_flags: u32,
         ) -> i32;
         fn GetWindowRect(hwnd: usize, lp_rect: *mut WinRect) -> i32;
+        fn ClientToScreen(hwnd: usize, lp_point: *mut RawPoint) -> i32;
         fn GetCursorPos(lp_point: *mut RawPoint) -> i32;
+        fn LoadCursorW(h_instance: usize, lp_cursor_name: usize) -> usize;
+        fn SetCursor(h_cursor: usize) -> usize;
+        fn GetCursor() -> usize;
+        fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventStruct) -> i32;
+        fn RedrawWindow(
+            hwnd: usize,
+            lprc_update: *const WinRect,
+            hrgn_update: usize,
+            flags: u32,
+        ) -> i32;
         fn MonitorFromWindow(hwnd: usize, dw_flags: u32) -> usize;
         fn GetMonitorInfoW(h_monitor: usize, lpmi: *mut MonitorInfo) -> i32;
         fn SystemParametersInfoW(
@@ -287,8 +509,8 @@ mod win32_frameless {
     }
 
     #[inline]
-    fn strip_style_bits(style: u32) -> u32 {
-        style & !STRIP_STYLE_MASK
+    fn strip_popup_style_bits(style: u32) -> u32 {
+        style & !POPUP_STRIP_STYLE_MASK
     }
 
     #[inline]
@@ -309,88 +531,274 @@ mod win32_frameless {
         }
     }
 
-    fn wndproc_map() -> &'static Mutex<Vec<(usize, usize)>> {
+    fn wndproc_map() -> &'static Mutex<Vec<SubclassEntry>> {
         ORIG_WNDPROCS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    fn lookup_orig_wndproc(hwnd: usize) -> usize {
+    fn lookup_entry(hwnd: usize) -> Option<SubclassEntry> {
         let guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find(|e| e.hwnd == hwnd).copied()
+    }
+
+    fn store_entry(entry: SubclassEntry) {
+        let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|e| e.hwnd == entry.hwnd) {
+            *existing = entry;
+        } else {
+            guard.push(entry);
+        }
+    }
+
+    fn remove_entry(hwnd: usize) -> Option<SubclassEntry> {
+        let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .find(|&&(h, _)| h == hwnd)
-            .map_or(0, |&(_, proc_ptr)| proc_ptr)
+            .position(|e| e.hwnd == hwnd)
+            .map(|idx| guard.swap_remove(idx))
     }
 
-    fn store_orig_wndproc(hwnd: usize, orig: usize) {
-        let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.iter_mut().find(|entry| entry.0 == hwnd) {
-            entry.1 = orig;
-        } else {
-            guard.push((hwnd, orig));
+    /// Extends the DWM frame 1px into the client area and enables Windows 11 rounded corners.
+    fn apply_dwm_frame_and_corners(hwnd: usize) {
+        let pref = DWMWCP_ROUND;
+        let margins = DwmMargins {
+            cx_left_width: 1,
+            cx_right_width: 1,
+            cy_top_height: 1,
+            cy_bottom_height: 1,
+        };
+        // SAFETY: `hwnd` is a valid top-level window handle and pointers reference stack values.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
     }
 
-    fn remove_orig_wndproc(hwnd: usize) -> usize {
-        let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(idx) = guard.iter().position(|&(h, _)| h == hwnd) {
-            guard.swap_remove(idx).1
-        } else {
-            0
+    fn apply_dwm_dark_mode(hwnd: usize, dark_mode: bool) {
+        let val: u32 = u32::from(dark_mode);
+        // SAFETY: `hwnd` is a valid top-level window handle and `val` is a 4-byte DWORD.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &val,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+    }
+
+    fn resize_cursor_id_for_hit(hit: isize) -> usize {
+        match hit {
+            HTLEFT | HTRIGHT => IDC_SIZEWE,
+            HTTOP | HTBOTTOM => IDC_SIZENS,
+            HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+            HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+            _ => IDC_ARROW,
         }
     }
 
-    /// Intercepts `WM_STYLECHANGING` synchronously before Win32 commits `SetWindowLongW` changes,
-    /// preventing `winit` (`set_visible`, maximize/restore, DPI updates) from re-enabling borders.
+    fn get_client_origin_screen(hwnd: usize) -> Option<(i32, i32)> {
+        if !is_valid_window(hwnd) {
+            return None;
+        }
+        let mut pt = RawPoint { x: 0, y: 0 };
+        // SAFETY: `hwnd` was verified by `IsWindow` and `pt` is a stack-allocated `POINT`.
+        let ok = unsafe { ClientToScreen(hwnd, &mut pt) != 0 };
+        ok.then_some((pt.x, pt.y))
+    }
+
+    /// Win32 subclass procedure that preserves DWM window animations, prevents focus black
+    /// flicker (`WM_ERASEBKGND` -> 1, `WM_NCACTIVATE` lParam = -1), ensures `WM_SETCURSOR`
+    /// returns `TRUE` with a non-null cursor, and bridges `HTMAXBUTTON` hover/clicks.
     unsafe extern "system" fn frameless_subclass_wndproc(
         hwnd: usize,
         msg: u32,
         w_param: usize,
         l_param: isize,
     ) -> isize {
+        let entry = lookup_entry(hwnd);
+        let orig = entry.map_or(0, |e| e.orig_wndproc);
+
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+
+        if msg == WM_DWMCOMPOSITIONCHANGED && entry.is_some_and(|e| e.kind == SubclassKind::Main) {
+            apply_dwm_frame_and_corners(hwnd);
+        }
         if msg == WM_STYLECHANGING && l_param != 0 {
-            // Win32 places `GWL_STYLE` (-16) / `GWL_EXSTYLE` (-20) in the low 32 bits of `w_param`.
             let style_kind = w_param as i32;
             // SAFETY: For `WM_STYLECHANGING` with non-null `l_param`, Win32 guarantees `l_param`
             // points to a live mutable `STYLESTRUCT` for the duration of the message.
             let style_struct = unsafe { &mut *(l_param as *mut StyleStruct) };
-            if style_kind == GWL_STYLE {
-                style_struct.style_new = strip_style_bits(style_struct.style_new);
+            let is_popup = entry.is_some_and(|e| e.kind == SubclassKind::Popup);
+            if style_kind == GWL_STYLE && is_popup {
+                style_struct.style_new = strip_popup_style_bits(style_struct.style_new);
             } else if style_kind == GWL_EXSTYLE {
                 style_struct.style_new = strip_ex_style_bits(style_struct.style_new);
             }
         }
 
+        if msg == WM_NCACTIVATE {
+            if orig != 0 {
+                // SAFETY: `orig` is the valid previous `WndProc` saved when this subclass was installed.
+                return unsafe { CallWindowProcW(orig, hwnd, msg, w_param, -1) };
+            }
+            return 1;
+        }
+
+        if msg == WM_SETCURSOR {
+            let hit = (l_param as u32 & 0xFFFF) as u16 as i16 as isize;
+            // SAFETY: `orig` (when non-zero) is the saved `WndProc` and cursor APIs run on the GUI thread.
+            unsafe {
+                if hit == HTCLIENT || (HTLEFT..=HTBOTTOMRIGHT).contains(&hit) {
+                    let fallback_id = if hit == HTCLIENT {
+                        IDC_ARROW
+                    } else {
+                        resize_cursor_id_for_hit(hit)
+                    };
+                    if orig != 0 {
+                        let _ = CallWindowProcW(orig, hwnd, msg, w_param, l_param);
+                    }
+                    if GetCursor() == 0 {
+                        let cur = LoadCursorW(0, fallback_id);
+                        if cur != 0 {
+                            SetCursor(cur);
+                        }
+                    }
+                } else {
+                    let arrow = LoadCursorW(0, IDC_ARROW);
+                    if arrow != 0 {
+                        SetCursor(arrow);
+                    }
+                }
+            }
+            return 1;
+        }
+
+        if msg == WM_NCHITTEST {
+            let hit = if orig != 0 {
+                // SAFETY: `orig` is the valid previous `WndProc` saved when this subclass was installed.
+                unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) }
+            } else {
+                HTCLIENT
+            };
+            if hit == HTCLIENT {
+                if let Some(e) = entry {
+                    if let Some(rect) = get_window_rect(hwnd) {
+                        let is_zoomed = is_window_maximized(hwnd);
+                        let cx = (l_param as u32 & 0xFFFF) as u16 as i16 as i32;
+                        let cy = ((l_param as u32 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                        let client_origin =
+                            get_client_origin_screen(hwnd).unwrap_or((rect.left, rect.top));
+                        let max_btn_screen_rect = e.max_btn_rel_rect.map(|(ml, mt, mr, mb)| {
+                            (
+                                client_origin.0.saturating_add(ml),
+                                client_origin.1.saturating_add(mt),
+                                client_origin.0.saturating_add(mr),
+                                client_origin.1.saturating_add(mb),
+                            )
+                        });
+                        return dispatch_win32_frameless_nchittest(
+                            hit,
+                            e.kind == SubclassKind::Main,
+                            is_zoomed,
+                            &FramelessHitTestParams {
+                                left: rect.left,
+                                top: rect.top,
+                                right: rect.right,
+                                bottom: rect.bottom,
+                                border_px: e.border_px,
+                                corner_px: e.corner_px,
+                                reserve_top_right_px: e.reserve_top_right_px,
+                                title_reserve_h_px: e.title_reserve_h_px,
+                            },
+                            max_btn_screen_rect,
+                            cx,
+                            cy,
+                        );
+                    }
+                }
+            }
+            return hit;
+        }
+
+        if entry.is_some_and(|e| e.kind == SubclassKind::Main) {
+            let (hover_changed, arm_nc_leave, handled, toggle_max) = {
+                let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = guard.iter_mut().find(|e| e.hwnd == hwnd) {
+                    let (hover_changed, arm_nc_leave) =
+                        step_win32_nc_max_hover(&mut e.max_btn_hovered, msg, w_param);
+                    let (handled, toggle_max) =
+                        step_win32_nc_max_button(&mut e.max_btn_pressed, msg, w_param);
+                    (hover_changed, arm_nc_leave, handled, toggle_max)
+                } else {
+                    (false, false, false, false)
+                }
+            };
+            if arm_nc_leave || hover_changed {
+                // SAFETY: `hwnd` is a valid window handle and `tme` is stack-allocated with `cb_size`.
+                unsafe {
+                    if arm_nc_leave {
+                        let mut tme = TrackMouseEventStruct {
+                            cb_size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
+                            dw_flags: TME_NONCLIENT | TME_LEAVE,
+                            hwnd_track: hwnd,
+                            dw_hover_time: HOVER_DEFAULT,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    if hover_changed {
+                        let _ = RedrawWindow(hwnd, std::ptr::null(), 0, RDW_INTERNALPAINT);
+                    }
+                }
+            }
+            if toggle_max {
+                let _ = set_window_maximized(hwnd, !is_window_maximized(hwnd));
+            }
+            if handled {
+                return 0;
+            }
+        }
+
         let orig = if msg == WM_NCDESTROY {
-            let removed = remove_orig_wndproc(hwnd);
+            let removed = remove_entry(hwnd).map_or(orig, |e| e.orig_wndproc);
             if removed != 0 {
                 // SAFETY: Restoring original `WndProc` on `WM_NCDESTROY` detaches subclass cleanly.
                 let _ = unsafe { set_window_long_ptr(hwnd, GWLP_WNDPROC, removed as isize) };
             }
             removed
         } else {
-            lookup_orig_wndproc(hwnd)
+            orig
         };
 
         if orig != 0 {
+            let forwarded_lparam = if msg == WM_NCACTIVATE { -1 } else { l_param };
             // SAFETY: `orig` is the valid previous `WndProc` saved when this subclass was installed.
-            unsafe { CallWindowProcW(orig, hwnd, msg, w_param, l_param) }
+            unsafe { CallWindowProcW(orig, hwnd, msg, w_param, forwarded_lparam) }
         } else {
             0
         }
     }
 
     unsafe extern "system" fn enum_thread_window_cb(hwnd: usize, l_param: isize) -> i32 {
-        // SAFETY: `l_param` points to stack-allocated `EnumSearchState` owned by `find_window_hwnd`.
-        let state = unsafe { &mut *(l_param as *mut EnumSearchState) };
-        // SAFETY: Win32 passes a valid thread `HWND` into `EnumThreadWindows` callback.
-        let is_top_level = unsafe { GetWindow(hwnd, GW_OWNER) } == 0;
+        // SAFETY: `l_param` points to stack-allocated `EnumSearchState` and `hwnd` is a valid thread `HWND`.
+        let (state, is_top_level) = unsafe {
+            (
+                &mut *(l_param as *mut EnumSearchState),
+                GetWindow(hwnd, GW_OWNER) == 0,
+            )
+        };
         if !is_top_level {
             return 1;
         }
         let Some(rect) = get_window_rect(hwnd) else {
             return 1;
         };
-        // Skip winit/IME helper windows and the 380x156 corner popup so only the main window matches.
         if rect.width() < 400 || rect.height() < 300 {
             return 1;
         }
@@ -406,11 +814,14 @@ mod win32_frameless {
     }
 
     unsafe extern "system" fn enum_title_window_cb(hwnd: usize, l_param: isize) -> i32 {
-        // SAFETY: `l_param` points to stack-allocated `EnumTitleState` owned by caller.
-        let state = unsafe { &mut *(l_param as *mut EnumTitleState<'_>) };
         let mut buf = [0u16; 128];
-        // SAFETY: `hwnd` comes from `EnumThreadWindows` and `buf` is a 128-unit stack buffer.
-        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        // SAFETY: `l_param` points to stack-allocated `EnumTitleState` and `buf` is a 128-unit stack buffer.
+        let (state, len) = unsafe {
+            (
+                &mut *(l_param as *mut EnumTitleState<'_>),
+                GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32),
+            )
+        };
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
             let unread_main_title = state.target_title == crate::APP_NAME
@@ -475,16 +886,17 @@ mod win32_frameless {
             return by_title;
         }
 
-        // SAFETY: `GetActiveWindow` returns the calling thread's active window or zero.
-        let active = unsafe { GetActiveWindow() };
-        if active != 0 {
-            // SAFETY: `active` is non-zero and owned by the calling thread.
-            let is_top_level = unsafe { GetWindow(active, GW_OWNER) } == 0;
-            if is_top_level
-                && get_window_rect(active).is_some_and(|r| r.width() >= 400 && r.height() >= 300)
-            {
-                return active;
-            }
+        // SAFETY: `GetActiveWindow`/`GetWindow` inspect calling thread windows and `state` outlives `EnumThreadWindows`.
+        let (active, is_top_level) = unsafe {
+            let active = GetActiveWindow();
+            let is_top_level = active != 0 && GetWindow(active, GW_OWNER) == 0;
+            (active, is_top_level)
+        };
+        if active != 0
+            && is_top_level
+            && get_window_rect(active).is_some_and(|r| r.width() >= 400 && r.height() >= 300)
+        {
+            return active;
         }
 
         let mut state = EnumSearchState {
@@ -507,9 +919,7 @@ mod win32_frameless {
         }
     }
 
-    /// Strips any pre-existing caption/thickframe bits and issues `SWP_FRAMECHANGED` so Win32 and
-    /// WGL immediately reset the drawable origin to `(0, 0)`.
-    pub(super) fn sync_frameless_style(hwnd: usize) -> bool {
+    fn sync_window_styles(hwnd: usize, kind: SubclassKind) -> bool {
         if !is_valid_window(hwnd) {
             return false;
         }
@@ -517,13 +927,20 @@ mod win32_frameless {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (style & STRIP_STYLE_MASK) == 0 && (ex_style & STRIP_EX_STYLE_MASK) == 0 {
+            let desired_style = match kind {
+                SubclassKind::Main => style | MAIN_REQUIRED_STYLE_MASK,
+                SubclassKind::Popup => strip_popup_style_bits(style),
+            };
+            let desired_ex_style = strip_ex_style_bits(ex_style);
+            if desired_style == style && desired_ex_style == ex_style {
                 return false;
             }
-            let new_style = strip_style_bits(style) as i32;
-            let new_ex_style = strip_ex_style_bits(ex_style) as i32;
-            let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style);
-            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
+            if desired_style != style {
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, desired_style as i32);
+            }
+            if desired_ex_style != ex_style {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, desired_ex_style as i32);
+            }
             let _ = SetWindowPos(
                 hwnd,
                 0,
@@ -537,25 +954,95 @@ mod win32_frameless {
         }
     }
 
-    /// Attaches the `WM_STYLECHANGING` filter once per `HWND` and strips initial border bits.
-    /// Returns `(newly_subclassed, style_changed)`.
-    pub(super) fn install_frameless_subclass(hwnd: usize) -> (bool, bool) {
+    fn install_subclass_if_missing(entry: SubclassEntry) -> bool {
+        if lookup_entry(entry.hwnd).is_some() {
+            return false;
+        }
+        let sub_ptr = frameless_subclass_wndproc as *const () as usize;
+        // SAFETY: `entry.hwnd` is a valid Win32 window created on this GUI thread.
+        let prev =
+            unsafe { set_window_long_ptr(entry.hwnd, GWLP_WNDPROC, sub_ptr as isize) } as usize;
+        if prev != 0 && prev != sub_ptr {
+            store_entry(SubclassEntry {
+                orig_wndproc: prev,
+                ..entry
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Attaches the DWM-aware frameless subclass once for the main window and syncs
+    /// Windows 11 corner rounding, dark mode, and hit-test bounds.
+    pub(super) fn sync_main_window_state(
+        hwnd: usize,
+        dark_mode: bool,
+        reserve_top_right_px: i32,
+        title_reserve_h_px: i32,
+        border_px: i32,
+        corner_px: i32,
+    ) -> (bool, bool) {
         if !is_valid_window(hwnd) {
             return (false, false);
         }
-        let mut newly_subclassed = false;
-        if lookup_orig_wndproc(hwnd) == 0 {
-            let sub_ptr = frameless_subclass_wndproc as *const () as usize;
-            // SAFETY: `hwnd` is a valid Win32 window created on this GUI thread.
-            let prev =
-                unsafe { set_window_long_ptr(hwnd, GWLP_WNDPROC, sub_ptr as isize) } as usize;
-            if prev != 0 && prev != sub_ptr {
-                store_orig_wndproc(hwnd, prev);
-                newly_subclassed = true;
+        let newly_subclassed = install_subclass_if_missing(SubclassEntry {
+            hwnd,
+            orig_wndproc: 0,
+            kind: SubclassKind::Main,
+            reserve_top_right_px,
+            title_reserve_h_px,
+            border_px,
+            corner_px,
+            dark_mode: Some(dark_mode),
+            max_btn_rel_rect: None,
+            max_btn_pressed: false,
+            max_btn_hovered: false,
+        });
+        if newly_subclassed {
+            apply_dwm_frame_and_corners(hwnd);
+            apply_dwm_dark_mode(hwnd, dark_mode);
+        } else if let Some(mut entry) = lookup_entry(hwnd) {
+            let dark_changed = entry.dark_mode != Some(dark_mode);
+            if dark_changed {
+                apply_dwm_dark_mode(hwnd, dark_mode);
+            }
+            if dark_changed
+                || entry.reserve_top_right_px != reserve_top_right_px
+                || entry.title_reserve_h_px != title_reserve_h_px
+                || entry.border_px != border_px
+                || entry.corner_px != corner_px
+            {
+                entry.reserve_top_right_px = reserve_top_right_px;
+                entry.title_reserve_h_px = title_reserve_h_px;
+                entry.border_px = border_px;
+                entry.corner_px = corner_px;
+                entry.dark_mode = Some(dark_mode);
+                store_entry(entry);
             }
         }
-        let style_changed = sync_frameless_style(hwnd);
+        let style_changed = sync_window_styles(hwnd, SubclassKind::Main);
+        if style_changed {
+            apply_dwm_frame_and_corners(hwnd);
+        }
         (newly_subclassed, style_changed)
+    }
+
+    pub(super) fn is_main_max_button_hovered(hwnd: usize) -> bool {
+        lookup_entry(hwnd).is_some_and(|e| e.kind == SubclassKind::Main && e.max_btn_hovered)
+    }
+
+    pub(super) fn sync_main_max_button_rect(hwnd: usize, rel_rect: Option<(i32, i32, i32, i32)>) {
+        if !is_valid_window(hwnd) {
+            return;
+        }
+        let mut guard = wndproc_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter_mut().find(|e| e.hwnd == hwnd) {
+            entry.max_btn_rel_rect = rel_rect;
+        }
+    }
+
+    pub(super) fn install_main_dwm_subclass(hwnd: usize, dark_mode: bool) -> (bool, bool) {
+        sync_main_window_state(hwnd, dark_mode, 180, 34, 6, 10)
     }
 
     /// Protects secondary frameless viewports (such as the corner notification popup) identified by
@@ -565,11 +1052,21 @@ mod win32_frameless {
         if matched == 0 {
             return false;
         }
-        let (newly_subclassed, style_changed) = install_frameless_subclass(matched);
+        let newly_subclassed = install_subclass_if_missing(SubclassEntry {
+            hwnd: matched,
+            orig_wndproc: 0,
+            kind: SubclassKind::Popup,
+            reserve_top_right_px: 0,
+            title_reserve_h_px: 0,
+            border_px: 0,
+            corner_px: 0,
+            dark_mode: None,
+            max_btn_rel_rect: None,
+            max_btn_pressed: false,
+            max_btn_hovered: false,
+        });
+        let style_changed = sync_window_styles(matched, SubclassKind::Popup);
         if rounded_corners && (newly_subclassed || style_changed) {
-            /// Enable hardware-clipped rounded corners on Windows 11; Windows 10 ignores safely.
-            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-            const DWMWCP_ROUND: u32 = 2;
             let pref = DWMWCP_ROUND;
             // SAFETY: `matched` is a valid HWND and `pref` is a stack 4-byte DWORD.
             let _ = unsafe {
@@ -582,6 +1079,26 @@ mod win32_frameless {
             };
         }
         newly_subclassed || style_changed
+    }
+
+    pub(super) fn is_window_maximized(hwnd: usize) -> bool {
+        if !is_valid_window(hwnd) {
+            return false;
+        }
+        // SAFETY: `IsZoomed` safely queries maximize state for a valid `HWND`.
+        unsafe { IsZoomed(hwnd) != 0 }
+    }
+
+    pub(super) fn set_window_maximized(hwnd: usize, maximized: bool) -> bool {
+        if !is_valid_window(hwnd) {
+            return false;
+        }
+        let cmd = if maximized { SW_MAXIMIZE } else { SW_RESTORE };
+        // SAFETY: `ShowWindow` on the owning GUI thread plays native Windows 11 DWM animations.
+        unsafe {
+            let _ = ShowWindow(hwnd, cmd);
+        }
+        true
     }
 
     pub(super) fn get_window_rect(hwnd: usize) -> Option<WinRect> {
@@ -945,6 +1462,17 @@ pub enum GuiEvent {
         thread_id: String,
         msg: ChatMessage,
     },
+    VoicePlaybackStarted {
+        handle: crate::audio::VoicePlaybackHandle,
+    },
+    VoicePlaybackFallback {
+        msg_id: String,
+        notice: String,
+    },
+    VoicePlaybackFailed {
+        msg_id: String,
+        error: String,
+    },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
     AttachmentsPrepared(attachments::PreparedBatch),
     StickerImageReady {
@@ -1067,6 +1595,11 @@ pub enum GuiEvent {
     },
     TypingEventsReceived(Vec<crate::chat::TypingEvent>),
     SeenEventsReceived(Vec<crate::chat::SeenEvent>),
+    ReadPointsSynced {
+        account: String,
+        epoch: u64,
+        points: Vec<crate::unread::ClearUnreadEvent>,
+    },
     SendFailed {
         thread_id: String,
         text: String,
@@ -1230,6 +1763,8 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Answer from background clipboard image encoding/writing (#306).
+    ImageCopyFinished(Result<(), String>),
     /// Decoded preview texture + original image payload + OS printer list for print dialog.
     PrintImageReady {
         request_id: u64,
@@ -1253,6 +1788,11 @@ pub enum GuiEvent {
     PrintPageExported {
         request_id: u64,
         result: Result<(String, String), String>,
+    },
+    /// Answer to `WorkerCmd::SaveAlbum`; `result` is `(saved, failed, folder_path)`.
+    AlbumSaved {
+        album_key: String,
+        result: Result<(usize, usize, String), String>,
     },
     /// Worker đã tải + trích text xem trước tài liệu (session-only).
     DocPreviewReady {
@@ -1873,7 +2413,7 @@ pub(crate) struct EditingMessage {
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum TrayBubbleMode {
+pub enum TrayBubbleMode {
     /// Rich corner chat bubble with sender name, message preview, and quick reply.
     #[default]
     Full,
@@ -1913,6 +2453,46 @@ impl TrayBubbleMode {
 pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
     let count = unread_total.max(1);
     format!("Có {count} tin nhắn mới")
+}
+
+/// Compute the `(title, body)` pair for a Windows tray balloon respecting
+/// `TrayBubbleMode` (`Off` / `Simple` / `Full`) and PIN/hidden masking.
+pub fn format_windows_tray_notification(
+    mode: TrayBubbleMode,
+    mask_notifications: bool,
+    unread_count: usize,
+    latest_banner: Option<(&str, &str)>,
+    fallback_body: &str,
+) -> Option<(String, String)> {
+    match mode {
+        TrayBubbleMode::Off => None,
+        TrayBubbleMode::Simple => Some((
+            crate::APP_NAME.to_string(),
+            format_simple_tray_notification(unread_count),
+        )),
+        TrayBubbleMode::Full => {
+            if mask_notifications {
+                Some((
+                    crate::APP_NAME.to_string(),
+                    tray_notification_body(true, fallback_body).to_string(),
+                ))
+            } else if let Some((title, body)) = latest_banner {
+                let clean_title = if title.trim().is_empty() {
+                    crate::APP_NAME
+                } else {
+                    title.trim()
+                };
+                let clean_body = if body.trim().is_empty() {
+                    fallback_body
+                } else {
+                    body.trim()
+                };
+                Some((clean_title.to_string(), clean_body.to_string()))
+            } else {
+                Some((crate::APP_NAME.to_string(), fallback_body.to_string()))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2164,6 +2744,9 @@ impl AppSettings {
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
+        settings.language = UiLang::from_setting(&settings.language)
+            .canonical_setting()
+            .to_owned();
         settings.pinned_threads = crate::chat::sanitize_pinned_thread_ids(&settings.pinned_threads);
         settings.normalize_muted_threads_at(crate::login::unix_now());
         crate::storage_manager::set_storage_root(&settings.storage_root);
@@ -2300,6 +2883,18 @@ pub fn switch_account_settings_json(
     let mut settings: AppSettings = serde_json::from_str(settings_json)?;
     settings.switch_account_preferences(prev_uin, next_uin, now_unix);
     serde_json::to_string(&settings)
+}
+
+/// Round-trips serialized `AppSettings` JSON and returns the resolved [`UiLang`] plus canonical label.
+pub fn roundtrip_settings_language_json(
+    settings_json: &str,
+) -> serde_json::Result<(UiLang, String)> {
+    let mut settings: AppSettings = serde_json::from_str(settings_json)?;
+    let lang = UiLang::from_setting(&settings.language);
+    settings.language = lang.canonical_setting().to_owned();
+    let encoded = serde_json::to_string(&settings)?;
+    let reloaded: AppSettings = serde_json::from_str(&encoded)?;
+    Ok((UiLang::from_setting(&reloaded.language), reloaded.language))
 }
 
 /// A loaded-message jump stays bound to its conversation and exact reference.
@@ -2602,28 +3197,31 @@ fn is_live_active_call(call: Option<&ActiveCallOverlay>) -> bool {
     call.is_some_and(|c| c.error_reason.is_none())
 }
 
-/// Build OS reaction notification `(title, body)` payloads, collapsing into one masked banner
-/// when lock-screen notification hiding is active.
+/// Build OS reaction notification `(title, body, icon)` payloads, collapsing into one masked
+/// banner when lock-screen notification hiding is active. Icon is a cached avatar path when
+/// present and unmasked.
 #[cfg(not(target_os = "windows"))]
 fn reaction_os_notify_payloads(
     mask_notifications: bool,
     masked_reactions: &[(String, String, Option<String>, bool, String)],
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     if masked_reactions.is_empty() {
         return Vec::new();
     }
     if mask_notifications {
-        vec![crate::app_lock::mask_notification_content(
-            true,
-            true,
-            "",
-            "",
-            masked_reactions.len(),
-        )]
+        let (title, body) =
+            crate::app_lock::mask_notification_content(true, true, "", "", masked_reactions.len());
+        vec![(title, body, None)]
     } else {
         masked_reactions
             .iter()
-            .map(|(_, title, _, _, body)| (title.clone(), body.clone()))
+            .map(|(_, title, avt, _, body)| {
+                (
+                    title.clone(),
+                    body.clone(),
+                    cached_avatar_notify_icon(avt.as_deref()),
+                )
+            })
             .collect()
     }
 }
@@ -2695,6 +3293,8 @@ pub struct ZaloGuiApp {
     input_message: String,
     status_msg: String,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
+    pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
+    pub(crate) voice_loading_msg_id: Option<String>,
 
     replying_to: Option<ChatMessage>,
     forward_msg: Option<ChatMessage>,
@@ -2799,6 +3399,8 @@ pub struct ZaloGuiApp {
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
     notified_msg_ids: HashSet<String>,
+    /// Last message ID (`gmi`) sent via `seenv2` per thread to avoid duplicate read-receipt calls.
+    last_sent_seen: HashMap<String, String>,
     /// `(uin, banner progress)`: persisted so replayed reactions do not re-banner.
     reaction_banner_mark: (String, crate::reactions::BannerMark),
     link_metadata_cache: HashMap<String, crate::chat::LinkMetadata>,
@@ -2964,6 +3566,7 @@ pub struct ZaloGuiApp {
     tray: Option<tray::TrayHandle>,
     event_rx: Receiver<GuiEvent>,
     event_tx: Sender<GuiEvent>,
+    egui_ctx: egui::Context,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
     local_history_request: Option<LocalHistoryRequest>,
@@ -2986,12 +3589,6 @@ pub struct ZaloGuiApp {
     force_scroll_to_bottom: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: usize,
-    #[cfg(target_os = "windows")]
-    win_maximized: bool,
-    #[cfg(target_os = "windows")]
-    win_restore_rect: Option<WinRect>,
-    #[cfg(target_os = "windows")]
-    win_resize_drag: Option<WinResizeDrag>,
     /// Persisted application lock configuration loaded from `app_lock.json`.
     pub(super) app_lock_config: crate::app_lock::AppLockConfig,
     /// Whether the lock screen gate currently hides workspace and login content.
@@ -3082,6 +3679,9 @@ impl ZaloGuiApp {
             loaded_settings.block_delivered,
             loaded_settings.block_seen,
         );
+        let repaint_ctx = cc.egui_ctx.clone();
+        crate::os_theme::set_change_callback(Box::new(move || repaint_ctx.request_repaint()));
+        crate::os_theme::set_system_active(loaded_settings.theme_mode == "system");
         let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
         let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
         initial_palette.apply_custom_colors(
@@ -3222,6 +3822,8 @@ impl ZaloGuiApp {
             search_query: String::new(),
             input_message: String::new(),
             voice_recorder: None,
+            voice_player: None,
+            voice_loading_msg_id: None,
             replying_to: None,
             forward_msg: None,
             forward_filter: String::new(),
@@ -3315,6 +3917,7 @@ impl ZaloGuiApp {
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
+            last_sent_seen: HashMap::new(),
             reaction_banner_mark: (String::new(), Default::default()),
             link_metadata_cache: HashMap::new(),
             loading_link_previews: HashSet::new(),
@@ -3443,6 +4046,7 @@ impl ZaloGuiApp {
             tray: tray::spawn(cc.egui_ctx.clone()),
             event_rx: rx,
             event_tx: tx.clone(),
+            egui_ctx: cc.egui_ctx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
             local_history_request: None,
             local_history_sequence: 0,
@@ -3460,15 +4064,9 @@ impl ZaloGuiApp {
             #[cfg(target_os = "windows")]
             win_hwnd: {
                 let hwnd = win32_frameless::find_window_hwnd();
-                let _ = win32_frameless::install_frameless_subclass(hwnd);
+                let _ = win32_frameless::install_main_dwm_subclass(hwnd, dark_mode);
                 hwnd
             },
-            #[cfg(target_os = "windows")]
-            win_maximized: false,
-            #[cfg(target_os = "windows")]
-            win_restore_rect: None,
-            #[cfg(target_os = "windows")]
-            win_resize_drag: None,
             app_lock_config,
             app_locked: start_locked,
             app_lock_ui: AppLockUiState {
@@ -3605,6 +4203,85 @@ pub fn thumb_cache_key(url: &str) -> String {
 pub fn hd_cache_key(url: &str) -> String {
     let canonical = crate::store::jxl_to_jpg_url(url);
     media_texture_key("hd_", &canonical)
+}
+
+/// Canonical cache key (`avt_<md5>`) for HTTP(S) user/group avatar URLs, shared across
+/// sidebar, chat header, group members, and notification popups.
+pub fn avatar_cache_key(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty()
+        || u.ends_with("/default")
+        || u.contains("default_avatar")
+        || u.contains("avatar_default")
+        || !(u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return None;
+    }
+    let file_or_base = crate::chat::avatar_file_key(Some(u))
+        .unwrap_or_else(|| u.split('?').next().unwrap_or(u).to_string());
+    let hash = crate::crypto::md5_hex(&file_or_base);
+    Some(format!("avt_{hash}"))
+}
+
+/// Local avatar file suitable for `notify-send -i`, if already cached under `cache_dir`.
+///
+/// Prefers `avt_<hash>.png`, then legacy `ava_<hash>.png`. Returns `None` for
+/// placeholder / non-HTTP URLs, or when the file has not been downloaded yet
+/// (callers still queue a fetch so the next banner can use it).
+pub fn cached_avatar_notify_icon_in(
+    cache_dir: &std::path::Path,
+    url: Option<&str>,
+) -> Option<String> {
+    let url = url.map(str::trim).filter(|u| !u.is_empty())?;
+    let key = avatar_cache_key(url)?;
+    let hash = key.strip_prefix("avt_").unwrap_or(key.as_str());
+    for name in [format!("avt_{hash}.png"), format!("ava_{hash}.png")] {
+        let path = cache_dir.join(&name);
+        if path.is_file() {
+            // notify-send / the notification daemon resolve relative -i paths against
+            // their own cwd, not ours — always hand them an absolute path.
+            let absolute = path
+                .canonicalize()
+                .or_else(|_| std::path::absolute(&path))
+                .unwrap_or(path);
+            return Some(absolute.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// [`cached_avatar_notify_icon_in`] using the active account media cache.
+pub fn cached_avatar_notify_icon(url: Option<&str>) -> Option<String> {
+    cached_avatar_notify_icon_in(&crate::account_manager::media_cache_dir(), url)
+}
+
+/// Resolve an unmasked notification popup's avatar URL, falling back to the matching
+/// thread's current avatar if `popup_avatar_url` is absent or empty.
+pub fn resolve_popup_avatar_url(
+    masked: bool,
+    popup_avatar_url: Option<&str>,
+    thread_id: &str,
+    threads: &[Thread],
+) -> Option<String> {
+    if masked {
+        return None;
+    }
+    popup_avatar_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if thread_id.is_empty() {
+                return None;
+            }
+            threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.avatar.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn media_texture_key(prefix: &str, url: &str) -> String {
@@ -3777,8 +4454,9 @@ pub(super) const CALL_REMOTE_VIDEO_KEYS: [&str; 6] = [
     "call_remote_video_5",
 ];
 
-/// Inserts or replaces a texture in both `textures` and `texture_lru`, protecting active call
-/// video frames from same-batch eviction before their first paint in `render_call_overlay`.
+/// Inserts or replaces a texture in both `textures` and `texture_lru`, protected until its first
+/// paint (see [`crate::media_resources::ResourceLru::insert_until_painted`]); otherwise a viewer
+/// flips between its HD image and the thumbnail. Active call video frames are also marked used.
 pub(super) fn insert_texture_with_lru<T>(
     textures: &mut HashMap<String, T>,
     texture_lru: &mut crate::media_resources::ResourceLru,
@@ -3791,9 +4469,8 @@ pub(super) fn insert_texture_with_lru<T>(
     textures.insert(key.clone(), tex);
     if protect_call_frame && key.starts_with("call_") {
         mark_texture_used(&key);
-        last_frame_textures.insert(key.clone());
     }
-    for evicted_key in texture_lru.insert_protecting(key, bytes, last_frame_textures) {
+    for evicted_key in texture_lru.insert_until_painted(key, bytes, last_frame_textures) {
         textures.remove(&evicted_key);
     }
 }
@@ -3978,7 +4655,7 @@ fn push_thread_chat_notification(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     incoming_popup: &mut Option<IncomingPopupState>,
-    chat_banners: &mut Vec<(String, String)>,
+    chat_banners: &mut Vec<(String, String, Option<String>)>,
 ) {
     match tray_bubble_mode {
         TrayBubbleMode::Off => {
@@ -3994,7 +4671,7 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push((crate::APP_NAME.to_string(), simple_body));
+            chat_banners.push((crate::APP_NAME.to_string(), simple_body, None));
         }
         TrayBubbleMode::Full => {
             let (sender_label, preview_short) = format_incoming_notification_text(
@@ -4012,15 +4689,17 @@ fn push_thread_chat_notification(
                 unread_count,
             );
             if let Some(ref url) = avt_url {
-                let tex_key = thumb_cache_key(url);
-                queue_sticker_fetch(
-                    sticker_textures,
-                    loading_stickers,
-                    failed_stickers,
-                    tex_key,
-                    url.clone(),
-                );
+                if let Some(tex_key) = avatar_cache_key(url) {
+                    queue_sticker_fetch(
+                        sticker_textures,
+                        loading_stickers,
+                        failed_stickers,
+                        tex_key,
+                        url.clone(),
+                    );
+                }
             }
+            let icon = cached_avatar_notify_icon(avt_url.as_deref());
             *incoming_popup = Some(IncomingPopupState::new(
                 thread.id.clone(),
                 title.clone(),
@@ -4029,12 +4708,17 @@ fn push_thread_chat_notification(
                 thread.is_group,
                 unread_count,
             ));
-            chat_banners.push((title, body));
+            chat_banners.push((title, body, icon));
         }
     }
 }
 
 impl ZaloGuiApp {
+    /// Active UI localization resolved from persisted [`AppSettings::language`].
+    pub(super) fn ui_lang(&self) -> UiLang {
+        UiLang::from_setting(&self.settings.language)
+    }
+
     /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
     /// when FFmpeg is absent versus when no local camera device is detected.
     pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
@@ -4195,6 +4879,61 @@ impl ZaloGuiApp {
             self.show_toast("Đang lưu tập tin về máy…");
         } else {
             self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Ask the worker to save every photo of an album into a new subfolder of the configured
+    /// download directory, named after the chat and the download time; repeat clicks are
+    /// ignored while it is still saving.
+    pub(super) fn save_album(
+        &mut self,
+        album_key: String,
+        chat_name: String,
+        items: Vec<(String, String)>,
+    ) {
+        if self.saving_media.contains(&album_key) {
+            self.show_toast("Album đang được tải, vui lòng chờ…");
+            return;
+        }
+        let count = items.len();
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::SaveAlbum {
+                album_key: album_key.clone(),
+                chat_name,
+                download_dir: self.settings.download_dir.clone(),
+                items,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        }) {
+            self.saving_media.insert(album_key);
+            self.show_toast(format!("Đang tải {count} ảnh…"));
+        } else {
+            self.show_toast("Không thể khởi động tác vụ lưu tập tin");
+        }
+    }
+
+    /// Resolve an image source off the UI thread and write both PNG and 32-bit DIB data to the OS clipboard.
+    pub(super) fn copy_image_to_clipboard(&mut self, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.show_toast("⚠️ Không thể sao chép hình ảnh: Thiếu đường dẫn ảnh");
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let uin = self.user_uin.clone();
+        let proxy_url = self.settings.proxy_url.clone();
+        let scope = backup_media_scope();
+        if let Err(err) = std::thread::Builder::new()
+            .name("copy-image".into())
+            .spawn(move || {
+                let result = copy_image_source_to_clipboard(&trimmed, &uin, &proxy_url, &scope);
+                let _ = tx.send(GuiEvent::ImageCopyFinished(result));
+                ctx.request_repaint();
+            })
+        {
+            self.show_toast(format!("⚠️ Không thể sao chép hình ảnh: {err}"));
         }
     }
 
@@ -4734,8 +5473,15 @@ impl ZaloGuiApp {
     }
 
     /// Activate the application lock screen and close transient modals, popovers, and viewers.
+    ///
+    /// Publishes the lock state so banners queued before the transition are
+    /// masked before they are sent.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
         self.app_locked = true;
+        crate::os_notify::set_app_lock_state(
+            true,
+            self.app_lock_config.hide_notifications_when_locked,
+        );
         self.incoming_popup = None;
         self.toast_notice = None;
         self.toast_reveal_path = None;
@@ -5068,6 +5814,10 @@ impl ZaloGuiApp {
         self.unread_counts.clear();
         self.reaction_unread_counts.clear();
         self.notified_msg_ids.clear();
+        self.last_sent_seen.clear();
+        self.voice_recorder = None;
+        self.voice_player = None;
+        self.voice_loading_msg_id = None;
         if let Ok(mut watch) = VANISH_THREADS.lock() {
             *watch = (String::new(), 0, Vec::new());
         }
@@ -5109,6 +5859,53 @@ impl ZaloGuiApp {
         self.publish_known_threads();
     }
 
+    /// Send a `seenv2` read receipt for `target` once per `(thread_id, gmi)`.
+    fn dispatch_seen_receipt_target(&mut self, target: crate::chat::SeenReceiptTarget) {
+        if self.settings.block_seen || target.gmi.is_empty() {
+            return;
+        }
+        if self
+            .last_sent_seen
+            .get(&target.thread_id)
+            .is_some_and(|prev| prev == &target.gmi)
+        {
+            return;
+        }
+        if self.last_sent_seen.len() > 2048 {
+            self.last_sent_seen.clear();
+        }
+        self.last_sent_seen
+            .insert(target.thread_id.clone(), target.gmi.clone());
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::SendSeen { target });
+        }
+    }
+
+    /// Build and dispatch a `seenv2` read receipt for `thread_idx` when not PIN-locked.
+    pub(super) fn maybe_send_seen_receipt(&mut self, thread_idx: usize) {
+        if self.settings.block_seen {
+            return;
+        }
+        let Some((tid, hidden)) = self
+            .threads
+            .get(thread_idx)
+            .map(|t| (t.id.clone(), t.presentation.hidden))
+        else {
+            return;
+        };
+        if self.is_thread_hidden_locked(&tid, hidden) {
+            return;
+        }
+        let Some(target) = self
+            .threads
+            .get(thread_idx)
+            .and_then(|t| crate::chat::seen_receipt_target_for_thread(t, &self.user_uin))
+        else {
+            return;
+        };
+        self.dispatch_seen_receipt_target(target);
+    }
+
     /// Clear active thread's unread badge and advance its read-point when focused (#146).
     fn mark_active_thread_read_if_focused(&mut self, ctx: &egui::Context) {
         if !self.effective_window_focused(ctx) {
@@ -5146,6 +5943,7 @@ impl ZaloGuiApp {
                 }
             });
         }
+        self.maybe_send_seen_receipt(self.selected_thread_index);
         let total_unread: usize = self.unread_counts.values().sum();
         let title = main_window_title(total_unread);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -5579,6 +6377,10 @@ impl ZaloGuiApp {
                         self.unread_counts.clear();
                         self.reaction_unread_counts.clear();
                         self.notified_msg_ids.clear();
+                        self.last_sent_seen.clear();
+                        self.voice_recorder = None;
+                        self.voice_player = None;
+                        self.voice_loading_msg_id = None;
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
@@ -5690,9 +6492,11 @@ impl ZaloGuiApp {
                         let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
                         let mut unread_changed = false;
-                        let mut chat_banners: Vec<(String, String)> = Vec::new();
+                        let mut chat_banners: Vec<(String, String, Option<String>)> = Vec::new();
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
+                        let mut pending_seen_targets: Vec<crate::chat::SeenReceiptTarget> =
+                            Vec::new();
                         let now_ts = crate::login::unix_now();
                         for mut nt in updates {
                             let settings_muted_until = crate::unread::active_mute_until(
@@ -5734,13 +6538,47 @@ impl ZaloGuiApp {
                                     && !is_thread_muted
                                     && self.settings.enable_notifications
                                 {
+                                    let existing_hidden_locked =
+                                        crate::app_lock::hidden_chat_requires_pin(
+                                            self.settings.hidden_chat_pin_enabled,
+                                            &self.settings.hidden_chat_pin_salt,
+                                            &self.settings.hidden_chat_pin_hash,
+                                        ) && (self.settings.hidden_threads.contains(&existing.id)
+                                            || existing.presentation.hidden)
+                                            && !self.unlocked_hidden_threads.contains(&existing.id);
                                     if let Some(tray) = &mut self.windows_tray {
-                                        new_incoming_alert |= tray.record_message_alerts(
+                                        if tray.record_message_alerts(
                                             &self.user_uin,
                                             &nt.id,
                                             &nt.messages,
                                             seen,
-                                        );
+                                        ) {
+                                            new_incoming_alert = true;
+                                            if let Some(m) = nt
+                                                .messages
+                                                .iter()
+                                                .rev()
+                                                .find(|m| tray_unread_message(m, seen))
+                                            {
+                                                let (sender_label, preview_short) =
+                                                    format_incoming_notification_text(
+                                                        &existing.name,
+                                                        existing.is_group,
+                                                        &m.sender,
+                                                        &m.text,
+                                                    );
+                                                let (title, body, _) =
+                                                    mask_chat_notification_payload(
+                                                        mask_notifications
+                                                            || existing_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
+                                                    );
+                                                chat_banners.push((title, body, None));
+                                            }
+                                        }
                                     }
                                 }
                                 let live_unread = parked_live.then(|| {
@@ -5820,6 +6658,16 @@ impl ZaloGuiApp {
                                                         let _ = store.set_thread_read(&tid_c, &mid);
                                                     }
                                                 });
+                                            }
+                                            if !self.settings.block_seen {
+                                                if let Some(target) =
+                                                    crate::chat::seen_receipt_target_for_thread(
+                                                        existing,
+                                                        &self.user_uin,
+                                                    )
+                                                {
+                                                    pending_seen_targets.push(target);
+                                                }
                                             }
                                         } else {
                                             let notify_items: Vec<(String, String, String)> =
@@ -5984,13 +6832,40 @@ impl ZaloGuiApp {
                                     && !is_thread_muted
                                     && self.settings.enable_notifications
                                 {
+                                    let nt_hidden_locked = self
+                                        .is_thread_hidden_locked(&nt.id, nt.presentation.hidden);
                                     if let Some(tray) = &mut self.windows_tray {
-                                        new_incoming_alert |= tray.record_message_alerts(
+                                        if tray.record_message_alerts(
                                             &self.user_uin,
                                             &nt.id,
                                             &nt.messages,
                                             seen,
-                                        );
+                                        ) {
+                                            new_incoming_alert = true;
+                                            if let Some(m) = nt
+                                                .messages
+                                                .iter()
+                                                .rev()
+                                                .find(|m| tray_unread_message(m, seen))
+                                            {
+                                                let (sender_label, preview_short) =
+                                                    format_incoming_notification_text(
+                                                        &nt.name,
+                                                        nt.is_group,
+                                                        &m.sender,
+                                                        &m.text,
+                                                    );
+                                                let (title, body, _) =
+                                                    mask_chat_notification_payload(
+                                                        mask_notifications || nt_hidden_locked,
+                                                        &sender_label,
+                                                        &preview_short,
+                                                        None,
+                                                        1,
+                                                    );
+                                                chat_banners.push((title, body, None));
+                                            }
+                                        }
                                     }
                                 }
                                 if seen.is_empty() && !parked_live {
@@ -6051,6 +6926,9 @@ impl ZaloGuiApp {
                                 self.threads.push(nt);
                             }
                         }
+                        for target in pending_seen_targets {
+                            self.dispatch_seen_receipt_target(target);
+                        }
                         // Group Workspace: bắn toast khớp keyword sau merge (ưu tiên, sau cùng thắng).
                         if mask_notifications {
                             if let Some(first) = watch_toasts.into_iter().next() {
@@ -6071,7 +6949,16 @@ impl ZaloGuiApp {
                             #[cfg(not(target_os = "windows"))]
                             crate::os_notify::notify_chat_batch(&chat_banners);
                             #[cfg(target_os = "windows")]
-                            self.notify_windows_tray();
+                            if let Some((title, body, _)) = chat_banners.last() {
+                                let total_unread: usize = self.unread_counts.values().sum();
+                                self.notify_windows_tray_with_banner(
+                                    Some(title),
+                                    body,
+                                    total_unread,
+                                );
+                            } else {
+                                self.notify_windows_tray();
+                            }
                             ctx.request_repaint();
                             if !is_focused && !parked {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -6181,6 +7068,10 @@ impl ZaloGuiApp {
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
+                    self.last_sent_seen.clear();
+                    self.voice_recorder = None;
+                    self.voice_player = None;
+                    self.voice_loading_msg_id = None;
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
@@ -6277,6 +7168,10 @@ impl ZaloGuiApp {
                     self.background_unread.remove(&self.user_uin);
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
+                    self.last_sent_seen.clear();
+                    self.voice_recorder = None;
+                    self.voice_player = None;
+                    self.voice_loading_msg_id = None;
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
                     self.user_avatar = avatar;
@@ -6414,13 +7309,20 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Đã gửi nhãn dán lúc {}", crate::ui::clock());
                 }
                 GuiEvent::AttachmentSent { thread_id, msg } => {
+                    let is_voice = msg.kind == crate::message_model::MessageKind::Voice;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = msg.text.clone();
                         t.time = msg.time.clone();
                         merge_sent_message(t, msg);
                         self.persist_threads_async();
                     }
-                    self.status_msg = format!("Đã gửi đính kèm lúc {}", crate::ui::clock());
+                    if is_voice {
+                        self.status_msg =
+                            format!("Đã gửi tin nhắn thoại lúc {}", crate::ui::clock());
+                        self.show_toast("✓ Đã gửi tin nhắn thoại");
+                    } else {
+                        self.status_msg = format!("Đã gửi đính kèm lúc {}", crate::ui::clock());
+                    }
                 }
                 GuiEvent::QuoteSent {
                     client_message_id,
@@ -6710,14 +7612,6 @@ impl ZaloGuiApp {
                         });
                     }
                     if !reaction_banners.is_empty() && reactions_notify_on {
-                        #[cfg(windows)]
-                        if self.is_parked_in_windows_tray() {
-                            if reactions_sound_on {
-                                crate::media::play_notification_chime();
-                            }
-                            self.notify_windows_tray_with_body("Bạn có lượt bày tỏ cảm xúc mới");
-                            continue;
-                        }
                         let masked_reactions: Vec<(String, String, Option<String>, bool, String)> =
                             reaction_banners
                                 .into_iter()
@@ -6727,6 +7621,24 @@ impl ZaloGuiApp {
                                     (tid, m_title, m_avt, is_grp, m_body)
                                 })
                                 .collect();
+                        #[cfg(windows)]
+                        if self.is_parked_in_windows_tray() {
+                            if reactions_sound_on {
+                                crate::media::play_notification_chime();
+                            }
+                            if let Some((_, title, _, _, body)) = masked_reactions.last() {
+                                self.notify_windows_tray_with_banner(
+                                    Some(title),
+                                    body,
+                                    masked_reactions.len(),
+                                );
+                            } else {
+                                self.notify_windows_tray_with_body(
+                                    "Bạn có lượt bày tỏ cảm xúc mới",
+                                );
+                            }
+                            continue;
+                        }
                         match self.settings.tray_bubble_mode {
                             TrayBubbleMode::Off => {}
                             TrayBubbleMode::Simple => {
@@ -6752,17 +7664,32 @@ impl ZaloGuiApp {
                                 if let Some((tid, title, avt, is_grp, body)) =
                                     masked_reactions.last().cloned()
                                 {
+                                    if let Some(ref url) = avt {
+                                        if let Some(tex_key) = avatar_cache_key(url) {
+                                            queue_sticker_fetch(
+                                                &self.sticker_textures,
+                                                &mut self.loading_stickers,
+                                                &self.failed_stickers,
+                                                tex_key,
+                                                url.clone(),
+                                            );
+                                        }
+                                    }
                                     self.incoming_popup = Some(IncomingPopupState::new(
                                         tid, title, body, avt, is_grp, 1,
                                     ));
                                     ctx.request_repaint();
                                 }
                                 #[cfg(not(target_os = "windows"))]
-                                for (title, body) in reaction_os_notify_payloads(
+                                for (title, body, icon) in reaction_os_notify_payloads(
                                     self.should_mask_notifications(),
                                     &masked_reactions,
                                 ) {
-                                    crate::os_notify::notify(&title, &body);
+                                    crate::os_notify::notify_with_icon(
+                                        &title,
+                                        &body,
+                                        icon.as_deref(),
+                                    );
                                 }
                             }
                         }
@@ -6981,14 +7908,97 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::SeenEventsReceived(evs) => {
                     for ev in evs {
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread_id) {
+                        if let Some(t) = self.threads.iter_mut().find(|t| {
+                            t.id == ev.thread_id
+                                || (t.is_group
+                                    && crate::chat::canonical_group_id(&t.id) == ev.thread_id)
+                        }) {
+                            let seen_ms = if ev.seen_ts >= 1_000_000_000_000 {
+                                ev.seen_ts
+                            } else {
+                                ev.seen_ts.saturating_mul(1000)
+                            };
                             for m in t.messages.iter_mut().filter(|m| m.is_outgoing) {
-                                if ev.seen_ts == 0 || m.ts <= ev.seen_ts * 1000 + 5000 {
+                                if ev.seen_ts == 0 || m.ts <= seen_ms.saturating_add(5000) {
                                     m.delivery = crate::message_model::DeliveryState::Read;
                                 }
                             }
                         }
                     }
+                    ctx.request_repaint();
+                }
+                GuiEvent::ReadPointsSynced {
+                    account,
+                    epoch,
+                    points,
+                } => {
+                    if account != self.user_uin || epoch != crate::account_manager::account_epoch()
+                    {
+                        continue;
+                    }
+                    for pt in points {
+                        let matched_tid = self
+                            .threads
+                            .iter_mut()
+                            .find(|t| {
+                                t.id == pt.thread_id
+                                    || (pt.is_group
+                                        && t.is_group
+                                        && crate::chat::canonical_group_id(&t.id) == pt.thread_id)
+                            })
+                            .map(|t| {
+                                t.unread.advance_seen(&pt.last_msg_id);
+                                t.unread.fresh = true;
+                                t.unread.marked_unread = false;
+                                for m in &t.messages {
+                                    if !m.id.is_empty()
+                                        && crate::unread::compare_ids(&m.id, &pt.last_msg_id)
+                                            != Some(std::cmp::Ordering::Greater)
+                                    {
+                                        self.notified_msg_ids.insert(m.id.clone());
+                                    }
+                                }
+                                let remaining = t
+                                    .messages
+                                    .iter()
+                                    .filter(|m| {
+                                        !m.is_outgoing
+                                            && m.kind != crate::message_model::MessageKind::System
+                                            && m.unread_policy.counts_unread()
+                                            && crate::unread::compare_ids(&m.id, &pt.last_msg_id)
+                                                == Some(std::cmp::Ordering::Greater)
+                                    })
+                                    .count();
+                                self.unread_counts.remove(&pt.thread_id);
+                                if remaining == 0 {
+                                    self.unread_counts.remove(&t.id);
+                                    if self
+                                        .incoming_popup
+                                        .as_ref()
+                                        .is_some_and(|p| p.thread_id == t.id)
+                                    {
+                                        self.incoming_popup = None;
+                                    }
+                                } else {
+                                    self.unread_counts.insert(t.id.clone(), remaining);
+                                }
+                                t.id.clone()
+                            });
+                        if matched_tid.is_none() {
+                            self.unread_counts.remove(&pt.thread_id);
+                            if pt.is_group {
+                                self.unread_counts
+                                    .remove(&crate::chat::group_wire_id(&pt.thread_id));
+                            }
+                        }
+                    }
+                    let total_unread: usize = self.unread_counts.values().sum();
+                    let title = if total_unread > 0 {
+                        format!("({total_unread}) {}", crate::APP_NAME)
+                    } else {
+                        crate::APP_NAME.to_string()
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                     ctx.request_repaint();
                 }
                 GuiEvent::StickerImageReady { key, image } => {
@@ -7020,6 +8030,58 @@ impl ZaloGuiApp {
                 GuiEvent::MapImageFailed { key, error } => {
                     self.loading_maps.remove(&key);
                     self.failed_maps.insert(key, error);
+                }
+                GuiEvent::VoicePlaybackStarted { handle } => {
+                    let played_id = handle.msg_id().to_string();
+                    let played_dur = handle.duration_secs();
+                    if self
+                        .voice_loading_msg_id
+                        .as_deref()
+                        .is_some_and(|id| id == played_id)
+                    {
+                        self.voice_loading_msg_id = None;
+                    }
+                    if played_dur > 0 {
+                        for t in &mut self.threads {
+                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == played_id) {
+                                if messages::voice_duration_secs(m).is_none() {
+                                    let ms = played_dur.saturating_mul(1000);
+                                    if let Some(obj) =
+                                        m.history_source.as_mut().and_then(|v| v.as_object_mut())
+                                    {
+                                        obj.insert("duration".into(), serde_json::json!(ms));
+                                    } else {
+                                        m.history_source =
+                                            Some(serde_json::json!({ "duration": ms }));
+                                    }
+                                    if m.link_title.as_deref().is_none_or(|tt| {
+                                        let c = tt.trim();
+                                        c.is_empty() || c == "Tin nhắn thoại" || c == "Video"
+                                    }) {
+                                        m.link_title = Some(format!(
+                                            "Tin nhắn thoại ({:02}:{:02})",
+                                            played_dur / 60,
+                                            played_dur % 60
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.voice_player = Some(handle);
+                    ctx.request_repaint();
+                }
+                GuiEvent::VoicePlaybackFallback { msg_id, notice } => {
+                    if self.voice_loading_msg_id.as_deref() == Some(msg_id.as_str()) {
+                        self.voice_loading_msg_id = None;
+                    }
+                    self.show_toast(notice);
+                }
+                GuiEvent::VoicePlaybackFailed { msg_id, error } => {
+                    if self.voice_loading_msg_id.as_deref() == Some(msg_id.as_str()) {
+                        self.voice_loading_msg_id = None;
+                    }
+                    self.show_toast(error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
                     let remove_tex = handle_sticker_fetch_failure_ex(
@@ -7258,22 +8320,34 @@ impl ZaloGuiApp {
                     self.fetching_group_members.remove(&group_id);
                     for m in &members {
                         if let Some(ref ava_url) = m.avatar {
-                            if ava_url.starts_with("http")
-                                && !ava_url.ends_with("/default")
-                                && !ava_url.contains("default_avatar")
-                                && !ava_url.contains("avatar_default")
-                            {
-                                let file_or_base =
-                                    crate::chat::avatar_file_key(Some(ava_url.as_str()))
-                                        .unwrap_or_else(|| {
-                                            ava_url.split('?').next().unwrap_or(ava_url).to_string()
-                                        });
-                                let key = format!("avt_{}", crate::crypto::md5_hex(&file_or_base));
+                            if let Some(key) = avatar_cache_key(ava_url) {
                                 self.request_sticker_image(key, ava_url.clone());
                             }
                         }
                     }
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
+                        let name_by_id: HashMap<&str, &str> = members
+                            .iter()
+                            .filter(|m| is_displayable_sender_name(&m.name))
+                            .map(|m| (m.id.as_str(), m.name.trim()))
+                            .collect();
+                        if !name_by_id.is_empty() {
+                            for msg in &mut t.messages {
+                                if is_displayable_sender_name(&msg.sender) {
+                                    continue;
+                                }
+                                let uid_opt = crate::chat::sidebar_sender_id(msg).or_else(|| {
+                                    let s = msg.sender.trim();
+                                    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                                        .then(|| s.to_string())
+                                });
+                                if let Some(uid) = uid_opt {
+                                    if let Some(&real_name) = name_by_id.get(uid.as_str()) {
+                                        msg.sender = real_name.to_string();
+                                    }
+                                }
+                            }
+                        }
                         t.presentation.members = members.clone();
                         t.presentation.member_count = Some(members.len() as u64);
                     }
@@ -7429,6 +8503,10 @@ impl ZaloGuiApp {
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
                 }
+                GuiEvent::ImageCopyFinished(result) => match result {
+                    Ok(()) => self.show_toast("Đã sao chép hình ảnh vào bộ nhớ tạm"),
+                    Err(err) => self.show_toast(format!("⚠️ Không thể sao chép hình ảnh: {err}")),
+                },
                 GuiEvent::GroupLeft {
                     uin,
                     activation_gen,
@@ -8262,6 +9340,23 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                GuiEvent::AlbumSaved { album_key, result } => {
+                    self.saving_media.remove(&album_key);
+                    match result {
+                        Ok((saved, 0, dir)) => self.show_toast_with_reveal(
+                            format!("Đã lưu {saved} ảnh vào thư mục \"{}\"", folder_label(&dir)),
+                            dir,
+                        ),
+                        Ok((saved, failed, dir)) => self.show_toast_with_reveal(
+                            format!(
+                                "Đã lưu {saved} ảnh vào \"{}\", {failed} ảnh lỗi",
+                                folder_label(&dir)
+                            ),
+                            dir,
+                        ),
+                        Err(e) => self.show_toast(format!("Lỗi tải album: {e}")),
+                    }
+                }
                 GuiEvent::DocPreviewReady {
                     msg_id,
                     text,
@@ -8395,6 +9490,183 @@ impl ZaloGuiApp {
     }
 }
 
+/// Last component of a folder path, for toasts that name the folder without the full path.
+fn folder_label(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+fn read_backup_clipboard_image_bytes(
+    scope: &BackupMediaScope,
+    msg_id: &str,
+) -> Result<Vec<u8>, String> {
+    if !scope.is_current() {
+        return Err("Tài khoản đã thay đổi".to_string());
+    }
+    let max_bytes = crate::clipboard_dib::MAX_RAW as i64;
+    let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
+        .map_err(|_| "Không thể mở dữ liệu sao lưu cục bộ".to_string())?;
+    store
+        .conn
+        .query_row(
+            "SELECT CASE
+                WHEN data IS NOT NULL AND length(data) <= ?2 THEN data
+                WHEN preview_data IS NOT NULL AND length(preview_data) <= ?2 THEN preview_data
+             END FROM backup_media WHERE msg_id=?1",
+            rusqlite::params![msg_id, max_bytes],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|_| "Không tìm thấy ảnh trong bản sao lưu".to_string())?
+        .ok_or_else(|| "Ảnh sao lưu vượt quá giới hạn hoặc trống".to_string())
+}
+
+fn read_bounded_local_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn ảnh không phải tệp hợp lệ".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("Tệp ảnh trống".to_string());
+    }
+    if meta.len() > crate::clipboard_dib::MAX_RAW as u64 {
+        return Err("Tệp ảnh vượt quá giới hạn kích thước cho phép".to_string());
+    }
+    std::fs::read(path).map_err(|e| format!("Không thể đọc tệp ảnh: {e}"))
+}
+
+async fn download_clipboard_image_once(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .header(
+            "Accept",
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        )
+        .header("Referer", crate::endpoints::CHAT_REFERER)
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải ảnh: {e}"))?;
+    if !crate::chat::is_safe_external_image_url(resp.url().as_str()) {
+        return Err("Đường dẫn chuyển hướng ảnh không an toàn".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > crate::clipboard_dib::MAX_RAW as u64)
+    {
+        return Err("Ảnh vượt quá giới hạn kích thước cho phép".to_string());
+    }
+    let cap = resp
+        .content_length()
+        .map(|len| len.min(crate::clipboard_dib::MAX_RAW as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu ảnh: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > crate::clipboard_dib::MAX_RAW {
+            return Err("Ảnh vượt quá giới hạn kích thước cho phép".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn download_clipboard_image_bytes(url: &str, proxy_url: &str) -> Result<Vec<u8>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Không thể khởi tạo runtime tải ảnh: {e}"))?;
+    rt.block_on(async {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                 (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
+            );
+        if let Some(raw_proxy) = Some(proxy_url.trim()).filter(|s| !s.is_empty()) {
+            if let Ok(Some(norm)) = crate::session::normalize_proxy_url(raw_proxy) {
+                if let Ok(mut proxy) = reqwest::Proxy::all(&norm) {
+                    if let Ok(parsed) = reqwest::Url::parse(&norm) {
+                        let user = parsed.username();
+                        if !user.is_empty() {
+                            let pass = parsed.password().unwrap_or("");
+                            proxy = proxy.basic_auth(user, pass);
+                        }
+                    }
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Không thể khởi tạo HTTP client: {e}"))?;
+        let fetch_url = crate::store::jxl_to_jpg_url(url);
+        match download_clipboard_image_once(&client, &fetch_url).await {
+            Ok(bytes) => Ok(bytes),
+            Err(primary_err) if fetch_url != url => {
+                download_clipboard_image_once(&client, url)
+                    .await
+                    .map_err(|_| primary_err)
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
+
+fn copy_image_source_to_clipboard(
+    target: &str,
+    uin: &str,
+    proxy_url: &str,
+    scope: &BackupMediaScope,
+) -> Result<(), String> {
+    if let Some(msg_id) = target.strip_prefix("backup-media:") {
+        let bytes = read_backup_clipboard_image_bytes(scope, msg_id)?;
+        return attachments::write_image_bytes_to_clipboard(&bytes);
+    }
+    if !target.starts_with("http://") && !target.starts_with("https://") {
+        let file_path = target.strip_prefix("local://").unwrap_or(target);
+        let bytes = read_bounded_local_image(std::path::Path::new(file_path))?;
+        return attachments::write_image_bytes_to_clipboard(&bytes);
+    }
+    if !crate::chat::is_safe_external_image_url(target) {
+        return Err("Đường dẫn ảnh không an toàn".to_string());
+    }
+
+    let hd_key = hd_cache_key(target);
+    let hd_path = crate::storage_manager::ensure_media_category_dir(
+        uin,
+        crate::storage_manager::MediaCategory::Photos,
+    )
+    .join(format!("{hd_key}.png"));
+    if let Ok(bytes) = read_bounded_local_image(&hd_path) {
+        if attachments::write_image_bytes_to_clipboard(&bytes).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let thumb_key = thumb_cache_key(target);
+    let thumb_path =
+        crate::account_manager::media_cache_dir_for(uin).join(format!("{thumb_key}.png"));
+    if let Ok(bytes) = read_bounded_local_image(&thumb_path) {
+        if attachments::write_image_bytes_to_clipboard(&bytes).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let bytes = download_clipboard_image_bytes(target, proxy_url)?;
+    attachments::write_image_bytes_to_clipboard(&bytes)
+}
+
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).
 /// Fire-and-forget: lỗi mở bị bỏ qua, không bao giờ panic UI (#102).
 fn reveal_in_file_manager(path: &str) {
@@ -8484,6 +9756,10 @@ impl eframe::App for ZaloGuiApp {
         }
     }
 
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.cached_palette.bg_app.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_frame(ctx, frame);
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
@@ -8492,6 +9768,10 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        crate::window_activate::clear_wayland_handles();
+        crate::os_theme::shutdown();
+        crate::os_notify::shutdown();
         self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
@@ -8514,16 +9794,35 @@ impl eframe::App for ZaloGuiApp {
         drop(self.windows_tray.take());
         #[cfg(not(windows))]
         self.settings.save();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(crate::single_instance::SOCKET_FILE);
         std::process::exit(0);
     }
 }
 
 impl ZaloGuiApp {
-    fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::os_notify::set_app_lock_state(
+            self.app_locked,
+            self.app_lock_config.hide_notifications_when_locked,
+        );
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
             self.ensure_windows_frameless_subclass(ctx);
+        }
+        // Cache Wayland ptrs + leftover token feed; Focus retries for X11 YesWait.
+        #[cfg(not(target_os = "linux"))]
+        let _ = frame;
+        #[cfg(target_os = "linux")]
+        crate::window_activate::on_ui_frame(ctx, frame);
+        #[cfg(target_os = "linux")]
+        if crate::window_activate::take_activate_retry() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::viewport::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks.is_multiple_of(128) {
@@ -8623,6 +9922,18 @@ impl ZaloGuiApp {
         );
 
         self.check_events(ctx);
+        if self
+            .voice_player
+            .as_ref()
+            .is_some_and(crate::audio::VoicePlaybackHandle::is_finished)
+        {
+            self.voice_player = None;
+        }
+        if self.voice_player.as_ref().is_some_and(|p| !p.is_paused())
+            || self.voice_loading_msg_id.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let parked = self.is_parked_in_windows_tray();
         if !parked {
             self.drain_pending_texture_uploads(ctx);
@@ -8881,6 +10192,7 @@ impl ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
+    #[cfg(not(target_os = "windows"))]
     fn resize_cursor_for(dir: egui::ResizeDirection) -> CursorIcon {
         match dir {
             egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
@@ -8911,10 +10223,24 @@ impl ZaloGuiApp {
         {
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
-                let (newly_subclassed, style_changed) =
-                    win32_frameless::install_frameless_subclass(hwnd);
-                if newly_subclassed || style_changed {
-                    ctx.request_repaint();
+                let scale = ctx.pixels_per_point();
+                if scale > 0.0 {
+                    let reserve_w = title_bar_controls_reserve_width(title_bar_shows_lock_button(
+                        self.app_locked,
+                        self.is_logged_in || self.has_saved_credentials_cached,
+                        self.app_lock_config.enabled,
+                    ));
+                    let (newly_subclassed, style_changed) = win32_frameless::sync_main_window_state(
+                        hwnd,
+                        self.dark_mode,
+                        (reserve_w * scale).round() as i32,
+                        (34.0 * scale).round() as i32,
+                        (6.0 * scale).round().max(5.0) as i32,
+                        (10.0 * scale).round().max(9.0) as i32,
+                    );
+                    if newly_subclassed || style_changed {
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -8924,7 +10250,7 @@ impl ZaloGuiApp {
 
     fn is_window_maximized(&self, ctx: &egui::Context) -> bool {
         #[cfg(target_os = "windows")]
-        if self.win_maximized {
+        if win32_frameless::is_window_maximized(self.win_hwnd) {
             return true;
         }
         ctx.input(|i| i.viewport().maximized.unwrap_or(false))
@@ -8935,39 +10261,8 @@ impl ZaloGuiApp {
         {
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
-                if !self.win_maximized {
-                    self.win_restore_rect = win32_frameless::get_window_rect(hwnd);
-                    if let Some(work) = win32_frameless::get_monitor_work_area(hwnd) {
-                        win32_frameless::set_window_rect(hwnd, work, true);
-                        self.win_maximized = true;
-                        ctx.request_repaint();
-                        return;
-                    }
-                } else {
-                    let target = self.win_restore_rect.take().unwrap_or_else(|| {
-                        let ppp = ctx.pixels_per_point().max(1.0);
-                        let w = (1000.0 * ppp).round() as i32;
-                        let h = (640.0 * ppp).round() as i32;
-                        if let Some(work) = win32_frameless::get_monitor_work_area(hwnd) {
-                            let left = work.left + (work.width() - w).max(0) / 2;
-                            let top = work.top + (work.height() - h).max(0) / 2;
-                            WinRect {
-                                left,
-                                top,
-                                right: left + w,
-                                bottom: top + h,
-                            }
-                        } else {
-                            WinRect {
-                                left: 80,
-                                top: 80,
-                                right: 80 + w,
-                                bottom: 80 + h,
-                            }
-                        }
-                    });
-                    win32_frameless::set_window_rect(hwnd, target, true);
-                    self.win_maximized = false;
+                let is_max = win32_frameless::is_window_maximized(hwnd);
+                if win32_frameless::set_window_maximized(hwnd, !is_max) {
                     ctx.request_repaint();
                     return;
                 }
@@ -8983,6 +10278,10 @@ impl ZaloGuiApp {
         {
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
+                if win32_frameless::is_window_maximized(hwnd) {
+                    ctx.request_repaint();
+                    return;
+                }
                 if let Some(cur) = win32_frameless::get_window_rect(hwnd) {
                     let ppp = ctx.pixels_per_point().max(1.0);
                     let target_w = (1000.0 * ppp).round() as i32;
@@ -9017,17 +10316,18 @@ impl ZaloGuiApp {
 
     fn restore_before_drag_if_maximized(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "windows")]
-        if self.win_maximized {
+        {
             let hwnd = self.resolve_windows_hwnd();
-            if hwnd != 0 {
+            if hwnd != 0 && win32_frameless::is_window_maximized(hwnd) {
+                win32_frameless::set_window_maximized(hwnd, false);
                 let ppp = ctx.pixels_per_point().max(1.0);
                 let fallback_w = (1000.0 * ppp).round() as i32;
                 let fallback_h = (640.0 * ppp).round() as i32;
                 let min_w = (480.0 * ppp).round() as i32;
                 let min_h = (360.0 * ppp).round() as i32;
-                let prev = self.win_restore_rect.take();
-                let rw = prev.map_or(fallback_w, |r| r.width()).max(min_w);
-                let rh = prev.map_or(fallback_h, |r| r.height()).max(min_h);
+                let restored = win32_frameless::get_window_rect(hwnd);
+                let rw = restored.map_or(fallback_w, |r| r.width()).max(min_w);
+                let rh = restored.map_or(fallback_h, |r| r.height()).max(min_h);
                 if let (Some((cx, cy)), Some(work)) = (
                     win32_frameless::get_cursor_pos(),
                     win32_frameless::get_monitor_work_area(hwnd),
@@ -9044,54 +10344,22 @@ impl ZaloGuiApp {
                             right: left + rw,
                             bottom: top + rh,
                         },
-                        true,
+                        false,
                     );
                 }
-                self.win_maximized = false;
             }
         }
         #[cfg(not(target_os = "windows"))]
         let _ = ctx;
     }
 
+    #[cfg(target_os = "windows")]
+    fn handle_frameless_resize(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_os = "windows"))]
     fn handle_frameless_resize(&mut self, ctx: &egui::Context) {
         if self.is_window_maximized(ctx) {
-            #[cfg(target_os = "windows")]
-            {
-                self.win_resize_drag = None;
-            }
             return;
-        }
-
-        #[cfg(target_os = "windows")]
-        if let Some(mut drag) = self.win_resize_drag {
-            if ctx.input(|i| i.pointer.primary_down()) {
-                ctx.set_cursor_icon(Self::resize_cursor_for(drag.dir));
-                let hwnd = self.resolve_windows_hwnd();
-                if hwnd != 0 {
-                    if let Some((cx, cy)) = win32_frameless::get_cursor_pos() {
-                        let ppp = ctx.pixels_per_point().max(1.0);
-                        let min_w = (480.0 * ppp).round() as i32;
-                        let min_h = (360.0 * ppp).round() as i32;
-                        let target = compute_resized_rect(
-                            drag.start_rect,
-                            drag.dir,
-                            cx.saturating_sub(drag.start_cursor_x),
-                            cy.saturating_sub(drag.start_cursor_y),
-                            min_w,
-                            min_h,
-                        );
-                        if target != drag.last_rect {
-                            win32_frameless::set_window_rect(hwnd, target, false);
-                            drag.last_rect = target;
-                            self.win_resize_drag = Some(drag);
-                        }
-                    }
-                }
-                ctx.request_repaint();
-                return;
-            }
-            self.win_resize_drag = None;
         }
 
         let screen = ctx.screen_rect();
@@ -9143,24 +10411,6 @@ impl ZaloGuiApp {
         if let Some(dir) = dir {
             ctx.set_cursor_icon(Self::resize_cursor_for(dir));
             if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
-                #[cfg(target_os = "windows")]
-                {
-                    let hwnd = self.resolve_windows_hwnd();
-                    if let (Some((cx, cy)), Some(rect)) = (
-                        win32_frameless::get_cursor_pos(),
-                        win32_frameless::get_window_rect(hwnd),
-                    ) {
-                        self.win_resize_drag = Some(WinResizeDrag {
-                            dir,
-                            start_cursor_x: cx,
-                            start_cursor_y: cy,
-                            start_rect: rect,
-                            last_rect: rect,
-                        });
-                        ctx.request_repaint();
-                        return;
-                    }
-                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             }
         }
@@ -9170,9 +10420,6 @@ impl ZaloGuiApp {
         let is_maximized = self.is_window_maximized(ctx);
         let mut toggle_max_requested = false;
         let mut drag_started = false;
-        #[cfg(target_os = "windows")]
-        let resizing_now = self.win_resize_drag.is_some();
-        #[cfg(not(target_os = "windows"))]
         let resizing_now = false;
         let total_unread: usize = self.unread_counts.values().sum();
         if self.last_synced_icon_unread != Some(total_unread) {
@@ -9303,11 +10550,32 @@ impl ZaloGuiApp {
 
                         let (max_rect, max_resp) =
                             ui.allocate_exact_size(Vec2::new(46.0, 32.0), Sense::click());
-                        if max_resp.hovered() {
+                        #[cfg(target_os = "windows")]
+                        if self.win_hwnd != 0 {
+                            let scale = ctx.pixels_per_point();
+                            if scale > 0.0 {
+                                win32_frameless::sync_main_max_button_rect(
+                                    self.win_hwnd,
+                                    Some((
+                                        (max_rect.min.x * scale).round() as i32,
+                                        (max_rect.min.y * scale).round() as i32,
+                                        (max_rect.max.x * scale).round() as i32,
+                                        (max_rect.max.y * scale).round() as i32,
+                                    )),
+                                );
+                            }
+                        }
+                        #[cfg(target_os = "windows")]
+                        let nc_max_hovered =
+                            win32_frameless::is_main_max_button_hovered(self.win_hwnd);
+                        #[cfg(not(target_os = "windows"))]
+                        let nc_max_hovered = false;
+                        let max_hovered = max_resp.hovered() || nc_max_hovered;
+                        if max_hovered {
                             ui.painter()
                                 .rect_filled(max_rect, Rounding::ZERO, pal.bg_hover);
                         }
-                        let max_fg = if max_resp.hovered() {
+                        let max_fg = if max_hovered {
                             pal.text_primary
                         } else {
                             pal.text_secondary
@@ -9327,7 +10595,7 @@ impl ZaloGuiApp {
                             ui.painter().rect_filled(
                                 front,
                                 Rounding::same(1.0),
-                                if max_resp.hovered() {
+                                if max_hovered {
                                     pal.bg_hover
                                 } else {
                                     pal.bg_app
@@ -9340,14 +10608,24 @@ impl ZaloGuiApp {
                             ui.painter()
                                 .rect_stroke(sq, Rounding::same(1.2), Stroke::new(1.3_f32, max_fg));
                         }
-                        if max_resp
-                            .on_hover_text(if is_maximized {
-                                "Khôi phục kích thước"
-                            } else {
-                                "Phóng to toàn màn hình"
-                            })
-                            .clicked()
-                        {
+                        let max_tip = if is_maximized {
+                            "Khôi phục kích thước"
+                        } else {
+                            "Phóng to toàn màn hình"
+                        };
+                        let max_resp = max_resp.on_hover_text(max_tip);
+                        if nc_max_hovered && !max_resp.hovered() {
+                            egui::show_tooltip_for(
+                                ctx,
+                                ui.layer_id(),
+                                max_resp.id.with("nc_tooltip"),
+                                &max_rect,
+                                |ui| {
+                                    ui.label(max_tip);
+                                },
+                            );
+                        }
+                        if max_resp.clicked() {
                             toggle_max_requested = true;
                         }
 
@@ -9414,6 +10692,7 @@ impl ZaloGuiApp {
                             } else {
                                 "light".to_string()
                             };
+                            crate::os_theme::set_system_active(false);
                             self.settings.save();
                             self.theme_dirty = true;
                         }
@@ -10788,14 +12067,14 @@ impl ZaloGuiApp {
         // Mute state is evaluated by the listener from that account's own thread list;
         // `settings.muted_threads` describes the active account and must not apply here.
         let unread = activity.incoming.max(1);
-        let banners: Vec<(String, String)> = activity
+        let banners: Vec<(String, String, Option<String>)> = activity
             .banners
             .iter()
             .map(|b| {
                 let raw_title = format!("{} → {}", b.title, activity.account_name);
                 let (title, body, _) =
                     self.mask_notification_payload(&raw_title, &b.body, None, unread);
-                (title, body)
+                (title, body, None)
             })
             .collect();
         if banners.is_empty() {
@@ -10837,11 +12116,17 @@ impl ZaloGuiApp {
                 TrayBubbleMode::Full => {
                     #[cfg(target_os = "windows")]
                     if self.is_parked_in_windows_tray() {
-                        self.notify_windows_tray();
+                        let total_unread = self.unread_counts.values().sum::<usize>()
+                            + self.background_unread.values().sum::<usize>();
+                        if let Some((title, body, _)) = banners.last() {
+                            self.notify_windows_tray_with_banner(Some(title), body, total_unread);
+                        } else {
+                            self.notify_windows_tray();
+                        }
                         return;
                     }
                     #[cfg(target_os = "windows")]
-                    if let Some((title, body)) = banners.last().cloned() {
+                    if let Some((title, body, _)) = banners.last().cloned() {
                         self.incoming_popup = Some(IncomingPopupState::new(
                             String::new(),
                             title,
@@ -11088,24 +12373,62 @@ fn default_scroll_speed() -> f32 {
     2.2
 }
 
-pub(super) fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
+/// Read the saved theme mode from disk without constructing the full settings.
+///
+/// `main` uses it to warm the OS-theme watcher before the window exists; the
+/// GUI re-applies the live setting once it loads.
+pub fn saved_theme_mode() -> Option<String> {
+    std::fs::read_to_string("app_settings.json")
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("theme_mode")
+                .and_then(|mode| mode.as_str())
+                .map(str::to_owned)
+        })
+}
+
+/// Decide whether the dark palette should be used for a settings `theme_mode`.
+///
+/// `"light"` and `"dark"` force the choice. `"system"` prefers the theme egui
+/// received from the windowing backend; when that backend reports no theme, the
+/// OS is queried instead (see `detect_system_dark_mode`).
+pub fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
+    resolve_dark_mode_with_os(theme_mode, ctx, detect_system_dark_mode)
+}
+
+/// [`resolve_dark_mode`] with the OS detector injected, so the "no egui theme"
+/// fallback can be asserted without reading the real desktop settings.
+pub fn resolve_dark_mode_with_os(
+    theme_mode: &str,
+    ctx: &egui::Context,
+    os_dark_mode: impl FnOnce() -> Option<bool>,
+) -> bool {
     match theme_mode {
         "light" => false,
-        "system" => {
-            if let Some(sys) = ctx.input(|i| i.raw.system_theme) {
-                sys == egui::Theme::Dark
-            } else {
-                #[cfg(target_os = "windows")]
-                {
-                    detect_windows_os_dark_mode().unwrap_or(true)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    true
-                }
-            }
-        }
+        "system" => match ctx.input(|i| i.raw.system_theme) {
+            Some(sys) => sys == egui::Theme::Dark,
+            None => os_dark_mode().unwrap_or(true),
+        },
         _ => true,
+    }
+}
+
+/// Resolve the OS dark-mode preference when egui/winit supplied no
+/// `system_theme`. winit never reports a theme on Linux, so the GNOME settings
+/// are consulted there; other platforms keep their existing behaviour.
+pub(super) fn detect_system_dark_mode() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_os_dark_mode()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::os_theme::system_dark_mode()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
     }
 }
 
@@ -11279,7 +12602,6 @@ fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> 
     counts
 }
 
-#[cfg(any(windows, test))]
 pub fn tray_notification_body(mask_notifications: bool, body: &str) -> &str {
     if mask_notifications {
         "Bạn có thông báo mới"
@@ -11300,22 +12622,34 @@ impl ZaloGuiApp {
         self.notify_windows_tray_with_count(body, self.unread_counts.values().sum());
     }
 
-    /// Show a Windows tray balloon with an explicit unread count for Simple mode.
+    /// Show a Windows tray balloon with optional sender title and explicit unread count.
     #[cfg(windows)]
-    fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
-        if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
+    fn notify_windows_tray_with_banner(
+        &self,
+        title: Option<&str>,
+        body: &str,
+        unread_count: usize,
+    ) {
+        let Some((eff_title, eff_body)) = format_windows_tray_notification(
+            self.settings.tray_bubble_mode,
+            self.should_mask_notifications(),
+            unread_count,
+            title.map(|t| (t, body)),
+            body,
+        ) else {
             return;
-        }
+        };
         if let Some(tray) = &self.windows_tray {
-            let effective = if self.settings.tray_bubble_mode == TrayBubbleMode::Simple {
-                format_simple_tray_notification(unread_count)
-            } else {
-                tray_notification_body(self.should_mask_notifications(), body).to_string()
-            };
-            if !tray.notify(&effective) {
+            if !tray.notify_with_title(&eff_title, &eff_body) {
                 eprintln!("Windows did not accept the tray notification");
             }
         }
+    }
+
+    /// Show a Windows tray balloon with an explicit unread count for Simple mode.
+    #[cfg(windows)]
+    fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
+        self.notify_windows_tray_with_banner(None, body, unread_count);
     }
 
     fn is_parked_in_windows_tray(&self) -> bool {
@@ -11493,6 +12827,10 @@ impl ZaloGuiApp {
     }
 }
 
+/// Disable EGL swap-wait on Linux Wayland so occluded or closing surfaces do not stall shutdown.
+pub fn native_vsync_enabled(is_linux: bool, has_wayland_display: bool) -> bool {
+    !is_linux || !has_wayland_display
+}
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum WindowsCloseAction {
@@ -11609,7 +12947,11 @@ mod tray_bubble_tests {
         assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
         assert_eq!(
             banners,
-            vec![(crate::APP_NAME.to_string(), "Có 3 tin nhắn mới".to_string())]
+            vec![(
+                crate::APP_NAME.to_string(),
+                "Có 3 tin nhắn mới".to_string(),
+                None
+            )]
         );
 
         // Full mode preserves sender and preview text.

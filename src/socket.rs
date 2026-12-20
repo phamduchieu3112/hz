@@ -49,7 +49,11 @@ pub const CMD_CTRL_PULL_CTRL: u16 = 603;
 pub const CMD_CTRL_PULL_VOIP: u16 = 604;
 
 pub const CMD_PUSH_MSG_1_1: u16 = 501;
+pub const CMD_PUSH_STATUS_1_1: u16 = 502;
+pub const CMD_CLEAR_UNREADS_1_1: u16 = 504;
 pub const CMD_PUSH_MSG_GROUP: u16 = 521;
+pub const CMD_PUSH_STATUS_GROUP: u16 = 522;
+pub const CMD_CLEAR_UNREADS_GROUP: u16 = 524;
 pub const CMD_PULL_MSG_1_1: u16 = 510;
 pub const CMD_PULL_MSG_GROUP: u16 = 511;
 pub const CMD_PULL_MSG_513: u16 = 513;

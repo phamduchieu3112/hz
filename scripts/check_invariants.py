@@ -8,6 +8,7 @@ symptoms.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -98,6 +99,9 @@ MAX_LINT_SUPPRESSIONS: dict[str, int] = {
     "clippy::result_large_err": 1,
     "clippy::too_many_arguments": 21,
 }
+
+# `eframe` features that `default-features = false` drops but Linux window identity needs (R13).
+EFRAME_LINUX_FEATURES = ("wayland", "x11")
 
 # Ratchets: these technical-debt ceilings may only shrink, never grow.
 MAX_REGULAR_COMMENTS = 1430
@@ -350,6 +354,8 @@ def check_r5_data_hygiene() -> list[Violation]:
             cwd=ROOT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode == 0:
@@ -576,7 +582,92 @@ def check_r12_canonical_group_id_boundary() -> list[Violation]:
                     )
                 )
     return violations
+def check_r13_eframe_linux_window_features(manifest: pathlib.Path = ROOT / "Cargo.toml") -> list[Violation]:
+    """Keep egui-winit's Linux window attributes compiled in.
 
+    winit still gets its Wayland/X11 backends through glutin-winit, so the app starts either way. But egui-winit
+    only applies `ViewportBuilder::with_app_id` (Wayland `xdg_toplevel.set_app_id`) and the X11 window type behind
+    its own `wayland` / `x11` features, which `eframe` forwards and `default-features = false` turns off.
+
+    The manifest is read through `cargo metadata`, Cargo's own parser, so every TOML spelling Cargo accepts
+    (quoted keys, either string quote, inline or `[dependencies.eframe]` tables, renames) is judged the same way.
+    """
+    rule = "R13:eframe-linux-window-features"
+    fix = (
+        'FIX ROOT CAUSE: Keep "wayland" and "x11" in the `eframe` features in Cargo.toml (or drop '
+        "`default-features = false`). Without them the Wayland app_id is never sent, so GNOME/KDE docks cannot "
+        "match the window to hieu.hz.desktop and show a second, unpinned icon."
+    )
+    location = manifest.relative_to(ROOT).as_posix() if manifest.is_relative_to(ROOT) else str(manifest)
+    try:
+        res = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path", str(manifest)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError:
+        return [
+            Violation(
+                rule=rule,
+                location=location,
+                snippet="`cargo` was not found on PATH",
+                fix_hint="FIX ROOT CAUSE: Install the Rust toolchain (or put `cargo` on PATH) before running this "
+                "checker; R13 reads the manifest through `cargo metadata`.",
+            )
+        ]
+    if res.returncode != 0:
+        lines = res.stderr.strip().splitlines()
+        return [
+            Violation(
+                rule=rule,
+                location=location,
+                snippet=lines[-1] if lines else f"cargo metadata exited with {res.returncode}",
+                fix_hint="FIX ROOT CAUSE: Make `cargo metadata --no-deps --offline` succeed on this manifest; "
+                "R13 cannot verify the `eframe` features otherwise.",
+            )
+        ]
+
+    manifest_path = manifest.resolve()
+    packages = [
+        pkg for pkg in json.loads(res.stdout)["packages"] if pathlib.Path(pkg["manifest_path"]).resolve() == manifest_path
+    ]
+    declarations = [
+        dep
+        for pkg in packages
+        for dep in pkg["dependencies"]
+        if dep["name"] == "eframe" and dep["kind"] is None
+    ]
+    if not declarations:
+        return [
+            Violation(
+                rule=rule,
+                location=location,
+                snippet="no `eframe` dependency found",
+                fix_hint="FIX ROOT CAUSE: R13 guards the `eframe` dependency of this package; update R13 together "
+                "with any change that drops or renames that dependency.",
+            )
+        ]
+
+    violations: list[Violation] = []
+    for dep in declarations:
+        if dep["uses_default_features"]:
+            continue
+        missing = [name for name in EFRAME_LINUX_FEATURES if name not in dep["features"]]
+        if not missing:
+            continue
+        table = f"target.'{dep['target']}'.dependencies" if dep["target"] else "dependencies"
+        violations.append(
+            Violation(
+                rule=rule,
+                location=f"{location} [{table}] {dep['rename'] or 'eframe'} (missing {', '.join(missing)})",
+                snippet=f"default-features = false, features = {dep['features']}",
+                fix_hint=fix,
+            )
+        )
+    return violations
 
 def main() -> int:
     checks = [
@@ -594,6 +685,7 @@ def main() -> int:
         ("R9 Single source of truth for Zalo hosts (endpoints.rs)", check_r9_hardcoded_zalo_hosts),
         ("R10 Lint suppression ratchet (allow attributes)", check_r10_lint_suppressions),
         ("R12 Canonical group ID boundary (group_wire_id)", check_r12_canonical_group_id_boundary),
+        ("R13 eframe keeps Linux window features (wayland, x11)", check_r13_eframe_linux_window_features),
     ]
 
     all_violations: list[Violation] = []

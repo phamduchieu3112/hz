@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use zalo_rust::gui::{
     clamp_progress_fraction, clickable_row_with_bg, hd_cache_key, image_viewer_fetch_exhausted,
-    run_bounded_pipe_command, toast_has_leading_icon,
+    image_viewer_wheel_zoom, load_app_icon, load_app_icon_with_badge, run_bounded_pipe_command,
+    toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 
 #[test]
@@ -225,5 +226,84 @@ fn sanitize_message_markers_keeps_line_breaks_and_rewrites_markers() {
     assert_eq!(
         zalo_rust::gui::sanitize_message_markers(raw),
         "Hình ảnh\nxem Nhãn dán nhé\nNhãn dán\tTập tin"
+    );
+}
+
+#[test]
+fn image_viewer_wheel_zooms_one_quarter_step_per_notch() {
+    let notch = 40.0;
+    assert_eq!(IMAGE_VIEWER_WHEEL_ZOOM_STEP, 0.25);
+
+    // One notch in, one notch out.
+    let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, notch, notch);
+    assert_eq!((zoom, accum), (1.25, 0.0));
+    let (zoom, _) = image_viewer_wheel_zoom(zoom, accum, -notch, notch);
+    assert_eq!(zoom, 1.0);
+
+    // Frames without wheel input leave the zoom alone.
+    assert_eq!(image_viewer_wheel_zoom(1.5, 0.0, 0.0, notch), (1.5, 0.0));
+
+    // Trackpad deltas add up until they make a whole notch.
+    let (zoom, accum) = image_viewer_wheel_zoom(1.0, 0.0, 15.0, notch);
+    assert_eq!(zoom, 1.0);
+    let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+    assert_eq!(zoom, 1.0);
+    let (zoom, accum) = image_viewer_wheel_zoom(zoom, accum, 15.0, notch);
+    assert_eq!(zoom, 1.25);
+    assert!((accum - 0.125).abs() < 1e-6);
+
+    // Zoom stays within 25%..800% and resets residual accumulator at the bounds.
+    assert_eq!(
+        image_viewer_wheel_zoom(0.25, -0.3, -notch, notch),
+        (0.25, 0.0)
+    );
+    assert_eq!(
+        image_viewer_wheel_zoom(8.0, 0.3, notch * 3.0, notch),
+        (8.0, 0.0)
+    );
+}
+
+#[test]
+fn app_icon_and_unread_badge_render_from_gia_lo_png() {
+    let icon = load_app_icon().expect("PNG app icon must decode cleanly");
+    assert_eq!(icon.width, 256);
+    assert_eq!(icon.height, 256);
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+
+    let px_at = |rgba: &[u8], w: u32, x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    assert!(
+        icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 255),
+        "expected opaque artwork pixels in Gia Lô app icon"
+    );
+
+    // Unread badge version must render at 64x64 with opaque red badge pixels in top-right quadrant.
+    let badged = load_app_icon_with_badge(5).expect("icon with unread badge must render");
+    let capped_a = load_app_icon_with_badge(100).expect("capped badge 100");
+    let capped_b = load_app_icon_with_badge(101).expect("capped badge 101");
+    assert_eq!(badged.width, 64);
+    assert_eq!(badged.height, 64);
+    assert_eq!(badged.rgba.len(), 64 * 64 * 4);
+    assert_eq!(capped_a.rgba, capped_b.rgba);
+    let has_red_badge = (0..32_u32).any(|y| {
+        (32..64_u32).any(|x| {
+            let [r, g, b, a] = px_at(&badged.rgba, badged.width, x, y);
+            a == 255 && r > 200 && g < 80 && b < 80
+        })
+    });
+    assert!(
+        has_red_badge,
+        "expected red unread badge in top-right quadrant"
+    );
+
+    let png_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/assets/app_icon.png");
+    let png_meta =
+        std::fs::metadata(&png_path).expect("src/assets/app_icon.png must remain on disk");
+    assert!(
+        png_meta.len() > 0,
+        "src/assets/app_icon.png must remain non-empty"
     );
 }

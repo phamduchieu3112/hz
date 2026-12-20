@@ -1,5 +1,78 @@
 use super::*;
 
+/// Options for [`render_chat_stream_frame`].
+pub struct ChatStreamFrameOpts<'a> {
+    pub central_rect: Rect,
+    pub thread_id: &'a str,
+    pub msg_area_height: f32,
+    pub force_snap: bool,
+    pub jump_active: bool,
+}
+
+/// Render the clamped chat-stream host (`chat_scroll_host` -> `ScrollArea::vertical()` ->
+/// `Frame` -> `stream_content_w`), isolating any centered banners so no child can shift
+/// subsequent message rows leftward. Used by GUI and `tests/oa_ui_regressions.rs`.
+pub fn render_chat_stream_frame(
+    ui: &mut eframe::egui::Ui,
+    opts: ChatStreamFrameOpts<'_>,
+    render_banners: impl FnOnce(&mut eframe::egui::Ui, f32),
+    render_rows: impl FnOnce(&mut eframe::egui::Ui),
+) -> (Rect, f32, eframe::egui::scroll_area::ScrollAreaOutput<f32>) {
+    let chat_host_w = opts.central_rect.width().max(1.0);
+    let (chat_host_rect, _) =
+        ui.allocate_exact_size(Vec2::new(chat_host_w, opts.msg_area_height), Sense::hover());
+    let mut chat_host_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("chat_scroll_host", opts.thread_id))
+            .max_rect(chat_host_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    chat_host_ui.set_clip_rect(chat_host_rect.intersect(opts.central_rect));
+    let mut stream_min_x = f32::NAN;
+    let chat_scroll_out = egui::ScrollArea::vertical()
+        .id_salt(("chat_scroll", opts.thread_id))
+        .max_width(chat_host_w)
+        .max_height(opts.msg_area_height)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .animated(!opts.force_snap)
+        .stick_to_bottom(!opts.jump_active)
+        .show(&mut chat_host_ui, |ui| {
+            let stream_inner_w = ui.available_width();
+            let stream_content_w = (stream_inner_w - 36.0).max(0.0);
+            let frame_out = egui::Frame::none()
+                .inner_margin(Margin::symmetric(18.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(stream_content_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    render_banners(ui, stream_content_w);
+                    render_rows(ui);
+                    ui.min_rect().min.x
+                });
+            stream_min_x = frame_out.inner;
+            stream_min_x
+        });
+    (chat_host_rect, stream_min_x, chat_scroll_out)
+}
+
+/// Allocate a horizontally-clamped, vertically-centered banner inside the chat stream
+/// so wide buttons/labels cannot push parent `cursor.min.x` leftward and clip bubbles.
+pub fn render_clamped_centered_banner(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(max_width, 0.0),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.set_max_width(max_width);
+            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+            add_contents(ui);
+        },
+    );
+}
+
 /// Computes the vertical height reserved for the central chat message ScrollArea
 /// so the composer toolbar and optional sticker picker remain visible on compact windows (e.g. 480x360).
 pub fn compute_chat_stream_height(avail_h: f32, reserved_bottom_h: f32) -> f32 {
@@ -376,6 +449,7 @@ impl ZaloGuiApp {
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         self.load_selected_local_history();
+        let lang = self.ui_lang();
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -525,7 +599,7 @@ impl ZaloGuiApp {
                     }
                     if nav1_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Tin nhắn")
+                        .on_hover_text(lang.nav_messages())
                         .clicked()
                     {
                         self.feed_modal_open = false;
@@ -573,7 +647,7 @@ impl ZaloGuiApp {
                     );
                     if nav2_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("Danh bạ ({direct_cnt} bạn bè · {group_cnt} nhóm)"))
+                        .on_hover_text(lang.nav_contacts_tooltip(direct_cnt, group_cnt))
                         .clicked()
                     {
                         self.feed_modal_open = false;
@@ -615,7 +689,7 @@ impl ZaloGuiApp {
                     );
                     if nav3_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Cloud của tôi")
+                        .on_hover_text(lang.nav_cloud())
                         .clicked()
                     {
                         self.feed_modal_open = false;
@@ -673,7 +747,7 @@ impl ZaloGuiApp {
                     );
                     if nav4_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Tường nhà / Nhật ký bạn bè")
+                        .on_hover_text(lang.nav_feed())
                         .clicked()
                     {
                         self.contacts_view_open = false;
@@ -835,18 +909,12 @@ impl ZaloGuiApp {
                             pal.accent_online,
                         );
                     }
-                    let set_tip = if let Some(ref u) = self.update_info {
-                        if u.has_update {
-                            format!(
-                                "Cài đặt Zalo (🚀 Có bản cập nhật mới v{})",
-                                u.latest_version
-                            )
-                        } else {
-                            format!("Cài đặt Zalo (v{})", env!("CARGO_PKG_VERSION"))
-                        }
-                    } else {
-                        format!("Cài đặt Zalo (v{})", env!("CARGO_PKG_VERSION"))
-                    };
+                    let update_ver = self
+                        .update_info
+                        .as_ref()
+                        .filter(|u| u.has_update)
+                        .map(|u| u.latest_version.as_str());
+                    let set_tip = lang.nav_settings_tooltip(env!("CARGO_PKG_VERSION"), update_ver);
                     if set_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(set_tip)
@@ -1002,7 +1070,10 @@ impl ZaloGuiApp {
                                 );
                                 if srch_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Tìm kiếm hội thoại & Tra cứu SĐT")
+                                    .on_hover_text(lang.pick(
+                                        "Tìm kiếm hội thoại & Tra cứu SĐT",
+                                        "Search chats & phone lookup",
+                                    ))
                                     .clicked()
                                 {
                                     self.phone_modal_open = true;
@@ -1051,12 +1122,10 @@ impl ZaloGuiApp {
                                             .id(Id::new("sidebar_search_input"))
                                             .frame(false)
                                             .clip_text(true)
-                                            .hint_text("Tìm kiếm")
+                                            .hint_text(lang.search_conversations_hint())
                                             .desired_width(edit_rect.width()),
                                     )
-                                    .on_hover_text(
-                                        "Tìm hội thoại, SĐT hoặc tin nhắn (hỗ trợ bộ lọc: from: in: has:link|file|image|voice is:starred|pinned #tag \"cụm từ\")",
-                                    );
+                                    .on_hover_text(lang.search_conversations_tooltip());
                                 let search_active = s_resp.has_focus() || has_q;
                                 ui.painter().rect_stroke(
                                     sbox_rect,
@@ -1326,7 +1395,7 @@ impl ZaloGuiApp {
                                                 ) && !self.is_thread_archived(&t.id, t.is_group)))
                                     })
                                     .count();
-                                let group_tab_label = "Nhóm".to_string();
+                                let group_tab_label = lang.filter_groups().to_string();
                                 let other_unread_cnt = if split_enabled {
                                     crate::chat::count_other_inbox_unread(
                                         &self.threads,
@@ -1348,24 +1417,40 @@ impl ZaloGuiApp {
                                 let tab_defs: Vec<(ThreadFilter, String, usize)> = if split_enabled
                                 {
                                     vec![
-                                        (ThreadFilter::All, "Ưu tiên".to_string(), 0),
-                                        (ThreadFilter::Other, "Khác".to_string(), other_unread_cnt),
-                                        (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
+                                        (
+                                            ThreadFilter::All,
+                                            lang.filter_priority().to_string(),
+                                            0,
+                                        ),
+                                        (
+                                            ThreadFilter::Other,
+                                            lang.filter_other().to_string(),
+                                            other_unread_cnt,
+                                        ),
+                                        (
+                                            ThreadFilter::Direct,
+                                            lang.filter_direct().to_string(),
+                                            0,
+                                        ),
                                         (ThreadFilter::Groups, group_tab_label, 0),
                                         (
                                             ThreadFilter::Strangers,
-                                            "Người lạ".to_string(),
+                                            lang.filter_strangers().to_string(),
                                             stranger_box.unread_total,
                                         ),
                                     ]
                                 } else {
                                     vec![
-                                        (ThreadFilter::All, "Tất cả".to_string(), 0),
-                                        (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
+                                        (ThreadFilter::All, lang.filter_all().to_string(), 0),
+                                        (
+                                            ThreadFilter::Direct,
+                                            lang.filter_direct().to_string(),
+                                            0,
+                                        ),
                                         (ThreadFilter::Groups, group_tab_label, 0),
                                         (
                                             ThreadFilter::Strangers,
-                                            "Người lạ".to_string(),
+                                            lang.filter_strangers().to_string(),
                                             stranger_box.unread_total,
                                         ),
                                     ]
@@ -1608,7 +1693,11 @@ impl ZaloGuiApp {
                                             let all_active =
                                                 self.settings.active_chat_folder.is_empty();
                                             if Self::folder_tab_chip(
-                                                ui, pal, "Tất cả", 0, all_active,
+                                                ui,
+                                                pal,
+                                                lang.filter_all(),
+                                                0,
+                                                all_active,
                                             ) && !all_active
                                             {
                                                 next_active = Some(String::new());
@@ -1627,7 +1716,10 @@ impl ZaloGuiApp {
                                             // Nút mở quản lý folders.
                                             if ui
                                                 .small_button("⚙")
-                                                .on_hover_text("Quản lý Chat Folders")
+                                                .on_hover_text(lang.pick(
+                                                    "Quản lý Chat Folders",
+                                                    "Manage Chat Folders",
+                                                ))
                                                 .clicked()
                                             {
                                                 self.folder_modal_open = true;
@@ -3021,23 +3113,7 @@ impl ZaloGuiApp {
                                 });
                             }
                         }
-                        if !self.settings.block_seen {
-                            let last_mid = self
-                                .threads
-                                .get(resolved_idx)
-                                .and_then(|t| t.messages.last())
-                                .map(|m| m.id.clone())
-                                .unwrap_or_default();
-                            if !last_mid.is_empty() {
-                                if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::SendSeen {
-                                        thread_id: tid.clone(),
-                                        is_group,
-                                        last_msg_id: last_mid,
-                                    });
-                                }
-                            }
-                        }
+                        self.maybe_send_seen_receipt(resolved_idx);
                         let current_len = self
                             .threads
                             .get(resolved_idx)
@@ -3475,7 +3551,11 @@ impl ZaloGuiApp {
                                 };
                                 let lower = display_name.to_ascii_lowercase();
                                 let (badge, bcol, kind_lbl): (&'static str, Color32, &str) =
-                                    if lower.ends_with(".doc") || lower.ends_with(".docx") {
+                                    if m.kind == crate::message_model::MessageKind::Voice
+                                        || m.link_src.as_deref() == Some("Thoại Zalo")
+                                    {
+                                        (lucide::MIC, pal.primary, "Thoại")
+                                    } else if lower.ends_with(".doc") || lower.ends_with(".docx") {
                                         ("W", Color32::from_rgb(37, 99, 235), "Word")
                                     } else if lower.ends_with(".xls")
                                         || lower.ends_with(".xlsx")
@@ -7754,23 +7834,27 @@ impl ZaloGuiApp {
                         .stick_to_bottom(jump_index.is_none())
                         .show(&mut chat_host_ui, |ui| {
                             let stream_inner_w = ui.available_width();
+                            let stream_content_w = (stream_inner_w - 36.0).max(0.0);
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
-                                    ui.set_max_width((stream_inner_w - 36.0).max(80.0));
+                                    ui.set_max_width(stream_content_w);
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     if let Some(thread) =
                                         self.threads.get(self.selected_thread_index)
                                     {
                                         if thread.messages.is_empty() {
-                                            ui.vertical_centered(|ui| {
+                                            render_clamped_centered_banner(ui, stream_content_w, |ui| {
                                                 ui.add_space(60.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Chưa có tin nhắn trong cuộc trò chuyện này.",
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Chưa có tin nhắn trong cuộc trò chuyện này.",
+                                                        )
+                                                        .size(14.0)
+                                                        .color(pal.text_muted),
                                                     )
-                                                    .size(14.0)
-                                                    .color(pal.text_muted),
+                                                    .wrap(),
                                                 );
                                             });
                                         } else {
@@ -7781,17 +7865,20 @@ impl ZaloGuiApp {
                                                 let reached_start = self.history_reached_start.contains(&thread_id);
 
                                                 if reached_start && !has_more_in_memory {
-                                                    ui.vertical_centered(|ui| {
+                                                    render_clamped_centered_banner(ui, stream_content_w, |ui| {
                                                         ui.add_space(8.0);
-                                                        ui.label(
-                                                            RichText::new("— Đây là tin nhắn đầu tiên của cuộc trò chuyện —")
-                                                                .size(11.5)
-                                                                .color(pal.text_muted),
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("— Đây là tin nhắn đầu tiên của cuộc trò chuyện —")
+                                                                    .size(11.5)
+                                                                    .color(pal.text_muted),
+                                                            )
+                                                            .wrap(),
                                                         );
                                                         ui.add_space(8.0);
                                                     });
                                                 } else {
-                                                    ui.vertical_centered(|ui| {
+                                                    render_clamped_centered_banner(ui, stream_content_w, |ui| {
                                                         let hist_btn = egui::Button::new(
                                                             RichText::new(format!(
                                                                 "{} Tải thêm tin nhắn cũ",
@@ -7871,15 +7958,19 @@ impl ZaloGuiApp {
                                                     visible_indices[skip..].to_vec()
                                                 };
                                             if visible_indices.is_empty() && !in_chat_q.is_empty() {
-                                                ui.vertical_centered(|ui| {
+                                                let empty_q = format!(
+                                                    "Không tìm thấy tin nhắn nào khớp từ khóa \"{}\".",
+                                                    self.in_chat_search_query.trim()
+                                                );
+                                                render_clamped_centered_banner(ui, stream_content_w, |ui| {
                                                     ui.add_space(56.0);
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "Không tìm thấy tin nhắn nào khớp từ khóa \"{}\".",
-                                                            self.in_chat_search_query.trim()
-                                                        ))
-                                                        .size(13.5)
-                                                        .color(pal.text_muted),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&empty_q)
+                                                                .size(13.5)
+                                                                .color(pal.text_muted),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 });
                                             }
@@ -7972,6 +8063,21 @@ impl ZaloGuiApp {
                                                 } else {
                                                     Vec::new()
                                                 };
+                                                // A quote can point at any photo of an album row, not only
+                                                // its first; the row is the jump target and must show it.
+                                                let row_holds_jump = jump_index.is_some_and(|j| {
+                                                    visible_indices[pos..pos + run_len].contains(&j)
+                                                });
+                                                let album_jump = row_holds_jump && jump_scroll_pending && run_len >= 2;
+                                                if album_jump {
+                                                    if let Some(target) = jump_index.map(|j| &thread.messages[j]) {
+                                                        crate::gui::messages::prepare_album_jump(
+                                                            ui.ctx(),
+                                                            &album,
+                                                            &target.id,
+                                                        );
+                                                    }
+                                                }
                                                 let msg = &thread.messages[idx];
                                                 let prev_msg = pos
                                                     .checked_sub(1)
@@ -8060,6 +8166,36 @@ impl ZaloGuiApp {
                                                         loading: &mut self.loading_maps,
                                                         failed: &mut self.failed_maps,
                                                     };
+                                                    let voice_playback_view =
+                                                        crate::gui::messages::VoicePlaybackView {
+                                                            active_msg_id: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .map(crate::audio::VoicePlaybackHandle::msg_id),
+                                                            loading_msg_id: self
+                                                                .voice_loading_msg_id
+                                                                .as_deref(),
+                                                            is_paused: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .is_some_and(crate::audio::VoicePlaybackHandle::is_paused),
+                                                            progress: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .map_or(0.0, crate::audio::VoicePlaybackHandle::progress),
+                                                            position_secs: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .map_or(0, crate::audio::VoicePlaybackHandle::position_secs),
+                                                            duration_secs: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .map_or(0, crate::audio::VoicePlaybackHandle::duration_secs),
+                                                            speed_x100: self
+                                                                .voice_player
+                                                                .as_ref()
+                                                                .map_or(100, crate::audio::VoicePlaybackHandle::speed_x100),
+                                                        };
                                                     if let Some(action) = render_chat_bubble(
                                                         ui,
                                                         super::messages::ChatBubble {
@@ -8097,6 +8233,7 @@ impl ZaloGuiApp {
                                                                 enabled: self.settings.render_markdown,
                                                                 zalo_bold: self.settings.zalo_single_star_bold,
                                                             },
+                                                            voice_playback: Some(&voice_playback_view),
                                                         },
                                                     ) {
                                                         pending_action = Some((idx, action));
@@ -8119,10 +8256,17 @@ impl ZaloGuiApp {
                                                     };
                                                     ui.add_space(space);
                                                 });
-                                                if jump_index == Some(idx) {
+                                                if row_holds_jump {
+                                                    // Highlight the whole album, but scroll to the quoted photo:
+                                                    // an expanded album can be taller than the view.
+                                                    let scroll_rect = album_jump
+                                                        .then(|| crate::gui::messages::take_album_jump_tile(ui.ctx()))
+                                                        .flatten()
+                                                        .unwrap_or(row.response.rect);
                                                     render_quote_target(
                                                         ui,
                                                         row.response.rect,
+                                                        scroll_rect,
                                                         jump_scroll_pending,
                                                         pal.primary,
                                                     );
@@ -8589,6 +8733,17 @@ impl ZaloGuiApp {
                                 } => {
                                     self.open_image_print_modal(url, fallback_url, title);
                                 }
+                                BubbleAction::SaveAlbum { album_key, items } => {
+                                    let chat_name = self
+                                        .threads
+                                        .get(self.selected_thread_index)
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_default();
+                                    self.save_album(album_key, chat_name, items);
+                                }
+                                BubbleAction::CopyImage { url } => {
+                                    self.copy_image_to_clipboard(url);
+                                }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
                                     self.loading_stickers.remove(&key);
@@ -8634,14 +8789,50 @@ impl ZaloGuiApp {
                                         self.doc_viewer = Some((msg_id, file_name, text));
                                     }
                                 }
-                                BubbleAction::PlayVoice { url, file_name, msg_id } => {
-                                    self.show_toast(format!(
-                                        "⏳ Đang tải thoại \"{file_name}\"…"
-                                    ));
-                                    let download_dir = self.settings.download_dir.clone();
-                                    std::thread::spawn(move || {
-                                        play_voice_attachment(&url, &file_name, &msg_id, &download_dir);
-                                    });
+                                BubbleAction::PlayVoice {
+                                    url,
+                                    file_name,
+                                    msg_id,
+                                } => {
+                                    if let Some(player) = self.voice_player.as_ref().filter(|p| {
+                                        p.msg_id() == msg_id && !p.is_finished()
+                                    }) {
+                                        player.toggle_pause();
+                                    } else if url.trim().is_empty() {
+                                        self.show_toast(
+                                            "Tin nhắn thoại chưa có tệp âm thanh để phát",
+                                        );
+                                    } else {
+                                        if let Some(prev) = self.voice_player.take() {
+                                            prev.stop();
+                                        }
+                                        self.voice_loading_msg_id = Some(msg_id.clone());
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::PlayVoice {
+                                                url,
+                                                file_name,
+                                                msg_id,
+                                            });
+                                        }
+                                    }
+                                }
+                                BubbleAction::SeekVoice { msg_id, fraction } => {
+                                    if let Some(player) = self
+                                        .voice_player
+                                        .as_ref()
+                                        .filter(|p| p.msg_id() == msg_id)
+                                    {
+                                        player.seek_fraction(fraction);
+                                    }
+                                }
+                                BubbleAction::CycleVoiceSpeed { msg_id } => {
+                                    if let Some(player) = self
+                                        .voice_player
+                                        .as_ref()
+                                        .filter(|p| p.msg_id() == msg_id)
+                                    {
+                                        player.cycle_speed();
+                                    }
                                 }
                                 BubbleAction::Translate => {
                                     // Đã dịch rồi → ẩn bản dịch.
@@ -8905,78 +9096,155 @@ impl ZaloGuiApp {
                     if self.voice_recorder.is_some() {
                         let mut voice_cancel = false;
                         let mut voice_send = false;
-                        let elapsed_s = self
+                        let (elapsed_s, rec_levels, rec_err) = self
                             .voice_recorder
                             .as_ref()
-                            .map(|r| r.elapsed().as_secs())
-                            .unwrap_or(0);
-                        let level = crate::media::mic_level_permille();
-                        egui::Frame::none()
-                            .fill(pal.danger.linear_multiply(0.1))
-                            .inner_margin(Margin::symmetric(14.0, 6.0))
-                            .rounding(Rounding::same(8.0))
-                            .stroke(Stroke::new(1.0_f32, pal.danger.linear_multiply(0.4)))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("🔴")
-                                            .size(14.0),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Đang thu {:02}:{:02}",
-                                            elapsed_s / 60,
-                                            elapsed_s % 60
-                                        ))
-                                        .size(12.5)
-                                        .color(pal.text_primary)
-                                        .strong(),
-                                    );
-                                    // Meter đơn giản theo mic level (0..1000 permille).
-                                    let bars = (level / 125).min(8) as usize;
-                                    let meter: String = (0..8)
-                                        .map(|i| if i < bars { '▮' } else { '▯' })
-                                        .collect();
-                                    ui.label(
-                                        RichText::new(meter)
-                                            .size(12.0)
-                                            .color(pal.danger),
-                                    );
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .button("Gửi thoại")
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                voice_send = true;
-                                            }
-                                            if ui
-                                                .small_button(lucide::X)
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Hủy ghi âm")
-                                                .clicked()
-                                            {
-                                                voice_cancel = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        if voice_cancel {
+                            .map(|r| (r.elapsed().as_secs(), r.recent_levels(), r.take_error()))
+                            .unwrap_or_default();
+                        if let Some(err) = rec_err {
                             if let Some(rec) = self.voice_recorder.take() {
                                 rec.cancel();
                             }
-                            self.show_toast("Đã hủy ghi âm");
+                            self.show_toast(err);
+                        } else {
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                voice_cancel = true;
+                            }
+                            let level = crate::media::mic_level_permille();
+                            let t_now = ui.input(|i| i.time) as f32;
+                            egui::Frame::none()
+                                .fill(pal.bg_elevated)
+                                .inner_margin(Margin::symmetric(12.0, 7.0))
+                                .rounding(Rounding::same(10.0))
+                                .stroke(Stroke::new(1.0_f32, pal.danger.linear_multiply(0.45)))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) =
+                                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        let pulse = 0.5 + 0.5 * (t_now * 4.5).sin();
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            6.5 + pulse * 1.5,
+                                            pal.danger.linear_multiply(0.25),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            4.2,
+                                            pal.danger,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Đang thu")
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:02}:{:02}",
+                                                elapsed_s / 60,
+                                                elapsed_s % 60
+                                            ))
+                                            .size(13.0)
+                                            .color(pal.text_primary)
+                                            .strong(),
+                                        );
+                                        ui.add_space(6.0);
+                                        let bar_count = 24usize;
+                                        let wave_w = (ui.available_width() - 126.0)
+                                            .clamp(72.0, 144.0);
+                                        let (wave_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(wave_w, 20.0),
+                                            Sense::hover(),
+                                        );
+                                        let step = wave_w / bar_count as f32;
+                                        let fallback_amp = (level as f32 / 1000.0).clamp(0.08, 1.0);
+                                        let start_offset = bar_count.saturating_sub(rec_levels.len());
+                                        for i in 0..bar_count {
+                                            let amp = if i < start_offset {
+                                                0.08
+                                            } else {
+                                                rec_levels
+                                                    .get(i - start_offset)
+                                                    .copied()
+                                                    .unwrap_or(fallback_amp)
+                                            };
+                                            let bh = (16.0 * amp).clamp(3.0, 16.0);
+                                            let bx = wave_rect.left() + (i as f32 + 0.5) * step;
+                                            let col = if amp > 0.14 {
+                                                pal.danger
+                                            } else {
+                                                pal.danger.linear_multiply(0.38)
+                                            };
+                                            ui.painter().rect_filled(
+                                                Rect::from_center_size(
+                                                    Pos2::new(bx, wave_rect.center().y),
+                                                    Vec2::new((step * 0.55).clamp(2.0, 3.2), bh),
+                                                ),
+                                                Rounding::same(1.5),
+                                                col,
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(format!(
+                                                                "{} Gửi",
+                                                                lucide::SEND
+                                                            ))
+                                                            .size(12.2)
+                                                            .color(pal.primary_fg)
+                                                            .strong(),
+                                                        )
+                                                        .fill(pal.primary)
+                                                        .stroke(Stroke::NONE)
+                                                        .rounding(Rounding::same(7.0))
+                                                        .min_size(Vec2::new(66.0, 26.0)),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Dừng ghi âm và gửi tin nhắn thoại")
+                                                    .clicked()
+                                                {
+                                                    voice_send = true;
+                                                }
+                                                ui.add_space(4.0);
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(lucide::X)
+                                                                .size(12.5)
+                                                                .color(pal.text_secondary),
+                                                        )
+                                                        .fill(pal.bg_hover)
+                                                        .stroke(Stroke::NONE)
+                                                        .rounding(Rounding::same(13.0))
+                                                        .min_size(Vec2::splat(26.0)),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Hủy ghi âm (Esc)")
+                                                    .clicked()
+                                                {
+                                                    voice_cancel = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            if voice_cancel {
+                                if let Some(rec) = self.voice_recorder.take() {
+                                    rec.cancel();
+                                }
+                                self.show_toast("Đã hủy ghi âm");
+                            }
+                            if voice_send {
+                                self.finish_voice_recording(&thread_id, is_group);
+                            }
+                            ui.ctx().request_repaint_after(
+                                std::time::Duration::from_millis(50),
+                            );
                         }
-                        if voice_send {
-                            self.finish_voice_recording(&thread_id, is_group);
-                        }
-                        // Repaint liên tục để timer/meter chạy mượt khi đang thu.
-                        ui.ctx().request_repaint_after(
-                            std::time::Duration::from_millis(200),
-                        );
                     }
                     // 3b-2. Live Typing Indicator Banner
                     if self.settings.show_typing_indicator {
@@ -9769,17 +10037,13 @@ impl ZaloGuiApp {
                                             } else {
                                                 18.0 + (vis_lines as f32 * 20.0)
                                             };
-                                            let hint_str = if is_group {
-                                                format!(
-                                                    "Nhắn tin tới {} (gõ @ để nhắc tên)…",
-                                                    truncate_chars(&thread_name, 22)
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Nhắn tin tới {}…",
-                                                    truncate_chars(&thread_name, 28)
-                                                )
-                                            };
+                                            let hint_str = lang.composer_placeholder(
+                                                &truncate_chars(
+                                                    &thread_name,
+                                                    if is_group { 22 } else { 28 },
+                                                ),
+                                                is_group,
+                                            );
                                             let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
                                             let resp = ui.scope(|ui| {
                                                 if hide_vi_preedit_sel {
@@ -9921,7 +10185,7 @@ impl ZaloGuiApp {
                                                                 send_rect.center().y,
                                                             ),
                                                             egui::Align2::LEFT_CENTER,
-                                                            "Gửi",
+                                                            lang.composer_send(),
                                                             FontId::proportional(13.0),
                                                             send_fg,
                                                         );
@@ -11236,106 +11500,23 @@ impl ZaloGuiApp {
 }
 
 /// Highlight the exact resolved row and optionally center it in the message viewport.
-fn render_quote_target(ui: &egui::Ui, rect: egui::Rect, scroll_pending: bool, color: Color32) {
+fn render_quote_target(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scroll_rect: egui::Rect,
+    scroll_pending: bool,
+    color: Color32,
+) {
     ui.painter().rect_stroke(
         rect.expand(2.0),
         Rounding::same(8.0),
         Stroke::new(2.0_f32, color),
     );
     if scroll_pending {
-        ui.scroll_to_rect(rect, Some(Align::Center));
+        ui.scroll_to_rect(scroll_rect, Some(Align::Center));
     }
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
-}
-
-/// Download a voice/audio attachment to the OS temp dir and open it with the default
-/// player. Runs on a plain thread (called from the `PlayVoice` dispatch): never blocks
-/// the UI, never panics on network/OS errors — worst case the file is cached for "Lưu về máy".
-fn play_voice_attachment(url: &str, file_name: &str, msg_id: &str, download_dir: &str) {
-    let clean = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
-    let bytes = std::thread::scope(|s| {
-        s.spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|rt| {
-                    rt.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .timeout(std::time::Duration::from_secs(25))
-                            .build()
-                            .ok()?;
-                        let resp = client.get(url).send().await.ok()?;
-                        if !resp.status().is_success() {
-                            return None;
-                        }
-                        resp.bytes().await.ok().map(|b| b.to_vec())
-                    })
-                })
-        })
-        .join()
-        .ok()
-        .flatten()
-    });
-    let Some(bytes) = bytes else { return };
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
-        return;
-    }
-    let _ = download_dir;
-    let uin = crate::account_manager::active_uin();
-    let mut path = crate::storage_manager::ensure_media_category_dir(
-        &uin,
-        crate::storage_manager::MediaCategory::Voices,
-    );
-    let safe_name = if clean.is_empty() {
-        format!("voice_{msg_id}.m4a")
-    } else {
-        format!("voice_{msg_id}_{clean}")
-    };
-    path.push(safe_name);
-    if std::fs::write(&path, &bytes).is_err() {
-        return;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Không dùng `cmd /C start`: cmd diễn giải `&` trong tên file thành
-        // toán tử shell (`a&calc&b.mp3` → chạy `calc`). ShellExecuteW mở file
-        // trực tiếp, coi path là target chứ không parse shell syntax.
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let path_s = path.display().to_string();
-        let mut file: Vec<u16> = path_s.encode_utf16().collect();
-        file.push(0);
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5, // SW_SHOW
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&path).spawn();
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -11536,7 +11717,7 @@ impl ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
-    /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
+    /// Begin voice recording when mic button is clicked; show toast on device/permission error.
     pub(super) fn toggle_voice_recording(&mut self) {
         if self.voice_recorder.is_some() {
             return;
@@ -11544,7 +11725,7 @@ impl ZaloGuiApp {
         match crate::audio::VoiceRecorder::start() {
             Ok(rec) => {
                 self.voice_recorder = Some(rec);
-                self.show_toast("🔴 Đang thu — bấm Gửi thoại để gửi, X để hủy");
+                self.show_toast("Đang thu âm — bấm Gửi hoặc nhấn Esc để hủy");
             }
             Err(e) => {
                 self.show_toast(format!("Không thu được: {e}"));
@@ -11552,36 +11733,30 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
+    /// Stop capture immediately on UI thread and offload AAC/MP3 encoding + upload to worker.
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };
-        match rec.stop_and_encode() {
-            Ok(record) => {
-                self.show_toast(format!("⏳ Đang gửi thoại ({}s)…", record.duration_secs));
-                match WORKER_TX.get() {
-                    Some(tx) => {
-                        // Gửi thất bại (kênh đóng) → dọn ngay, không để file mồ côi.
-                        if tx
-                            .send(WorkerCmd::SendVoice {
-                                to_id: thread_id.to_string(),
-                                is_group,
-                                voice_path: record.path.clone(),
-                                voice_dir: record.dir.clone(),
-                                mime: record.mime.clone(),
-                                duration_secs: record.duration_secs,
-                            })
-                            .is_err()
-                        {
-                            record.cleanup();
-                            self.show_toast("Không gửi được thoại: kênh worker đã đóng");
-                        }
+        match rec.stop_for_encoding() {
+            Ok((samples, duration_secs)) => {
+                let mm = duration_secs / 60;
+                let ss = duration_secs % 60;
+                self.show_toast(format!("⏳ Đang gửi tin nhắn thoại ({mm:02}:{ss:02})…"));
+                if let Some(tx) = WORKER_TX.get() {
+                    if tx
+                        .send(WorkerCmd::SendVoicePcm {
+                            to_id: thread_id.to_string(),
+                            is_group,
+                            samples,
+                            duration_secs,
+                        })
+                        .is_err()
+                    {
+                        self.show_toast("Không gửi được thoại: kênh worker đã đóng");
                     }
-                    None => {
-                        record.cleanup();
-                        self.show_toast("Không gửi được thoại: worker chưa sẵn sàng");
-                    }
+                } else {
+                    self.show_toast("Không gửi được thoại: worker chưa sẵn sàng");
                 }
             }
             Err(e) => {

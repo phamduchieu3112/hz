@@ -103,6 +103,11 @@ fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!("cargo:rustc-link-arg-bin=hz={}", link_path.display());
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-arg-bin=hz=-Wl,--stack,8388608");
+    } else {
+        println!("cargo:rustc-link-arg-bin=hz=/STACK:8388608");
+    }
     Ok(())
 }
 

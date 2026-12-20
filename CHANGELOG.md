@@ -5,6 +5,25 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-20
+
+### Tính năng mới
+
+- **Tin nhắn thoại (Voice) native (`#285`)**: Hỗ trợ ghi âm kèm thanh mức âm thanh trực tiếp, gửi tin nhắn thoại Off-UI qua `SendVoicePcm`, phát lại có thanh tiến độ, chọn tốc độ (`1x` / `1.5x` / `2x`), và tự động phân loại/phục hồi các bản ghi thoại `f2-voice-aac-dl` bị lưu nhầm là `"Video"` trong SQLite.
+- **Lưới album ảnh (Photo Album Mosaic) & chống giật trình xem ảnh (`#280`)**: Gom nhóm album gửi liên tiếp thành lưới 4 cột thu gọn sau ô `+N`, hỗ trợ nút **Tải tất cả** vào thư mục con theo tên hội thoại & thời gian, cuộn nhảy chính xác tới từng ảnh trong album khi mở trích dẫn và bảo vệ texture mới nạp khỏi bị LRU loại sớm (`ResourceLru::insert_until_painted`).
+- **Sao chép trực tiếp hình ảnh vào clipboard (`#306`)**: Bổ sung mục **"Sao chép hình ảnh"** và phím tắt **`Ctrl+C`** trong trình xem ảnh, giải mã off-UI và ghi PNG + 32-bit DIB (Windows) / PNG (macOS, Linux).
+- **Chuyển đổi ngôn ngữ Tiếng Việt / English (`#261`)**: Bổ sung `src/gui/i18n.rs` lưu lựa chọn ngôn ngữ trong `app_settings.json` và bản địa hóa giao diện chính, Cài đặt, tìm kiếm/bộ lọc, popover đồng bộ và khung soạn tin.
+- **Tích hợp desktop Linux & chủ đề hệ thống (`#311`, `#312`, `#313`, `#316`, `#317`, `#323`, `#324`)**: Gửi thông báo D-Bus trực tiếp từ tiến trình ứng dụng để GNOME nhóm đúng theo `hieu.hz.desktop`, hiển thị avatar đã cache trên thông báo Linux, bật `wayland`/`x11` cho `eframe` để gửi đúng `app_id` & `WM_CLASS`, kích hoạt cửa sổ bằng `xdg_activation_v1` từ khay hệ thống, theo dõi sáng/tối hệ thống qua `os_theme`, tắt EGL swap-wait trên Wayland để tránh treo khi thoát, và thoát nhanh khi mất kết nối X server.
+- **Video native (capture & ingress fanout/receiver)**: Thêm crate nội bộ `hz-native-video-capture` (đọc chế độ camera native) và mở rộng `hz-native-video-ingress` với `fanout`, `receiver`, `recovery` kèm luồng CI đa nền tảng (`native-video-codec.yml`).
+
+### Sửa lỗi & Cải tiến
+
+- **Zoom trình xem ảnh chuẩn `±25%` mỗi nấc cuộn (`#282`)**: Dùng `raw_scroll_delta.y` kèm bộ tích lũy cho trackpad và reset phần dư tại biên `25%`–`800%`.
+- **Hiển thị thông báo khay Windows (`#301`), trạng thái mic cuộc gọi (`#302`), khử nháy Win11 frameless (`#303`) & đồng bộ đã đọc thời gian thực (`#304`)**: Giữ tên/nội dung/avatar trên popup khay Windows (tuân thủ chế độ ẩn khi khóa), sửa cực tính mic `12006`/`12098` (cập nhật `re-notes/08_video_call.md`), chặn `WM_ERASEBKGND`/`WM_NCACTIVATE` và xử lý sự kiện `502`/`504`/`522`/`524` cùng `seenv2`.
+- **Thẻ OA & tên người gửi nhóm (`#309`)**: Cố định căn lề thẻ OA/banner hẹp, chặn hiển thị `globalNoisedId` thô và bổ sung `repair_global_sender_identities` trong SQLite.
+- **Chẩn đoán lỗi khởi chạy OpenGL & Win32 SEH (`#314`)**: Bổ sung hộp thoại hướng dẫn tiếng Việt khi thiếu OpenGL 2.0+ (`hz.exe` / `hz --tui`), ghi mã ngoại lệ Win32 SEH vào `crash.log` và tăng kích thước stack Windows lên `8 MB`.
+- **Kiểm tra bất biến `R13` & hồi quy Win32 DWM (`#293`)**: Bổ sung `R13` giữ feature `wayland`/`x11` cho `eframe` qua `cargo metadata`, thêm `tests/check_invariants_rules.py` và bộ kiểm thử `tests/win32_dwm_regressions.rs`.
+
 ## [0.1.9] - 2026-12-16
 
 ### Tính năng mới

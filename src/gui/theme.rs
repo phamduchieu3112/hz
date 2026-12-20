@@ -710,44 +710,34 @@ fn paint_single_circle_avatar(
     textures: &HashMap<String, TextureHandle>,
     loading: &mut HashSet<String>,
 ) {
-    if let Some(url) = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
-        let file_or_base = crate::chat::avatar_file_key(Some(url))
-            .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-        let hash = crate::crypto::md5_hex(&file_or_base);
-        // Issue #131: Use `avt_` key prefix so `worker.rs` decodes the full uncropped square
-        // avatar instead of applying the legacy `ava_` 160x160 center cutout crop (which zoomed
-        // 240x240 / 480x480 Zalo avatars by 1.5x–3x).
-        let key = format!("avt_{hash}");
-        if let Some(tex) = textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            paint_circular_image(painter, center, radius, tex);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-            );
-            return;
-        }
-        if loading.insert(key.clone()) {
-            if let Some(tx) = WORKER_TX.get() {
-                let cache_dir = crate::account_manager::media_cache_dir();
-                let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
-                let new_cache = cache_dir.join(format!("avt_{hash}.png"));
-                let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
-                    format!("local://{}", legacy_cache.display())
-                } else {
-                    url.to_string()
-                };
-                let _ = tx.send(WorkerCmd::FetchStickerImage {
-                    key,
-                    url: fetch_url,
-                });
+    if let Some(url) = avatar_url.map(str::trim) {
+        if let Some(key) = crate::gui::avatar_cache_key(url) {
+            if let Some(tex) = textures.get(&key) {
+                crate::gui::mark_texture_used(&key);
+                paint_circular_image(painter, center, radius, tex);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                return;
+            }
+            if loading.insert(key.clone()) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let hash = key.strip_prefix("avt_").unwrap_or(&key);
+                    let cache_dir = crate::account_manager::media_cache_dir();
+                    let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
+                    let new_cache = cache_dir.join(format!("avt_{hash}.png"));
+                    let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
+                        format!("local://{}", legacy_cache.display())
+                    } else {
+                        url.to_string()
+                    };
+                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                        key,
+                        url: fetch_url,
+                    });
+                }
             }
         }
     }
@@ -1013,6 +1003,8 @@ pub mod lucide {
     pub const CHEVRON_LEFT: &str = "\u{e06e}";
     pub const CHEVRON_RIGHT: &str = "\u{e06f}";
     pub const CHEVRON_DOWN: &str = "\u{e06d}";
+    /// Upward chevron glyph used by collapse controls.
+    pub const CHEVRON_UP: &str = "\u{e070}";
     pub const USER: &str = "\u{e19f}";
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
@@ -1201,6 +1193,17 @@ pub(super) fn draw_icon_play(painter: &egui::Painter, center: Pos2, size: f32, c
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Draw a crisp vector pause icon (two vertical bars).
+pub(super) fn draw_icon_pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let bar_w = (size * 0.18).clamp(2.0, 4.0);
+    let bar_h = (size * 0.65).max(6.0);
+    let gap = (size * 0.22).max(3.0);
+    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
+    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
+    painter.rect_filled(b1, Rounding::same(1.0), color);
+    painter.rect_filled(b2, Rounding::same(1.0), color);
+}
+
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
 pub(super) fn draw_icon_clock(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let r = (size * 0.40).max(4.5);
@@ -1259,14 +1262,25 @@ pub fn emoji_to_tex_key(emoji: &str) -> &'static str {
 
 pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
 
-/// Decode the embedded 256x256 RGBA application icon for the OS window/taskbar (`ViewportBuilder::with_icon`).
+/// Resize the embedded PNG application logo into a straight (unpremultiplied) RGBA buffer
+/// of `size x size` pixels with transparent corners preserved.
+pub(super) fn render_app_logo_rgba(size: u32) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let resized = image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3);
+    Some(resized.into_raw())
+}
+
+/// Rasterize the embedded SVG application icon to a 256x256 RGBA bitmap for the OS window/taskbar (`ViewportBuilder::with_icon`).
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
     Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
+        rgba,
+        width: size,
+        height: size,
     })
 }
 
@@ -1276,15 +1290,8 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     if unread_count == 0 {
         return load_app_icon();
     }
-    let base = image::load_from_memory(APP_ICON_PNG).ok()?;
     let size: u32 = 64;
-    let mut rgba = image::imageops::resize(
-        &base.to_rgba8(),
-        size,
-        size,
-        image::imageops::FilterType::Lanczos3,
-    )
-    .into_raw();
+    let mut rgba = render_app_logo_rgba(size)?;
 
     let label = if unread_count > 99 {
         "99+".to_string()
@@ -1422,10 +1429,9 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
 }
 
 pub(super) fn load_app_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    let color_img =
-        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
     Some(ctx.load_texture("zalo_app_logo", color_img, TextureOptions::LINEAR))
 }
 

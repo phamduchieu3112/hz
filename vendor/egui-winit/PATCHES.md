@@ -84,9 +84,25 @@ bare `Ctrl+V` key event, so text input is unaffected.
                  }
 ```
 
+## `src/lib.rs`: use the app ID as the X11 instance name too
+
+Upstream applies `ViewportBuilder::app_id` with
+`with_name(app_id, "")`. In winit 0.30 the Wayland and X11 `with_name`
+extensions set the same field, so on an X11 (or XWayland) session the empty
+instance becomes `WM_CLASS` res_name: the window reports `("", "ctdozlite")`
+instead of the `("ctdozlite", "ctdozlite")` winit derives from the binary
+name when no name is set. Wayland only reads the first argument, so passing
+the app ID twice keeps the Wayland `app_id` and restores the X11 instance.
+
+```diff
+-        window_attributes = window_attributes.with_name(app_id, "");
++        window_attributes = window_attributes.with_name(app_id.clone(), app_id);
+```
+
 ## When to remove this
 
 Delete the `vendor/` directory and the `[patch.crates-io]` entry once the
-`eframe`/`egui-winit` version we depend on handles IME on Linux itself. If a
-`eframe` upgrade makes cargo warn that the patch "was not used", re-check
-whether the fix is still needed before re-applying it to the new version.
+`eframe`/`egui-winit` version we depend on handles IME on Linux itself and
+sets a non-empty X11 instance name. If a `eframe` upgrade makes cargo warn
+that the patch "was not used", re-check whether the fix is still needed
+before re-applying it to the new version.

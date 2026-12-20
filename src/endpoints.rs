@@ -50,6 +50,9 @@ pub const AUTH: &str = "https://wpa.zaloapp.com";
 /// Base host that serves `getServerInfo` for an authenticated web session.
 pub const WPA_CHAT: &str = "https://wpa.chat.zalo.me";
 
+/// Default web Referer header expected by Zalo CDN and attachment endpoints.
+pub const CHAT_REFERER: &str = "https://chat.zalo.me/";
+
 /// Group board (pinned messages / notes / reminders). Zalo PC resolves this through
 /// `apiGroupBoard = https://groupboard-wpa.api.${domain}`; web sessions answer on the
 /// `chat.zalo.me` flavour, which is what the live capture came from (`friendboard-wpa.chat.zalo.me`).

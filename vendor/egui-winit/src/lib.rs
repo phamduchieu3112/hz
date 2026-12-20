@@ -1482,9 +1482,9 @@ fn process_viewport_command(
             egui::viewport::IMEPurpose::Normal => winit::window::ImePurpose::Normal,
         }),
         ViewportCommand::Focus => {
-            if !window.has_focus() {
-                window.focus_window();
-            }
+            // Always request raise/activation. Skipping when `has_focus` is true left
+            // windows stuck below others (and X11 hide→show races YesWait vs Focus).
+            window.focus_window();
         }
         ViewportCommand::RequestUserAttention(a) => {
             window.request_user_attention(match a {
@@ -1707,7 +1707,8 @@ pub fn create_winit_window_attributes(
     #[cfg(all(feature = "wayland", target_os = "linux"))]
     if let Some(app_id) = _app_id {
         use winit::platform::wayland::WindowAttributesExtWayland as _;
-        window_attributes = window_attributes.with_name(app_id, "");
+        // PATCHED (see ../PATCHES.md): winit shares this name with X11, where the instance becomes WM_CLASS res_name.
+        window_attributes = window_attributes.with_name(app_id.clone(), app_id);
     }
 
     #[cfg(all(feature = "x11", target_os = "linux"))]
