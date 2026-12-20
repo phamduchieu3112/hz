@@ -7,8 +7,8 @@ use zalo_rust::chat::{
     AsyncUploadDone, ChatMessage, NativeVoiceForward, Thread,
 };
 use zalo_rust::gui::{
-    avatar_cache_key, format_windows_tray_notification, resolve_popup_avatar_url,
-    voice_duration_secs, TrayBubbleMode,
+    avatar_cache_key, cached_avatar_notify_icon_in, format_windows_tray_notification,
+    resolve_popup_avatar_url, voice_duration_secs, TrayBubbleMode,
 };
 use zalo_rust::message_model::{MessageKind, WireMessageRef};
 use zalo_rust::store::{persist_threads, MessageStore};
@@ -339,6 +339,51 @@ fn popup_avatar_cache_key_ignores_cdn_query_rotation_and_skips_placeholders() {
         avatar_cache_key("multi:3;Alice|https://s120-ava-talk.zadn.vn/a.jpg"),
         None
     );
+}
+
+#[test]
+fn cached_avatar_notify_icon_prefers_avt_file_then_legacy_ava() {
+    let dir = std::env::temp_dir().join(format!(
+        "ctdozlite_avt_notify_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp avatar cache dir");
+    let url = "https://s120-26-ava-talk.zadn.vn/3/05d5b57b4ade426c40e04cc1ed41cbbb.jpg?key=Unblm2LSydTJYtvrUBDEdg&time=1802230813";
+    let key = avatar_cache_key(url).expect("avatar key");
+    let hash = key.strip_prefix("avt_").expect("avt_ prefix");
+
+    assert_eq!(cached_avatar_notify_icon_in(&dir, Some(url)), None);
+    assert_eq!(cached_avatar_notify_icon_in(&dir, None), None);
+    assert_eq!(
+        cached_avatar_notify_icon_in(&dir, Some("https://s120-ava-talk.zadn.vn/default")),
+        None
+    );
+
+    let legacy = dir.join(format!("ava_{hash}.png"));
+    std::fs::write(&legacy, b"png").expect("write legacy avatar");
+    let got_legacy = cached_avatar_notify_icon_in(&dir, Some(url)).expect("legacy icon");
+    assert!(
+        std::path::Path::new(&got_legacy).is_absolute(),
+        "notify icon must be absolute for the notification daemon"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&got_legacy).ok(),
+        legacy.canonicalize().ok()
+    );
+
+    let modern = dir.join(format!("avt_{hash}.png"));
+    std::fs::write(&modern, b"png").expect("write modern avatar");
+    let got_modern = cached_avatar_notify_icon_in(&dir, Some(url)).expect("modern icon");
+    assert!(std::path::Path::new(&got_modern).is_absolute());
+    assert_eq!(
+        std::fs::canonicalize(&got_modern).ok(),
+        modern.canonicalize().ok()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

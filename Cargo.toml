@@ -35,7 +35,9 @@ flate2 = "1"
 generic-array = "0.14"
 anyhow = "1"
 qrcode = { version = "0.14.1", default-features = false }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+# `wayland` / `x11` compile egui-winit's Linux window attributes. Without `wayland` the xdg_toplevel app_id is
+# never sent, so docks cannot match the window to hieu.hz.desktop (enforced by R13 in scripts/check_invariants.py).
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.29"
 crossterm = "0.28"
@@ -66,11 +68,22 @@ hz-native-video-ingress = { path = "crates/native-video-ingress" }
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
+raw-window-handle = "0.6"
+# Guest xdg_activation.activate on winit's wl_display (Plasma tray token → raise).
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Xlib I/O error handler that exits instead of hanging on a lost X server (already in the tree via winit).
+x11-dl = "2.21"
+# Desktop notifications are sent from this process over D-Bus (see src/os_notify.rs);
+# a spawned `notify-send` dies immediately and GNOME then drops its notifications.
+# Same runtime feature as `ksni` (no default `async-io` executor) plus Tokio for
+# bounded D-Bus connect and call timeouts.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Drives the vendored IME translation in tests/ime_commit_integration.rs.
 egui-winit = { version = "0.29", default-features = false }
-raw-window-handle = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).

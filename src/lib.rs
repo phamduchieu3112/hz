@@ -38,6 +38,11 @@ pub mod session;
 pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
+/// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
+pub mod window_activate;
+/// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
+#[cfg(target_os = "linux")]
+pub mod x11_io_error;
 pub mod socket;
 pub mod storage_manager;
 pub mod store;
@@ -68,6 +73,8 @@ pub mod mem_compact;
 /// Shared backend for chat/message/reaction banners
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
 pub mod os_notify;
+/// OS light/dark preference for the GUI "system" theme mode (Linux via gsettings).
+pub mod os_theme;
 /// Scheduled message queue backed by SQLite (#38, #24).
 pub mod scheduler;
 pub mod tg_bridge;
