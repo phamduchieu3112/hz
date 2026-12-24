@@ -12,17 +12,30 @@ pub mod chat;
 pub mod clock;
 pub mod crypto;
 pub mod doc_preview;
+/// Attachment downloads: idle-bounded, cancellable, resumable only when safe.
+pub mod download;
 pub mod endpoints;
+/// Pure-Rust async JSON-RPC 2.0 Sidecar Host & `UiNode` protocol for Tier-2 extensions.
+pub mod extension_host;
+/// Unified Chrome/Obsidian-style Extension Manifest, Registry, and CLI validator.
+pub mod extension_manifest;
+/// Cookieless GitHub Community Extension Store client & zip-slip-safe installer.
+pub mod extension_store;
 pub mod feed;
 pub mod group_llm;
 pub mod group_stats;
 pub mod group_watch;
 pub mod gui;
 pub mod history_sync;
+pub mod hydrate_match;
+/// Updates for installations from a `.deb` or `.rpm`, through the system package manager.
+#[cfg(target_os = "linux")]
+pub mod linux_package;
 /// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
 pub mod location;
 pub mod logger;
 pub mod login;
+pub mod login_error;
 pub mod media;
 pub mod message_model;
 /// Exact quoted-message references in loaded conversations.
@@ -31,6 +44,7 @@ pub mod param_cipher;
 pub mod photo_album_layout;
 /// Group poll detail, vote state and request params.
 pub mod poll;
+pub mod proxy_tunnel;
 pub mod qr;
 pub mod reactions;
 pub mod session;
@@ -47,6 +61,8 @@ pub mod sync_proto;
 pub mod sync_state;
 /// Pure-Rust Sync V2 cryptography matching `libzproto_wasm_bg`.
 pub mod sync_v2_crypto;
+/// Declarative Theme Plugin engine (built-in Christmas, Tet + community `themes/` plugins).
+pub mod theme_plugin;
 pub mod tui;
 pub mod ui;
 pub mod unread;
@@ -81,6 +97,8 @@ pub mod tg_bridge;
 pub mod thread_script;
 /// Bounded release downloads and transactional installation.
 pub mod updater;
+/// Native Windows 11 WinRT Toast Notifications with rounded avatar and inline Quick Reply (#288).
+pub mod windows_toast;
 
 /// Direct cross-platform image layout and OS printing backend (#277).
 pub mod image_print;
@@ -93,3 +111,4 @@ pub mod clipboard_dib;
 
 /// Display name used in the desktop interface, terminal, and notifications.
 pub const APP_NAME: &str = "Gia Lô";
+mod native_video_session;

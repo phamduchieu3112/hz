@@ -782,11 +782,11 @@ pub fn last_mobile_sync_status() -> Option<String> {
     LAST_MOBILE_SYNC_STATUS.lock().ok().and_then(|g| g.clone())
 }
 
-static CURRENT_SYNC_KEYS: std::sync::Mutex<Option<(rsa::RsaPrivateKey, String)>> =
+static CURRENT_SYNC_KEYS: std::sync::Mutex<Option<(rsa::PrivateKey, String)>> =
     std::sync::Mutex::new(None);
 
 /// Retrieve the active RSA 2048 keys used for mobile sync decryption without consuming them.
-pub fn get_sync_keys() -> Option<(rsa::RsaPrivateKey, String)> {
+pub fn get_sync_keys() -> Option<(rsa::PrivateKey, String)> {
     CURRENT_SYNC_KEYS.lock().ok().and_then(|g| g.clone())
 }
 
@@ -811,7 +811,7 @@ pub fn clear_sync_keys() {
 pub fn generate_sync_public_key_for(uin: &str) -> String {
     use base64::Engine;
     use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
 
     let path = crate::account_manager::sync_rsa_path_for(uin);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -820,8 +820,8 @@ pub fn generate_sync_public_key_for(uin: &str) -> String {
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(pem) = v.get("private_pem").and_then(|x| x.as_str()) {
-                if let Ok(priv_key) = RsaPrivateKey::from_pkcs8_pem(pem) {
-                    let pub_key = RsaPublicKey::from(&priv_key);
+                if let Ok(priv_key) = PrivateKey::from_pkcs8_pem(pem) {
+                    let pub_key = PublicKey::from(&priv_key);
                     if let Ok(der) = pub_key.to_public_key_der() {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
                         if let Ok(mut g) = CURRENT_SYNC_KEYS.lock() {
@@ -834,9 +834,9 @@ pub fn generate_sync_public_key_for(uin: &str) -> String {
             }
         }
     }
-    let mut rng = rsa::rand_core::OsRng;
-    if let Ok(priv_key) = RsaPrivateKey::new(&mut rng, 2048) {
-        let pub_key = RsaPublicKey::from(&priv_key);
+    let mut rng = getrandom::SysRng;
+    if let Ok(priv_key) = PrivateKey::new(&mut rng, 2048) {
+        let pub_key = PublicKey::from(&priv_key);
         if let Ok(der) = pub_key.to_public_key_der() {
             let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
             if let Ok(pem) = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF) {

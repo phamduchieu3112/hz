@@ -98,19 +98,16 @@ fn blur_qr_color_image_reduces_module_contrast_and_preserves_size() {
             });
         }
     }
-    let src = ColorImage {
-        size: [w, w],
-        pixels,
-    };
+    let src = ColorImage::new([w, w], pixels);
     let blurred = blur_qr_color_image(&src);
-    assert_eq!(blurred.size, [w, w]);
-    assert_eq!(blurred.pixels.len(), w * w);
+    assert_eq!(blurred.resolution(), [w, w]);
+    assert_eq!(blurred.pixels().len(), w * w);
 
     let mut min_r = u8::MAX;
     let mut max_r = 0u8;
     for y in 6..(w - 6) {
         for x in 6..(w - 6) {
-            let r = blurred.pixels[y * w + x].r();
+            let r = blurred.pixels()[y * w + x].r();
             min_r = min_r.min(r);
             max_r = max_r.max(r);
         }
@@ -122,14 +119,11 @@ fn blur_qr_color_image_reduces_module_contrast_and_preserves_size() {
     );
 
     let empty = blur_qr_color_image(&ColorImage::default());
-    assert_eq!(empty.size, [0, 0]);
+    assert_eq!(empty.resolution(), [0, 0]);
 
-    let tiny = ColorImage {
-        size: [1, 1],
-        pixels: vec![Color32::BLACK],
-    };
+    let tiny = ColorImage::new([1, 1], vec![Color32::BLACK]);
     let blurred_tiny = blur_qr_color_image(&tiny);
-    assert_eq!(blurred_tiny.size, [1, 1]);
+    assert_eq!(blurred_tiny.resolution(), [1, 1]);
 }
 
 #[test]

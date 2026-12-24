@@ -101,10 +101,14 @@ fn issue303_be_vietnam_pro_rasterizes_all_tested_vietnamese_glyphs_on_cpu() {
     const SEMIBOLD: &[u8] = include_bytes!("../src/assets/fonts/BeVietnamPro-SemiBold.ttf");
 
     let mut defs = FontDefinitions::empty();
-    defs.font_data
-        .insert("be_regular".to_string(), FontData::from_static(REGULAR));
-    defs.font_data
-        .insert("be_semibold".to_string(), FontData::from_static(SEMIBOLD));
+    defs.font_data.insert(
+        "be_regular".to_string(),
+        FontData::from_static(REGULAR).into(),
+    );
+    defs.font_data.insert(
+        "be_semibold".to_string(),
+        FontData::from_static(SEMIBOLD).into(),
+    );
     defs.families
         .insert(FontFamily::Proportional, vec!["be_regular".to_string()]);
     defs.families.insert(
@@ -124,12 +128,12 @@ fn issue303_be_vietnam_pro_rasterizes_all_tested_vietnamese_glyphs_on_cpu() {
         ("semibold", FontFamily::Name("semibold".into())),
     ];
 
-    let _ = ctx.run(RawInput::default(), |ctx| {
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
         for (fam_name, fam) in &families {
             for &size in &sizes {
                 for &ch in &test_chars {
                     let s = ch.to_string();
-                    let galley = ctx.fonts(|f| {
+                    let galley = ui.ctx().fonts_mut(|f| {
                         f.layout_no_wrap(s.clone(), FontId::new(size, fam.clone()), Color32::WHITE)
                     });
                     assert!(
@@ -144,6 +148,7 @@ fn issue303_be_vietnam_pro_rasterizes_all_tested_vietnamese_glyphs_on_cpu() {
             }
         }
     });
+    out.textures_delta.clear();
 }
 
 #[test]

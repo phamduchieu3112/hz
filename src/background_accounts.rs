@@ -16,6 +16,8 @@ use crate::session::Session;
 const RECONCILE_SECS: u64 = 3;
 /// Wait before a listener that could not start is retried by the supervisor.
 const START_RETRY_SECS: u64 = 30;
+/// Wait after the server refused a background account's session over the socket.
+const REJECTED_RETRY_SECS: u64 = 300;
 /// Messages older than this before the listener started are backlog, not news.
 const FRESH_SLACK_MS: i64 = 60_000;
 /// Upper bound of remembered message ids per listener.
@@ -194,15 +196,14 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             return;
         }
     };
-    let has_cookie = session.zpw_sek.as_deref().is_some_and(|s| !s.is_empty());
-    if session.login.is_none() || !has_cookie {
+    if !should_listen(&session) {
         tokio::time::sleep(Duration::from_secs(START_RETRY_SECS)).await;
         return;
     }
 
     let started_ms = crate::clock::normalize_ts_ms(crate::login::unix_now());
     let mut notified: HashSet<String> = HashSet::new();
-    let mut events = crate::socket::spawn_passive(session.clone());
+    let (mut events, link_status) = crate::socket::spawn_passive_with_status(session.clone());
     while let Some(event) = events.recv().await {
         if !event.is_chat_ish() {
             continue;
@@ -260,6 +261,19 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             sink(activity);
         }
     }
+    if matches!(
+        *link_status.borrow(),
+        crate::socket::LinkStatus::AuthRejected { .. }
+    ) {
+        tokio::time::sleep(Duration::from_secs(REJECTED_RETRY_SECS)).await;
+    }
+}
+
+/// A saved account gets a background socket only with a cookie and no expiry marker: a
+/// session the server already refused must not be retried until the user signs in again.
+pub fn should_listen(session: &Session) -> bool {
+    let has_cookie = session.zpw_sek.as_deref().is_some_and(|s| !s.is_empty());
+    session.login.is_some() && has_cookie && !session.is_expired_marked()
 }
 
 fn is_fresh(ts: i64, started_ms: i64) -> bool {

@@ -102,3 +102,7 @@ Thumbs.db
 sync_v2_keys.json
 sync_rsa_identity.json
 sync_identity.json
+
+# Installed plugins and per-user consent
+/plugin/
+/extensions_state.json

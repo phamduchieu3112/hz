@@ -17,7 +17,8 @@ use zalo_rust::chat::{
     SYNC2_PRIORITY_NORMAL,
 };
 use zalo_rust::endpoints::{
-    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, service, AUTH, SYNC_ACTION,
+    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, service,
+    trusted_download_rejection_diagnostic, AUTH, SYNC_ACTION,
 };
 use zalo_rust::history_sync::{dispatch_sync_v2_cmd_590_with, Cmd590DispatchResult};
 use zalo_rust::session::Session;
@@ -827,6 +828,13 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://cdn.zadn.vn/backup.tar",
         "https://wpa.zaloapp.com/download",
         "https://f1.zdn.vn:443/sync/batch",
+        // (#363) Incoming file/video attachments are served from the storage CDN
+        // siblings of zdn.vn: file-stal-*.dlfl.vn, *.dlfl.me, video-stal-*.dlmd.me.
+        "https://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://do36.dlfl.vn/file/table.xlsx",
+        "https://bfg28.dlfl.me/file/report.pdf",
+        "https://video-stal-13.dlmd.me/video/clip.mp4",
+        "https://f124-zvc.dlmd.me/video/clip.mp4",
     ];
     for url in accepted {
         // (INV-6) Trusted HTTPS Zalo domains on port 443 are accepted.
@@ -852,6 +860,12 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://f1.zdn.vn:8443/sync/batch.bin",
         "https://f1.zdn.vn:80/sync/batch.bin",
         "ftp://f1.zdn.vn/sync/batch.bin",
+        // (#363) Look-alikes of the storage CDN suffixes must stay rejected.
+        "https://evil-dlfl.vn/file/report.pdf",
+        "https://dlfl.vn.evil.com/file/report.pdf",
+        "http://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://evil-dlmd.me/video/clip.mp4",
+        "https://dlmd.me.evil.com/video/clip.mp4",
         "",
         "https://f1.zdn.vn/\nnewline",
     ];
@@ -867,6 +881,53 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
                 .is_err(),
             "Session::build_trusted_download_request must reject {url}"
         );
+    }
+}
+
+#[test]
+fn url_allowlist_diagnostic_names_host_and_category_without_leaking_url() {
+    // (#363) Rejection diagnostics name only the redacted host and category:
+    // never the path, query, userinfo values or any token.
+    assert_eq!(
+        trusted_download_rejection_diagnostic("https://file-stal-6.dlfl.vn/file/report.pdf"),
+        None
+    );
+    let http =
+        trusted_download_rejection_diagnostic("http://f1.zdn.vn/sync/batch.bin?token=secret-value")
+            .expect("http URL must be rejected with a diagnostic");
+    assert_eq!(http, "host=f1.zdn.vn category=scheme");
+    assert!(!http.contains("secret-value") && !http.contains("batch"));
+
+    let foreign = trusted_download_rejection_diagnostic(
+        "https://evil.example.com/report.pdf?token=secret-value",
+    )
+    .expect("foreign host must be rejected with a diagnostic");
+    assert_eq!(foreign, "host=evil.example.com category=host");
+    assert!(!foreign.contains("secret-value") && !foreign.contains("report"));
+
+    let userinfo = trusted_download_rejection_diagnostic(
+        "https://user:pass-secret@f1.zdn.vn/x?token=secret-value",
+    )
+    .expect("userinfo URL must be rejected with a diagnostic");
+    assert_eq!(userinfo, "host=f1.zdn.vn category=userinfo");
+    assert!(!userinfo.contains("pass-secret") && !userinfo.contains("secret-value"));
+
+    let port = trusted_download_rejection_diagnostic("https://f1.zdn.vn:8443/x?token=secret-value")
+        .expect("non-443 port must be rejected with a diagnostic");
+    assert_eq!(port, "host=f1.zdn.vn category=port");
+
+    // The session builder surfaces the same diagnostic in its error.
+    let sess = Session::new(false, false, false).expect("offline Session::new");
+    match sess.build_trusted_download_request(
+        "http://f1.zdn.vn/sync/batch.bin?token=secret-value",
+        Duration::from_secs(5),
+    ) {
+        Ok(_) => panic!("plain http URL must be rejected"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("host=f1.zdn.vn category=scheme"), "{msg}");
+            assert!(!msg.contains("secret-value"), "{msg}");
+        }
     }
 }
 

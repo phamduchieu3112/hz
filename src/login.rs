@@ -194,14 +194,7 @@ pub async fn login_by_password(
     let resp = s.maybe_decrypt(resp, cipher.key().as_bytes()).await;
 
     // Surface an error code hidden inside the encrypted envelope.
-    let code = resp.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
-    if code != 0 {
-        let msg = resp
-            .get("error_message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
-        anyhow::bail!("login error {code}: {msg}");
-    }
+    let resp = Session::check_api_error(resp)?;
 
     if let Some(cfg) = resp.get("data") {
         apply_login_config(s, cfg);

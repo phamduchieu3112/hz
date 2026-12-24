@@ -47,7 +47,7 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
     let ctx = egui::Context::default();
     let mut label_rect = egui::Rect::NOTHING;
 
-    let _ = ctx.run(
+    let mut out = ctx.run_ui(
         egui::RawInput {
             focused: true,
             screen_rect: Some(egui::Rect::from_min_size(
@@ -56,8 +56,8 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
             )),
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let _ = clickable_row_with_bg(ui, egui::Color32::DARK_GRAY, 26.0, |ui| {
                     let lr = ui.label("Rời nhóm");
                     label_rect = lr.rect;
@@ -65,10 +65,11 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
             });
         },
     );
+    out.textures_delta.clear();
     assert_ne!(label_rect, egui::Rect::NOTHING);
     let label_center = label_rect.center();
 
-    let hover_out = ctx.run(
+    let mut hover_out = ctx.run_ui(
         egui::RawInput {
             focused: true,
             screen_rect: Some(egui::Rect::from_min_size(
@@ -78,14 +79,15 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
             events: vec![egui::Event::PointerMoved(label_center)],
             ..Default::default()
         },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let _ = clickable_row_with_bg(ui, egui::Color32::DARK_GRAY, 26.0, |ui| {
                     ui.label("Rời nhóm");
                 });
             });
         },
     );
+    hover_out.textures_delta.clear();
     assert_eq!(
         hover_out.platform_output.cursor_icon,
         egui::CursorIcon::PointingHand,
@@ -94,7 +96,7 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
 
     let mut clicked = false;
     for pressed in [true, false] {
-        let _ = ctx.run(
+        let mut click_out = ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -109,8 +111,8 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
                 }],
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let resp = clickable_row_with_bg(ui, egui::Color32::DARK_GRAY, 26.0, |ui| {
                         ui.label("Rời nhóm");
                     });
@@ -120,6 +122,7 @@ fn issue218_clickable_row_label_hover_and_click_never_steals_with_text_cursor() 
                 });
             },
         );
+        click_out.textures_delta.clear();
     }
     assert!(
         clicked,

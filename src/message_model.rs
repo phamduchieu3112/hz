@@ -129,7 +129,7 @@ impl MessageKind {
             "chat.system" | "system" => Self::System,
             "chat.list.action" => Self::Action,
             "chat.webcontent" | "chat.webcontent.v2" => Self::WebContent,
-            "chat.delete" => Self::Delete,
+            "chat.delete" | "chat.deleted" | "-27" => Self::Delete,
             _ => Self::Unknown,
         }
     }

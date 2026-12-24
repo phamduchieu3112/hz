@@ -153,11 +153,11 @@ pub(super) fn render_poll_card(
     let card_w = (avail_w - 24.0).clamp(min_w, max_w);
     ui.horizontal(|ui| {
         ui.add_space(((avail_w - card_w) * 0.5).max(0.0));
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::same(12.0))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 let inner_w = card_w - 24.0;
                 ui.set_width(inner_w);
@@ -281,7 +281,7 @@ fn render_poll_body(
             },
         );
         let painter = ui.painter_at(rect);
-        let rounding = Rounding::same(8.0);
+        let rounding = CornerRadius::same(8);
         painter.rect_filled(rect, rounding, pal.bg_input_track);
         if !hidden && opt.votes > 0 {
             let frac = opt.votes as f32 / max_votes as f32;
@@ -290,21 +290,31 @@ fn render_poll_body(
             painter.rect_filled(fill, rounding, pal.primary.gamma_multiply(0.22));
         }
         if selected || (resp.hovered() && can_click) {
-            painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, pal.primary));
+            painter.rect_stroke(
+                rect,
+                rounding,
+                Stroke::new(1.0_f32, pal.primary),
+                egui::StrokeKind::Middle,
+            );
         }
         let mark_c = Pos2::new(rect.left() + 16.0, rect.center().y);
         let mark_r = 7.0;
         let mark_rect = Rect::from_center_size(mark_c, Vec2::splat(mark_r * 2.0));
         let mark_round = if d.allow_multi_choices {
-            Rounding::same(3.0)
+            CornerRadius::same(3)
         } else {
-            Rounding::same(mark_r)
+            CornerRadius::same((mark_r).round() as u8)
         };
         if selected {
             painter.rect_filled(mark_rect, mark_round, pal.primary);
             draw_lucide_icon(&painter, mark_c, lucide::CHECK, 10.0, pal.primary_fg);
         } else {
-            painter.rect_stroke(mark_rect, mark_round, Stroke::new(1.4_f32, pal.text_muted));
+            painter.rect_stroke(
+                mark_rect,
+                mark_round,
+                Stroke::new(1.4_f32, pal.text_muted),
+                egui::StrokeKind::Middle,
+            );
         }
         let count_text = if hidden {
             String::new()
@@ -314,7 +324,7 @@ fn render_poll_body(
         let count_w = if count_text.is_empty() { 0.0 } else { 34.0 };
         let text_left = rect.left() + 32.0;
         let text_w = (rect.right() - 10.0 - count_w - text_left).max(20.0);
-        let galley = ui.fonts(|f| {
+        let galley = ui.fonts_mut(|f| {
             f.layout(
                 opt.content.clone(),
                 FontId::proportional(13.0),
@@ -409,7 +419,7 @@ fn render_poll_body(
                 } else {
                     pal.bg_input_track
                 })
-                .rounding(Rounding::same(8.0));
+                .corner_radius(CornerRadius::same(8));
             if ui
                 .add_enabled(changed, btn)
                 .on_hover_cursor(CursorIcon::PointingHand)

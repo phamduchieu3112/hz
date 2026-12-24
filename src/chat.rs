@@ -130,6 +130,650 @@ impl OaRichCard {
     }
 }
 
+/// Optional rich text effect (size, color, font style) decoded from Zalo `propertyExt`
+/// or `textProperties` (`styles`), and encoded to Zalo's native `textProperties` on send.
+/// A char-indexed rich-text formatting span within a plain text message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RtfSpan {
+    /// Inclusive character index in the plain text.
+    pub start: usize,
+    /// Exclusive character index in the plain text.
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strike: bool,
+    /// Size preset: `"giant"` (`f_20`), `"large"` (`f_18`), `"small"` (`f_13`), or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    /// Optional 6-digit lowercase hex color without `#`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+}
+
+impl RtfSpan {
+    /// Returns `true` when this span carries at least one visual style attribute.
+    pub fn has_style(&self) -> bool {
+        self.bold
+            || self.italic
+            || self.underline
+            || self.strike
+            || !self.size.is_empty()
+            || !self.color.is_empty()
+    }
+
+    /// Returns `true` when two spans share identical visual style attributes.
+    pub fn same_style(&self, other: &Self) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.strike == other.strike
+            && self.size == other.size
+            && self.color == other.color
+    }
+
+    /// Encode this span's style attributes into Zalo's comma-separated `st` token string.
+    pub fn to_zalo_st_tokens(&self) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        match self.size.as_str() {
+            "giant" => tokens.push("f_20".to_string()),
+            "large" => tokens.push("f_18".to_string()),
+            "small" => tokens.push("f_13".to_string()),
+            _ => {}
+        }
+        if self.color.len() == 6 && self.color.chars().all(|c| c.is_ascii_hexdigit()) {
+            tokens.push(format!("c_{}", self.color.to_ascii_lowercase()));
+        }
+        if self.bold {
+            tokens.push("b".to_string());
+        }
+        if self.italic {
+            tokens.push("i".to_string());
+        }
+        if self.underline {
+            tokens.push("u".to_string());
+        }
+        if self.strike {
+            tokens.push("s".to_string());
+        }
+        tokens.join(",")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextEffect {
+    /// Size preset: `"giant"` (`f_20`), `"large"` (`f_18`), `"small"` (`f_13`), or empty (`normal`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    /// Optional 6-digit lowercase hex color without `#` (e.g. `"f7b503"`, `"db342e"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    /// Optional font preset: `"young"`, `"pangolin"`, `"pixel"`, `"serif"`, `"mono"`, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    /// Italic text style.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
+    /// Bold text style.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bold: bool,
+    /// Underline text style (`u` in Zalo `textProperties`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub underline: bool,
+    /// Strikethrough text style (`s` in Zalo `textProperties`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strike: bool,
+    /// Per-range rich-text formatting spans (normalized, sorted, non-overlapping char ranges).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<RtfSpan>,
+    /// Zalo Mobile `propertyExt.ext.decorInfo.typoId` (`decorType: 4`, e.g. `15433` = Young, `13598` = Pixel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typo_id: Option<u64>,
+    /// Lossless raw `propertyExt` payload when received from Zalo Mobile/WS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_property_ext: Option<Value>,
+}
+
+impl TextEffect {
+    /// Returns `true` when no visual text effect is active.
+    pub fn is_empty(&self) -> bool {
+        self.size.is_empty()
+            && self.color.is_empty()
+            && self.font.is_empty()
+            && !self.italic
+            && !self.bold
+            && !self.underline
+            && !self.strike
+            && self.spans.is_empty()
+            && self.typo_id.is_none()
+            && self.raw_property_ext.is_none()
+    }
+
+    /// Returns `true` when any user-visible style (size, color, font, italic, bold, underline, strike, spans, typo_id) is set.
+    pub fn has_visual_style(&self) -> bool {
+        !self.size.is_empty()
+            || !self.color.is_empty()
+            || !self.font.is_empty()
+            || self.italic
+            || self.bold
+            || self.underline
+            || self.strike
+            || !self.spans.is_empty()
+            || self.typo_id.is_some()
+    }
+
+    /// Returns `true` when caret-level inline typing flags are set (excluding `spans`).
+    pub fn has_caret_style(&self) -> bool {
+        !self.size.is_empty()
+            || !self.color.is_empty()
+            || self.italic
+            || self.bold
+            || self.underline
+            || self.strike
+    }
+
+    /// Convert current caret typing flags into an [`RtfSpan`] template for `start..end`.
+    pub fn caret_span(&self, start: usize, end: usize) -> RtfSpan {
+        RtfSpan {
+            start,
+            end,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+            size: self.size.clone(),
+            color: self.color.clone(),
+        }
+    }
+
+    /// Normalize `self.spans`: sort by `start`, drop empty/unstyled, and merge adjacent identical spans.
+    pub fn normalize_spans(&mut self) {
+        self.spans.retain(|s| s.start < s.end && s.has_style());
+        self.spans.sort_by_key(|s| (s.start, s.end));
+        let mut merged: Vec<RtfSpan> = Vec::with_capacity(self.spans.len());
+        for sp in self.spans.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.end == sp.start && last.same_style(&sp) {
+                    last.end = sp.end;
+                    continue;
+                }
+            }
+            merged.push(sp);
+        }
+        self.spans = merged;
+    }
+
+    /// Apply a style mutation to the char range `start..end`, splitting/merging existing spans cleanly.
+    pub fn apply_style_range<F>(&mut self, start: usize, end: usize, mutate: F)
+    where
+        F: Fn(&mut RtfSpan),
+    {
+        if start >= end {
+            return;
+        }
+        let mut pts: Vec<usize> = Vec::with_capacity(self.spans.len() * 2 + 2);
+        pts.push(start);
+        pts.push(end);
+        for sp in &self.spans {
+            if sp.start < sp.end {
+                pts.push(sp.start);
+                pts.push(sp.end);
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let old = std::mem::take(&mut self.spans);
+        let mut out: Vec<RtfSpan> = Vec::with_capacity(pts.len());
+        for win in pts.windows(2) {
+            let a = win[0];
+            let b = win[1];
+            if a >= b {
+                continue;
+            }
+            let mut seg = old
+                .iter()
+                .find(|s| s.start <= a && s.end >= b)
+                .cloned()
+                .unwrap_or_default();
+            seg.start = a;
+            seg.end = b;
+            if a >= start && b <= end {
+                mutate(&mut seg);
+            }
+            if seg.has_style() {
+                out.push(seg);
+            }
+        }
+        self.spans = out;
+        self.normalize_spans();
+    }
+
+    /// Inspect the active style across char range `start..end` (a flag is `true` iff every char in the range has it).
+    pub fn selection_style_flags(&self, start: usize, end: usize) -> RtfSpan {
+        if start >= end {
+            return self.caret_span(0, 0);
+        }
+        let mut all_bold = true;
+        let mut all_italic = true;
+        let mut all_under = true;
+        let mut all_strike = true;
+        let mut common_size: Option<String> = None;
+        let mut common_color: Option<String> = None;
+        let mut pos = start;
+        while pos < end {
+            let (seg_end, sp_opt) = match self.spans.iter().find(|s| s.start <= pos && s.end > pos)
+            {
+                Some(sp) => (sp.end.min(end), Some(sp)),
+                None => {
+                    let next_start = self
+                        .spans
+                        .iter()
+                        .filter(|s| s.start > pos)
+                        .map(|s| s.start)
+                        .min()
+                        .unwrap_or(end);
+                    (next_start.min(end), None)
+                }
+            };
+            let (b, i, u, s, sz, col) = match sp_opt {
+                Some(sp) => (
+                    sp.bold,
+                    sp.italic,
+                    sp.underline,
+                    sp.strike,
+                    sp.size.as_str(),
+                    sp.color.as_str(),
+                ),
+                None => (false, false, false, false, "", ""),
+            };
+            all_bold &= b;
+            all_italic &= i;
+            all_under &= u;
+            all_strike &= s;
+            match &common_size {
+                None => common_size = Some(sz.to_string()),
+                Some(prev) if prev.as_str() != sz => common_size = Some(String::new()),
+                _ => {}
+            }
+            match &common_color {
+                None => common_color = Some(col.to_string()),
+                Some(prev) if prev.as_str() != col => common_color = Some(String::new()),
+                _ => {}
+            }
+            pos = seg_end.max(pos + 1);
+        }
+        RtfSpan {
+            start,
+            end,
+            bold: all_bold,
+            italic: all_italic,
+            underline: all_under,
+            strike: all_strike,
+            size: common_size.unwrap_or_default(),
+            color: common_color.unwrap_or_default(),
+        }
+    }
+
+    /// Shift/trim `self.spans` after `prev_text` is edited into `new_text`, stamping active caret style onto inserted chars.
+    pub fn adjust_spans_for_text_edit(&mut self, prev_text: &str, new_text: &str) {
+        if prev_text == new_text {
+            return;
+        }
+        if new_text.is_empty() {
+            self.spans.clear();
+            return;
+        }
+        let old_chars: Vec<char> = prev_text.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        let old_len = old_chars.len();
+        let new_len = new_chars.len();
+        let mut prefix = 0usize;
+        while prefix < old_len && prefix < new_len && old_chars[prefix] == new_chars[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (old_len - prefix)
+            && suffix < (new_len - prefix)
+            && old_chars[old_len - 1 - suffix] == new_chars[new_len - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let old_end = old_len - suffix;
+        let new_end = new_len - suffix;
+        let delta = new_end as isize - old_end as isize;
+
+        let mut updated: Vec<RtfSpan> = Vec::with_capacity(self.spans.len() + 1);
+        for mut sp in self.spans.drain(..) {
+            if sp.end <= prefix {
+                updated.push(sp);
+            } else if sp.start >= old_end {
+                sp.start = (sp.start as isize + delta).max(0) as usize;
+                sp.end = (sp.end as isize + delta).max(0) as usize;
+                if sp.start < sp.end {
+                    updated.push(sp);
+                }
+            } else {
+                if sp.start < prefix {
+                    let mut left = sp.clone();
+                    left.end = prefix;
+                    if left.start < left.end {
+                        updated.push(left);
+                    }
+                }
+                if sp.end > old_end {
+                    let mut right = sp;
+                    right.start = new_end;
+                    right.end = (right.end as isize + delta).max(new_end as isize) as usize;
+                    if right.start < right.end {
+                        updated.push(right);
+                    }
+                }
+            }
+        }
+        self.spans = updated;
+        if new_end > prefix && self.has_caret_style() {
+            let caret = self.caret_span(prefix, new_end);
+            self.spans.push(caret);
+        }
+        self.normalize_spans();
+    }
+
+    /// Optional trace helper for `HZ_TEXTFX_TRACE=1` (logs formatting metadata only).
+    pub fn trace_wire_metadata(
+        source: &str,
+        msg_type: &str,
+        prop: Option<&Value>,
+        rtf_params: Option<&str>,
+    ) {
+        if std::env::var("HZ_TEXTFX_TRACE").ok().as_deref() != Some("1") {
+            return;
+        }
+        if prop.is_none() && rtf_params.is_none() {
+            return;
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("textfx_trace.log")
+        {
+            let _ = writeln!(
+                f,
+                "{source} | msgType={msg_type} | prop={} | rtf={}",
+                prop.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                rtf_params.unwrap_or("none")
+            );
+        }
+    }
+
+    /// Parse a Zalo `textProperties` / `propertyExt` pair from an incoming wire message item.
+    pub fn from_wire_item(it: &Value, raw_content_val: Option<&Value>) -> Option<Self> {
+        let mut fx = Self::default();
+        let raw_prop_opt = it
+            .get("propertyExt")
+            .or_else(|| it.get("properties"))
+            .or_else(|| it.get("property"));
+        let rtf_params_opt = raw_content_val
+            .filter(|rv| {
+                rv.get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("rtf"))
+            })
+            .and_then(|rv| rv.get("params"))
+            .and_then(Value::as_str);
+        Self::trace_wire_metadata(
+            "chat.rs",
+            it.get("msgType").and_then(Value::as_str).unwrap_or(""),
+            raw_prop_opt,
+            rtf_params_opt,
+        );
+
+        if let Some(raw_prop) = raw_prop_opt {
+            let prop_val = match raw_prop {
+                Value::String(s) if !s.trim().is_empty() => {
+                    serde_json::from_str::<Value>(s.trim()).ok()
+                }
+                Value::Object(_) => Some(raw_prop.clone()),
+                _ => None,
+            };
+            if let Some(pv) = prop_val {
+                let mut meaningful = false;
+                if let Some(sz) = pv.get("size").and_then(Value::as_i64) {
+                    if sz > 0 {
+                        if sz > 180 {
+                            meaningful = true;
+                            fx.size = "giant".to_string();
+                        } else if sz >= 120 {
+                            meaningful = true;
+                            fx.size = "large".to_string();
+                        } else if sz <= 85 {
+                            meaningful = true;
+                            fx.size = "small".to_string();
+                        }
+                    }
+                }
+                if let Some(col) = pv.get("color").and_then(Value::as_i64) {
+                    let rgb = (col as u32) & 0x00ff_ffff;
+                    if col != 0 && col != -1 && rgb != 0x0000_0000 && rgb != 0x0005_0a19 {
+                        meaningful = true;
+                        fx.color = format!("{rgb:06x}");
+                    }
+                } else if let Some(col_s) = pv.get("color").and_then(Value::as_str) {
+                    let hex = col_s.trim().trim_start_matches('#').to_ascii_lowercase();
+                    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        meaningful = true;
+                        fx.color = hex;
+                    }
+                }
+                if let Some(ext_raw) = pv.get("ext") {
+                    let ext_val = match ext_raw {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            serde_json::from_str::<Value>(s.trim()).ok()
+                        }
+                        Value::Object(_) => Some(ext_raw.clone()),
+                        _ => None,
+                    };
+                    if let Some(ev) = ext_val {
+                        if let Some(tid) = ev
+                            .get("decorInfo")
+                            .and_then(|d| d.get("typoId"))
+                            .and_then(Value::as_u64)
+                        {
+                            fx.typo_id = Some(tid);
+                            meaningful = true;
+                            match tid {
+                                15433 => {
+                                    fx.font = "young".to_string();
+                                    if fx.color.is_empty() {
+                                        fx.color = "f7b503".to_string();
+                                    }
+                                    fx.italic = true;
+                                }
+                                13598 => {
+                                    fx.font = "pixel".to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(fs) = ev
+                            .get("fontStyle")
+                            .or_else(|| ev.get("font"))
+                            .or_else(|| ev.get("style"))
+                            .and_then(Value::as_str)
+                        {
+                            let low = fs.trim().to_ascii_lowercase();
+                            for (key, preset, italic) in [
+                                ("young", "young", true),
+                                ("school", "school", false),
+                                ("pangolin", "pangolin", false),
+                                ("fountain", "fountain", true),
+                                ("pixel", "pixel", false),
+                                ("vintage", "vintage", true),
+                                ("terminal", "terminal", false),
+                                ("florence", "florence", true),
+                                ("retro", "retro", false),
+                                ("serif", "serif", false),
+                            ] {
+                                if low.contains(key) {
+                                    fx.font = preset.to_string();
+                                    if italic {
+                                        fx.italic = true;
+                                    }
+                                    meaningful = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if meaningful || fx.has_visual_style() {
+                    fx.raw_property_ext = Some(pv);
+                }
+            }
+        }
+
+        if let Some(rv) = raw_content_val {
+            let is_rtf = rv
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("rtf"));
+            if is_rtf {
+                if let Some(params_raw) = rv.get("params") {
+                    let p_val = match params_raw {
+                        Value::String(s) => serde_json::from_str::<Value>(s.trim()).ok(),
+                        Value::Object(_) => Some(params_raw.clone()),
+                        _ => None,
+                    };
+                    if let Some(styles) = p_val
+                        .as_ref()
+                        .and_then(|v| v.get("styles"))
+                        .and_then(Value::as_array)
+                    {
+                        let title_str = rv.get("title").and_then(Value::as_str).unwrap_or("");
+                        let title_len = title_str.encode_utf16().count();
+                        let u16_to_char = |u16_idx: usize| -> usize {
+                            let mut u16_acc = 0usize;
+                            for (ci, ch) in title_str.chars().enumerate() {
+                                if u16_acc >= u16_idx {
+                                    return ci;
+                                }
+                                u16_acc += ch.len_utf16();
+                            }
+                            title_str.chars().count()
+                        };
+                        for st_obj in styles {
+                            let start =
+                                st_obj.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let len =
+                                st_obj.get("len").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let covers_msg = title_len == 0 || (start == 0 && len >= title_len);
+                            let Some(st_str) = st_obj.get("st").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if !covers_msg {
+                                if len > 0 && start + len <= title_len {
+                                    let cs = u16_to_char(start);
+                                    let ce = u16_to_char(start + len);
+                                    if cs < ce {
+                                        let mut sp = RtfSpan {
+                                            start: cs,
+                                            end: ce,
+                                            ..Default::default()
+                                        };
+                                        for tok in st_str.split(',').map(str::trim) {
+                                            match tok {
+                                                "f_20" => sp.size = "giant".to_string(),
+                                                "f_18" => {
+                                                    if sp.size.is_empty() {
+                                                        sp.size = "large".to_string();
+                                                    }
+                                                }
+                                                "f_13" => sp.size = "small".to_string(),
+                                                "i" => sp.italic = true,
+                                                "b" => sp.bold = true,
+                                                "u" => sp.underline = true,
+                                                "s" => sp.strike = true,
+                                                _ if tok.starts_with("c_") && tok.len() == 8 => {
+                                                    let hex = tok[2..].to_ascii_lowercase();
+                                                    if hex.chars().all(|c| c.is_ascii_hexdigit())
+                                                        && hex != "000000"
+                                                        && hex != "050a19"
+                                                    {
+                                                        sp.color = hex;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        if sp.has_style() {
+                                            fx.apply_style_range(cs, ce, |seg| {
+                                                if sp.bold {
+                                                    seg.bold = true;
+                                                }
+                                                if sp.italic {
+                                                    seg.italic = true;
+                                                }
+                                                if sp.underline {
+                                                    seg.underline = true;
+                                                }
+                                                if sp.strike {
+                                                    seg.strike = true;
+                                                }
+                                                if !sp.size.is_empty() {
+                                                    seg.size = sp.size.clone();
+                                                }
+                                                if !sp.color.is_empty() {
+                                                    seg.color = sp.color.clone();
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            for tok in st_str.split(',').map(str::trim) {
+                                match tok {
+                                    "f_20" => fx.size = "giant".to_string(),
+                                    "f_18" => {
+                                        if fx.size.is_empty() {
+                                            fx.size = "large".to_string();
+                                        }
+                                    }
+                                    "f_13" => fx.size = "small".to_string(),
+                                    "i" => fx.italic = true,
+                                    "b" => fx.bold = true,
+                                    "u" => fx.underline = true,
+                                    "s" => fx.strike = true,
+                                    _ if tok.starts_with("c_") && tok.len() == 8 => {
+                                        let hex = tok[2..].to_ascii_lowercase();
+                                        if hex.chars().all(|c| c.is_ascii_hexdigit())
+                                            && hex != "000000"
+                                            && hex != "050a19"
+                                        {
+                                            fx.color = hex;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if fx.is_empty() {
+            None
+        } else {
+            Some(fx)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessage {
     #[serde(default)]
@@ -213,6 +857,9 @@ pub struct ChatMessage {
     /// Photo album membership (`group_layout_id`); consecutive photos sharing it render as one grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_group: Option<MediaGroupLayout>,
+    /// Rich text size, color, or `Aa` font style effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_effect: Option<TextEffect>,
     /// Pixel size the sender declared for a photo (`params.width`/`height`). Lets the chat
     /// reserve the final size before the thumbnail loads, so the list does not jump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +871,52 @@ pub struct ChatMessage {
     /// bảng `message_edits`; RAM chỉ giữ cờ để vẽ nhãn "(đã sửa)".
     #[serde(default)]
     pub edited: bool,
+}
+
+/// Return `true` when `m` is a delete control record or a completely blank stub with no text,
+/// media, card, or call identity that would otherwise render as an empty bubble (#353).
+#[must_use]
+pub fn is_hidden_deleted_or_empty_message(m: &ChatMessage) -> bool {
+    if m.kind == crate::message_model::MessageKind::Delete {
+        return true;
+    }
+    m.text.trim().is_empty()
+        && m.sticker_id.is_none()
+        && m.link_url.is_none()
+        && m.link_thumb.is_none()
+        && m.link_title.is_none()
+        && m.link_desc.is_none()
+        && m.photo_original_url.is_none()
+        && m.location.is_none()
+        && m.oa_card.is_none()
+        && m.backup_media_ref.is_none()
+        && m.media_group.is_none()
+        && !m.id.starts_with("call_")
+}
+
+/// Return `true` when `m` represents a voice/video call log bubble.
+fn is_call_log_message(m: &ChatMessage) -> bool {
+    if m.id.starts_with("call_") {
+        return true;
+    }
+    let raw = m.text.trim();
+    raw.starts_with("📞")
+        || raw.starts_with("📹")
+        || raw.starts_with("Cuộc gọi")
+        || matches!(raw, "Bạn đã hủy" | "Bạn bị nhỡ")
+        || m.link_title.as_deref() == Some("sendBubbleMessage")
+        || m.link_desc
+            .as_deref()
+            .is_some_and(|d| matches!(d.trim(), "Cuộc gọi" | "Cuộc gọi thoại" | "Cuộc gọi video"))
+}
+
+/// Convert either epoch seconds or epoch milliseconds to seconds for loose timestamp comparison.
+fn timestamp_as_secs(ts: i64) -> i64 {
+    if ts.abs() >= 100_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
 }
 
 /// Return `true` when `text` is a recall, delete, or vanish tombstone placeholder
@@ -370,11 +1063,21 @@ impl ChatMessage {
         if gained_media_size {
             self.media_size = incoming.media_size;
         }
+        let gained_text_effect = (self.text_effect.is_none() && incoming.text_effect.is_some())
+            || (incoming
+                .text_effect
+                .as_ref()
+                .is_some_and(|e| e.typo_id.is_some())
+                && self.text_effect != incoming.text_effect);
+        if gained_text_effect {
+            self.text_effect = incoming.text_effect.clone();
+        }
         self.delivery = self.delivery.merge(incoming.delivery);
         gained_media_group
             || notice_text_changed
             || gained_oa_card
             || gained_media_size
+            || gained_text_effect
             || previous_mentions != self.resolved_mention_uids
             || before
                 != (
@@ -1007,55 +1710,92 @@ impl Thread {
         }
     }
 
+    fn apply_sidebar_presentation_message(
+        presentation: &mut SidebarPresentation,
+        message: &ChatMessage,
+    ) {
+        let ts = crate::clock::normalize_ts_ms(message.ts);
+        if ts >= crate::clock::normalize_ts_ms(presentation.last_message_ts) {
+            let sender_id = sidebar_sender_id(message)
+                .or_else(|| {
+                    (message.id == presentation.last_message_id
+                        && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts))
+                    .then(|| presentation.last_sender_id.clone())
+                })
+                .unwrap_or_default();
+            let is_placeholder_msg_sender = message.sender.trim().is_empty()
+                || message.sender.trim() == "0"
+                || message.sender.bytes().all(|b| b.is_ascii_digit())
+                || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
+            let prev_is_real = !presentation.last_sender.trim().is_empty()
+                && presentation.last_sender.trim() != "0"
+                && !presentation.last_sender.bytes().all(|b| b.is_ascii_digit())
+                && !crate::sync_proto::is_opaque_global_sender_id(&presentation.last_sender);
+            let keep_resolved = message.id == presentation.last_message_id
+                && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts)
+                && sender_id == presentation.last_sender_id
+                && prev_is_real
+                && is_placeholder_msg_sender;
+            presentation.last_message_ts = message.ts;
+            presentation.last_message_id = message.id.clone();
+            if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
+                presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
+                    sender_id.clone()
+                } else {
+                    message.sender.clone()
+                };
+            }
+            presentation.last_sender_id = sender_id;
+            presentation.last_outgoing = message.is_outgoing;
+        }
+    }
+
     pub fn refresh_sidebar_presentation(&mut self) {
         if let Some(message) = self
             .messages
             .iter()
             .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
         {
-            let ts = crate::clock::normalize_ts_ms(message.ts);
-            if ts >= crate::clock::normalize_ts_ms(self.presentation.last_message_ts) {
-                let sender_id = sidebar_sender_id(message)
-                    .or_else(|| {
-                        (message.id == self.presentation.last_message_id
-                            && ts
-                                == crate::clock::normalize_ts_ms(self.presentation.last_message_ts))
-                        .then(|| self.presentation.last_sender_id.clone())
-                    })
-                    .unwrap_or_default();
-                let is_placeholder_msg_sender = message.sender.trim().is_empty()
-                    || message.sender.trim() == "0"
-                    || message.sender.bytes().all(|b| b.is_ascii_digit())
-                    || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
-                let prev_is_real = !self.presentation.last_sender.trim().is_empty()
-                    && self.presentation.last_sender.trim() != "0"
-                    && !self
-                        .presentation
-                        .last_sender
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                    && !crate::sync_proto::is_opaque_global_sender_id(
-                        &self.presentation.last_sender,
-                    );
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && prev_is_real
-                    && is_placeholder_msg_sender;
-                self.presentation.last_message_ts = message.ts;
-                self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
-                    self.presentation.last_sender =
-                        if is_placeholder_msg_sender && !sender_id.is_empty() {
-                            sender_id.clone()
-                        } else {
-                            message.sender.clone()
-                        };
-                }
-                self.presentation.last_sender_id = sender_id;
-                self.presentation.last_outgoing = message.is_outgoing;
+            Self::apply_sidebar_presentation_message(&mut self.presentation, message);
+        }
+    }
+
+    /// Clone sidebar/thread metadata without cloning `messages`.
+    pub fn summary_clone(&self) -> Self {
+        let mut summary = Self {
+            presentation: self.presentation.clone(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preview: self.preview.clone(),
+            time: self.time.clone(),
+            avatar: self.avatar.clone(),
+            is_group: self.is_group,
+            messages: Vec::new(),
+            unread: self.unread.clone(),
+            vanish: self.vanish.clone(),
+        };
+        if let Some(newest) = self
+            .messages
+            .iter()
+            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
+        {
+            Self::apply_sidebar_presentation_message(&mut summary.presentation, newest);
+            if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
+                summary.preview =
+                    resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
+            }
+            if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
+                summary.time = newest.time.clone();
             }
         }
+        summary
+    }
+
+    /// Clone thread metadata with only a specific delta of messages attached.
+    pub fn delta_clone(&self, messages: Vec<ChatMessage>) -> Self {
+        let mut delta = self.summary_clone();
+        delta.messages = messages;
+        delta
     }
 
     pub fn sidebar_preview(&self) -> String {
@@ -1685,8 +2425,9 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
     }
 }
 
-/// Merge a local send acknowledgement without replacing an existing server clock.
-pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) {
+/// Merge a local send acknowledgement without replacing an existing server clock,
+/// returning the merged message stored in `thread.messages`.
+pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) -> ChatMessage {
     if message.is_outgoing
         && matches!(
             message.delivery,
@@ -1709,6 +2450,7 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
         message.ts = 0;
         message.time.clear();
     }
+    let probe = message.clone();
     merge_thread_into(
         thread,
         Thread {
@@ -1717,6 +2459,15 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
         },
         false,
     );
+    let mut after = MessageIdentityIndex::default();
+    for (row, existing) in thread.messages.iter().enumerate() {
+        after.insert(existing, row);
+    }
+    after
+        .find(&thread.messages, &probe)
+        .and_then(|row| thread.messages.get(row))
+        .cloned()
+        .unwrap_or(probe)
 }
 
 /// Update `target.name` from an incoming thread/friend entry, giving precedence to
@@ -1792,12 +2543,32 @@ pub fn merge_thread_into(
     }
 
     for msg in incoming.messages {
-        if msg.text == "sendBubbleMessage" {
+        if msg.text == "sendBubbleMessage" || is_hidden_deleted_or_empty_message(&msg) {
             continue;
         }
-        let found = identities.find_in_thread(&target.messages, &msg, same_thread);
+        let found = identities
+            .find_in_thread(&target.messages, &msg, same_thread)
+            .or_else(|| {
+                if !msg.id.starts_with("call_") && is_call_log_message(&msg) {
+                    let incoming_s = timestamp_as_secs(msg.ts);
+                    target.messages.iter().rposition(|existing| {
+                        existing.id.starts_with("call_")
+                            && (incoming_s == 0
+                                || existing.ts == 0
+                                || (incoming_s - timestamp_as_secs(existing.ts)).abs() <= 120)
+                    })
+                } else {
+                    None
+                }
+            });
         if let Some(idx) = found {
             let existing_msg = &mut target.messages[idx];
+            if existing_msg.id.starts_with("call_") && !msg.id.starts_with("call_") {
+                identities.remove(existing_msg, idx);
+                *existing_msg = msg;
+                identities.insert(existing_msg, idx);
+                continue;
+            }
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
@@ -1893,6 +2664,12 @@ pub fn merge_thread_into(
                 existing_msg.reactions = msg.reactions;
             }
             existing_msg.is_pinned = existing_msg.is_pinned || msg.is_pinned;
+            if existing_msg.board_topic_id.is_empty() && !msg.board_topic_id.is_empty() {
+                existing_msg.board_topic_id = msg.board_topic_id;
+            }
+            if existing_msg.text_effect.is_none() && msg.text_effect.is_some() {
+                existing_msg.text_effect = msg.text_effect;
+            }
             existing_msg.is_starred = existing_msg.is_starred || msg.is_starred;
             identities.insert(existing_msg, idx);
         } else {
@@ -2248,25 +3025,7 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     let slim: Vec<Thread> = threads
         .iter()
         .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
-        .map(|t| {
-            let mut summary = t.clone();
-            summary.refresh_sidebar_presentation();
-            if let Some(newest) = summary
-                .messages
-                .iter()
-                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-            {
-                if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
-                    summary.preview = resolve_thread_preview_source(&newest.text, Some(newest))
-                        .replace('\n', " ");
-                }
-                if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
-                    summary.time = newest.time.clone();
-                }
-            }
-            summary.messages.clear();
-            summary
-        })
+        .map(Thread::summary_clone)
         .collect();
     with_account_storage_lock(|| {
         if let Ok(text) = serde_json::to_string(&slim) {
@@ -2277,8 +3036,8 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     });
 }
 
-/// Atomically persist account threads and messages to SQLite, then write the summary-only JSON cache.
-pub fn persist_account_threads_and_summary(
+/// Persist a delta of threads/messages to SQLite without rewriting the sidebar JSON cache.
+pub fn persist_account_threads_to_db(
     uin: &str,
     threads: &[Thread],
     with_user_state: bool,
@@ -2290,13 +3049,56 @@ pub fn persist_account_threads_and_summary(
         let db_path = crate::store::db_path_for_account(uin);
         let mut store = crate::store::MessageStore::open(&db_path)?;
         store.ensure_storage_owner(uin)?;
-        let written = if with_user_state {
-            crate::store::persist_threads(&mut store, threads)?
+        if with_user_state {
+            crate::store::persist_threads(&mut store, threads)
         } else {
-            crate::store::persist_received_messages(&mut store, threads)?
-        };
-        save_threads_cache_for(uin, threads);
-        Ok(written)
+            crate::store::persist_received_messages(&mut store, threads)
+        }
+    })
+}
+
+/// Persist GUI-authored message deltas where local flags (`is_starred`, `is_pinned`, reactions)
+/// are authoritative.
+pub fn persist_account_user_deltas_to_db(uin: &str, threads: &[Thread]) -> anyhow::Result<usize> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối lưu dữ liệu khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        crate::store::persist_user_message_deltas(&mut store, threads)
+    })
+}
+
+/// Delete a single message in SQLite under the account storage lock.
+pub fn delete_account_message_in_db(
+    uin: &str,
+    thread_id: &str,
+    msg_id: &str,
+    ts: i64,
+) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá tin khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_message(thread_id, msg_id, ts)
+    })
+}
+
+/// Delete a thread and its messages in SQLite under the account storage lock.
+pub fn delete_account_thread_in_db(uin: &str, thread_id: &str) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá hội thoại khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_thread(thread_id)
     })
 }
 
@@ -2501,8 +3303,17 @@ pub(crate) fn next_client_message_id() -> u64 {
 
 /// Convert inline Markdown (`**bold**`, `__underline__`, `~~strikethrough~~`, `*italic*`) and
 /// line-prefix styles (`## `, `- `, `1. `) into Zalo PC's native `(clean_text, Option<textProperties>)`
-/// format (`{"styles":[{"start":N,"len":M,"st":"b,i,u,s,f_18,lst_1,lst_2"}],"ver":0}` in `compact-app-pc.js`).
+/// format (`{"styles":[{"start":N,"len":M,"st":"b,i,u,s,f_20,f_18,f_13,c_rrggbb,lst_1,lst_2"}],"ver":0}`).
 pub fn extract_zalo_rtf_text_properties(raw: &str) -> (String, Option<String>) {
+    extract_zalo_rtf_text_properties_with_effect(raw, None)
+}
+
+/// Convert inline Markdown plus an optional whole-message [`TextEffect`] into Zalo's native
+/// `(clean_text, Option<textProperties>)` wire payload understood by both Zalo Mobile and Zalo PC.
+pub fn extract_zalo_rtf_text_properties_with_effect(
+    raw: &str,
+    effect: Option<&TextEffect>,
+) -> (String, Option<String>) {
     let mut out_text = String::with_capacity(raw.len());
     let mut styles: Vec<Value> = Vec::new();
 
@@ -2513,6 +3324,22 @@ pub fn extract_zalo_rtf_text_properties(raw: &str) -> (String, Option<String>) {
         }
         let mut line = *raw_line;
         let mut line_tags: Vec<&'static str> = Vec::new();
+        let mut indent_lvl: usize = 0;
+        while let Some(rest) = line.strip_prefix("  ") {
+            if indent_lvl >= 5 {
+                break;
+            }
+            line = rest;
+            indent_lvl += 1;
+        }
+        match indent_lvl {
+            1 => line_tags.push("ind_10"),
+            2 => line_tags.push("ind_20"),
+            3 => line_tags.push("ind_30"),
+            4 => line_tags.push("ind_40"),
+            5 => line_tags.push("ind_50"),
+            _ => {}
+        }
         if let Some(rest) = line.strip_prefix("### ") {
             line = rest;
             line_tags.push("b");
@@ -2585,6 +3412,54 @@ pub fn extract_zalo_rtf_text_properties(raw: &str) -> (String, Option<String>) {
         }
     }
 
+    if let Some(fx) = effect.filter(|e| e.has_visual_style()) {
+        if !fx.spans.is_empty() {
+            let char_u16_offsets: Vec<usize> = {
+                let mut v = Vec::with_capacity(out_text.chars().count() + 1);
+                let mut acc = 0usize;
+                v.push(0);
+                for ch in out_text.chars() {
+                    acc += ch.len_utf16();
+                    v.push(acc);
+                }
+                v
+            };
+            let max_c = char_u16_offsets.len().saturating_sub(1);
+            for sp in &fx.spans {
+                let cs = sp.start.min(max_c);
+                let ce = sp.end.min(max_c);
+                if cs >= ce {
+                    continue;
+                }
+                let st_str = sp.to_zalo_st_tokens();
+                if st_str.is_empty() {
+                    continue;
+                }
+                let u16_s = char_u16_offsets[cs];
+                let u16_e = char_u16_offsets[ce];
+                if u16_e > u16_s {
+                    styles.push(json!({
+                        "start": u16_s,
+                        "len": u16_e - u16_s,
+                        "st": st_str,
+                    }));
+                }
+            }
+        } else {
+            let total_u16 = out_text.encode_utf16().count();
+            if total_u16 > 0 {
+                let st_str = fx.caret_span(0, 1).to_zalo_st_tokens();
+                if !st_str.is_empty() {
+                    styles.push(json!({
+                        "start": 0,
+                        "len": total_u16,
+                        "st": st_str,
+                    }));
+                }
+            }
+        }
+    }
+
     if styles.is_empty() {
         (raw.to_string(), None)
     } else {
@@ -2638,7 +3513,7 @@ fn format_incoming_zalo_rtf(title: &str, params_str: &str) -> String {
         }
         let seg = String::from_utf16_lossy(&u16_units[s..e]);
         let tags: Vec<&str> = st.split(',').collect();
-        let is_bold = tags.contains(&"b") || tags.iter().any(|t| t.starts_with("f_"));
+        let is_bold = tags.contains(&"b") || tags.iter().any(|t| matches!(*t, "f_18" | "f_20"));
         let is_italic = tags.contains(&"i");
         let is_under = tags.contains(&"u");
         let is_strike = tags.contains(&"s");
@@ -2676,10 +3551,22 @@ pub(crate) async fn send_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
+    send_message_with_client_id_and_effect(s, to_id, text, now, None).await
+}
+
+/// Send a 1-1 text message with an explicit client ID and optional [`TextEffect`].
+pub(crate) async fn send_message_with_client_id_and_effect(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    now: u64,
+    text_effect: Option<&TextEffect>,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
+    let (clean_text, text_props_opt) =
+        extract_zalo_rtf_text_properties_with_effect(text, text_effect);
     let mut body = obj(&[
         ("toid", json!(to_id)),
         ("message", json!(clean_text)),
@@ -2728,6 +3615,17 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
+    send_group_message_with_client_id_and_effect(s, grid, text, now, None).await
+}
+
+/// Send a group text message with an explicit client ID and optional [`TextEffect`].
+pub(crate) async fn send_group_message_with_client_id_and_effect(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    now: u64,
+    text_effect: Option<&TextEffect>,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -2735,7 +3633,8 @@ pub(crate) async fn send_group_message_with_client_id(
         .trim_start_matches("group_")
         .trim_start_matches('g')
         .trim_start_matches('G');
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
+    let (clean_text, text_props_opt) =
+        extract_zalo_rtf_text_properties_with_effect(text, text_effect);
     let mut body = obj(&[
         ("grid", json!(clean_grid)),
         ("message", json!(clean_text)),
@@ -2765,6 +3664,18 @@ pub(crate) async fn send_group_message_with_client_id(
         }
     }
     Ok(resp)
+}
+
+/// Return `true` when `s` is a bare formatted byte size such as `"12.1 KB"` or `"1.4 MB"`.
+fn is_formatted_file_size_label(s: &str) -> bool {
+    let Some((num, unit)) = s.trim().split_once(' ') else {
+        return false;
+    };
+    matches!(
+        unit,
+        "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB"
+    ) && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 /// Format a byte count into a human-readable size string (e.g. `"1.4 MB"`, `"320 KB"`).
@@ -4656,12 +5567,29 @@ fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
 }
 
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
-pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(3800))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
+pub async fn scrape_opengraph_metadata(url: &str, proxy_url: Option<&str>) -> Option<LinkMetadata> {
+    static OG_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let owned_client;
+    let client = if proxy_url.is_none() {
+        OG_CLIENT
+            .get_or_init(|| {
+                crate::session::proxied_client_builder(None)
+                    .ok()?
+                    .timeout(std::time::Duration::from_millis(3800))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()
+                    .ok()
+            })
+            .as_ref()?
+    } else {
+        owned_client = crate::session::proxied_client_builder(proxy_url)
+            .ok()?
+            .timeout(std::time::Duration::from_millis(3800))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .ok()?;
+        &owned_client
+    };
     let resp = client
         .get(url)
         .header(
@@ -4822,7 +5750,7 @@ pub async fn parse_link_metadata(s: &Session, raw_url: &str) -> Result<LinkMetad
     }
 
     if meta.title.is_empty() || meta.thumb.is_empty() || meta.desc.is_empty() {
-        if let Some(og) = scrape_opengraph_metadata(&url).await {
+        if let Some(og) = scrape_opengraph_metadata(&url, s.proxy_url.as_deref()).await {
             if meta.title.is_empty() && !og.title.is_empty() {
                 meta.title = og.title;
             }
@@ -6876,23 +7804,100 @@ pub fn icon_to_emoji(icon: &str) -> &'static str {
     }
 }
 
-/// Replace Zalo `/-code` emoticon tokens in message text with emoji for display
-/// (e.g. the quick "like" button sends the text `/-strong`). Only whole whitespace-separated
-/// tokens with a known code are replaced; unknown codes and all other text stay as typed.
+/// Replace Zalo classic emoticon tokens (`/-strong`, `:B`, `:D`, `:)`, etc.) in message text
+/// with Unicode emoji for display. Only whole whitespace-separated tokens with a known code are
+/// replaced; URLs, timestamps, code blocks, and unknown codes stay verbatim.
 pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
     fn emoji_for(token: &str) -> Option<&'static str> {
-        Some(match token {
+        if token.len() < 2 || token.len() > 12 || !token.is_ascii() {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        Some(match lower.as_str() {
             "/-strong" => "👍",
-            "/-weak" => "👎",
+            "/-weak" | "/-bad" => "👎",
             "/-heart" => "❤️",
             "/-break" => "💔",
             "/-ok" => "👌",
-            "/-v" => "✌️",
+            "/-v" | "/-jj" => "✌️",
             "/-rose" => "🌹",
+            "/-fade" => "🥀",
+            "/-showlove" => "🥰",
+            "/-beer" => "🍺",
+            "/-coffee" => "☕",
+            "/-bd" => "🎂",
+            "/-cake" => "🍰",
+            "/-bome" => "💣",
+            "/-shit" => "💩",
+            "/-li" => "⚡",
+            "/-thanks" | "_()_" => "🙏",
+            "/-punch" => "👊",
+            "/-share" => "🤝",
+            "/-no" => "🙅",
+            "/-loveu" => "🤟",
+            "/-flag" => "🚩",
+            ":)" => "🙂",
+            ":))" | ":')" => "😂",
+            ":d" => "😀",
+            ":>" => "😆",
+            ":3" => "😗",
+            ":-*" => "😘",
+            ":*" => "😙",
+            ":b" | ";8" => "🤓",
+            ";d" => "😄",
+            ";-d" => "😁",
+            ";-)" => "😉",
+            ":p" => "😛",
+            ";p" => "😜",
+            ":$" => "😳",
+            ":~" | ":v" => "😏",
+            ":o" | ";o" => "😮",
+            ":-o" => "😲",
+            ":(" => "🙁",
+            ":((" => "😭",
+            ":-((" => "😢",
+            ":-h" => "😠",
+            "--b" => "😓",
+            "x-)" => "😍",
+            "8-)" | "b-)" => "😎",
+            ":q" => "🙄",
+            ";?" => "🤔",
+            ":|" | ":-|" => "😐",
+            ";xx" => "😵",
+            ":--|" => "😑",
+            ";g" | ":;" => "😬",
+            ":z" => "😴",
+            ":l" => "😒",
+            "p-(" => "😩",
+            ":-bye" => "👋",
+            ":x" => "🤐",
+            "|-)" => "😪",
+            ":wipe" => "😅",
+            ":!" => "😱",
+            "8*" | "8*)" => "🤩",
+            ":-dig" => "🤧",
+            ":t" => "🤢",
+            "&-(" => "🤕",
+            ":handclap" => "👏",
+            ">-|" | ":-l" => "😤",
+            ":-f" => "😡",
+            ":-r" => "😖",
+            ";-/" => "😕",
+            ";-x" => "😶",
+            ";-s" => "😰",
+            ";!" | ";-!" => "😨",
+            ";f" => "😈",
+            ";-a" => "😇",
+            ":-<" => "😞",
+            "$-)" => "🤑",
+            ":+" => "🥴",
             _ => return None,
         })
     }
-    if !text.contains("/-") {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b':' | b';' | b'/' | b'-' | b'_' | b'8'))
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -8494,7 +9499,7 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, true).await
+    poll_messages_and_previews(s, state, threads, true, true).await
 }
 
 pub(crate) async fn poll_gui_messages(
@@ -8502,7 +9507,15 @@ pub(crate) async fn poll_gui_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, false).await
+    poll_messages_and_previews(s, state, threads, false, false).await
+}
+
+pub(crate) async fn poll_gui_login_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, true, false).await
 }
 
 async fn poll_messages_and_previews(
@@ -8510,6 +9523,7 @@ async fn poll_messages_and_previews(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
     preload_group_history: bool,
+    persist_local: bool,
 ) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -8585,8 +9599,11 @@ async fn poll_messages_and_previews(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    if let Some(uin) = self_uin.as_deref() {
-        let _ = persist_account_threads_and_summary(uin, threads, false);
+    if persist_local {
+        if let Some(uin) = self_uin.as_deref() {
+            let _ = persist_account_threads_to_db(uin, threads, false);
+            save_threads_cache_for(uin, threads);
+        }
     }
     Ok(())
 }
@@ -8648,9 +9665,6 @@ fn extract_content_text(v: &Value) -> Option<String> {
                 });
             if o.get("action").and_then(Value::as_str) == Some("rtf") {
                 if let Some(title) = o.get("title").and_then(Value::as_str) {
-                    if let Some(params_s) = o.get("params").and_then(Value::as_str) {
-                        return Some(format_incoming_zalo_rtf(title, params_s));
-                    }
                     return Some(title.to_string());
                 }
             }
@@ -9148,7 +10162,7 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_string);
-            let desc = o
+            let mut desc = o
                 .get("description")
                 .or_else(|| o.get("caption"))
                 .and_then(Value::as_str)
@@ -9210,6 +10224,20 @@ fn extract_link_info(v: &Value) -> LinkCardFields {
                     || p_json.get("checksum").is_some()
                 {
                     has_file_params = true;
+                }
+                if desc.is_none() && !is_voice && !is_video {
+                    let fsz = p_json
+                        .get("fileSize")
+                        .or_else(|| p_json.get("fSize"))
+                        .or_else(|| o.get("fileSize"))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .filter(|&sz| sz > 0);
+                    if let Some(sz) = fsz {
+                        desc = Some(format_file_size(sz));
+                    }
                 }
                 src = p_json
                     .get("src")
@@ -10299,7 +11327,10 @@ pub(crate) fn parse_chat_message_for_account(
             || is_hash_image_filename
         {
             if let Some(cap) = link_desc.as_deref().map(str::trim).filter(|d| {
-                !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://")
+                !d.is_empty()
+                    && !d.starts_with("http://")
+                    && !d.starts_with("https://")
+                    && !is_formatted_file_size_label(d)
             }) {
                 content = format!("[Hình ảnh] {cap}");
             } else {
@@ -10744,6 +11775,8 @@ pub(crate) fn parse_chat_message_for_account(
         crate::message_model::MessageKind::Text
     };
 
+    let text_effect = TextEffect::from_wire_item(it, raw_content_val);
+
     Some(ChatMessage {
         kind: msg_kind,
         id: msg_id,
@@ -10754,6 +11787,7 @@ pub(crate) fn parse_chat_message_for_account(
         time,
         is_outgoing,
         ts,
+        text_effect,
         delivery: if is_outgoing {
             crate::message_model::DeliveryState::ServerAccepted
         } else {
@@ -11244,6 +12278,12 @@ pub fn merge_previews_for_account(threads: &mut Vec<Thread>, resp: &Value, self_
                         existing.reaction_summaries = parsed.reaction_summaries;
                     }
                     existing.is_pinned = existing.is_pinned || parsed.is_pinned;
+                    if existing.board_topic_id.is_empty() && !parsed.board_topic_id.is_empty() {
+                        existing.board_topic_id = parsed.board_topic_id;
+                    }
+                    if existing.text_effect.is_none() && parsed.text_effect.is_some() {
+                        existing.text_effect = parsed.text_effect;
+                    }
                     existing.is_starred = existing.is_starred || parsed.is_starred;
                     identities.insert(existing, row);
                 } else {
@@ -11669,6 +12709,19 @@ pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, Str
     Ok((false, format!("Truy cập {days} ngày trước")))
 }
 
+/// Report active presence via HTTP `/api/social/profile/ping` (`cmd 11142`, `Zalo-26.11.12` `active(status)`).
+pub async fn send_profile_active_ping(s: &Session, status: u8) -> Result<Value> {
+    if s.login.is_none() || s.domains.profile.is_empty() {
+        return Ok(json!({}));
+    }
+    let body = obj(&[("status", json!(status)), ("imei", json!(s.imei))]);
+    let url = format!(
+        "{}/api/social/profile/ping",
+        s.domains.profile.trim_end_matches('/')
+    );
+    s.get_encoded_checked(&url, &body).await
+}
+
 /// Send a friend request to a target user (`/api/friend/sendreq`, cmd `11424`).
 pub async fn send_friend_request(s: &Session, to_id: &str, msg: &str) -> Result<Value> {
     if s.login.is_none() {
@@ -11921,20 +12974,35 @@ pub async fn vote_poll(
 /// `TEXT_TOPIC=0`, `LINK_TOPIC=1`, `MSG_TOPIC=2`, `POLL_TOPIC=3`, `REMINDER_TOPIC=4`).
 pub const MSG_TOPIC: i32 = 2;
 
-/// Group id as the board API expects it: no `g`/`group_` prefix.
-fn board_grid(thread_id: &str) -> String {
-    thread_id
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G')
-        .trim()
-        .to_string()
+/// Conversation id as the board API expects it: no `g`/`group_` or `u`/`oneone_` prefix.
+fn board_grid(thread_id: &str, is_group: bool) -> String {
+    if is_group {
+        thread_id
+            .trim_start_matches("group_")
+            .trim_start_matches('g')
+            .trim_start_matches('G')
+            .trim()
+            .to_string()
+    } else {
+        thread_id
+            .trim_start_matches("oneone/")
+            .trim_start_matches("oneone_")
+            .trim_start_matches('u')
+            .trim_start_matches('U')
+            .trim()
+            .to_string()
+    }
+}
+
+/// Extract the numeric `error_code` from a decrypted board response (`0` on success).
+fn board_error_code(resp: &Value) -> i64 {
+    resp.get("error_code").and_then(Value::as_i64).unwrap_or(0)
 }
 
 /// Zalo answers HTTP 200 with `error_code` in the body; non-zero means the board call was refused
 /// (permissions, stale grid, unsupported thread) and nothing changed server-side.
 fn board_reject_nonzero(resp: Value) -> Result<Value> {
-    let code = resp.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    let code = board_error_code(&resp);
     if code != 0 {
         let msg = resp
             .get("error_message")
@@ -11946,10 +13014,39 @@ fn board_reject_nonzero(resp: Value) -> Result<Value> {
     Ok(resp)
 }
 
-/// Topic `params` object for a pinned message, using the field names Zalo reads back
-/// (`params.global_msg_id`, `params.client_msg_id`, `params.senderUid`, `params.msg_type`,
-/// `params.title` — `getTopicDataFromMessage` in `compact-app-pc.js`).
-fn message_topic_params(msg: &ChatMessage, thread_id: &str) -> Value {
+/// Map a chat message to Zalo PC's `CLI_MSG_TYPE_*` numeric code for pinned topic params.
+pub(crate) fn message_cli_msg_type(msg: &ChatMessage) -> i32 {
+    if msg.sticker_id.is_some() {
+        return 36;
+    }
+    match msg.kind {
+        crate::message_model::MessageKind::Voice => 31,
+        crate::message_model::MessageKind::Photo => 32,
+        crate::message_model::MessageKind::Sticker => 36,
+        crate::message_model::MessageKind::Contact => 38,
+        crate::message_model::MessageKind::Link => 40,
+        crate::message_model::MessageKind::Location => 43,
+        crate::message_model::MessageKind::Video => 44,
+        crate::message_model::MessageKind::File => 46,
+        crate::message_model::MessageKind::Gif => 49,
+        _ => {
+            if msg.link_url.is_some() {
+                40
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Topic `params` object for a pinned message, using the field names Zalo PC reads and writes
+/// (`client_msg_id`, `global_msg_id`, `senderUid`, `senderName`, `title`, `msg_type`).
+pub(crate) fn message_topic_params(
+    msg: &ChatMessage,
+    thread_id: &str,
+    self_uid: &str,
+    self_name: &str,
+) -> Value {
     let title = if msg.sticker_id.is_some() {
         "[Nhãn dán]".to_string()
     } else {
@@ -11959,26 +13056,49 @@ fn message_topic_params(msg: &ChatMessage, thread_id: &str) -> Value {
             s.push('…');
         }
         if s.is_empty() {
-            "[Tin nhắn]".to_string()
+            match msg.kind {
+                crate::message_model::MessageKind::Photo => "[Hình ảnh]".to_string(),
+                crate::message_model::MessageKind::Video => "[Video]".to_string(),
+                crate::message_model::MessageKind::Voice => "[Tin nhắn thoại]".to_string(),
+                crate::message_model::MessageKind::File => "[Tệp đính kèm]".to_string(),
+                crate::message_model::MessageKind::Location => "[Vị trí]".to_string(),
+                crate::message_model::MessageKind::Contact => "[Danh thiếp]".to_string(),
+                crate::message_model::MessageKind::Gif => "[GIF]".to_string(),
+                _ => "[Tin nhắn]".to_string(),
+            }
         } else {
             s
         }
     };
-    let sender = if msg.is_outgoing {
-        "0".to_string()
+    let sender_uid = if msg.is_outgoing {
+        if !self_uid.trim().is_empty() {
+            self_uid.trim().to_string()
+        } else {
+            "0".to_string()
+        }
     } else {
-        sidebar_sender_id(msg).unwrap_or_else(|| thread_id.to_string())
+        sidebar_sender_id(msg)
+            .filter(|id| !id.is_empty() && id != "0")
+            .unwrap_or_else(|| board_grid(thread_id, false))
+    };
+    let sender_name = if msg.is_outgoing && !self_name.trim().is_empty() {
+        self_name.trim().to_string()
+    } else {
+        msg.sender.trim().to_string()
     };
     json!({
-        "global_msg_id": msg.id,
         "client_msg_id": msg.client_message_id,
-        "senderUid": sender,
+        "global_msg_id": msg.id,
+        "senderUid": sender_uid,
+        "senderName": sender_name,
         "title": title,
-        "createTime": msg.ts,
+        "msg_type": message_cli_msg_type(msg),
     })
 }
 
-fn board_topic_body(grid: &str, thread_id: &str, msg: &ChatMessage, imei: &str) -> Value {
+/// Group pin payload for `POST /api/board/topic/createv2` (cmd `12007`).
+/// Zalo PC omits `needPin` and `src` for `createv2` with `MSG_TOPIC`.
+pub(crate) fn group_pin_topic_body(grid: &str, params_json: String, imei: &str) -> Value {
     json!({
         "grid": grid,
         "type": MSG_TOPIC,
@@ -11986,86 +13106,152 @@ fn board_topic_body(grid: &str, thread_id: &str, msg: &ChatMessage, imei: &str) 
         "emoji": "",
         "startTime": -1,
         "duration": -1,
-        "params": message_topic_params(msg, thread_id).to_string(),
-        "needPin": true,
+        "params": params_json,
         "pinAct": 1,
         "repeat": 0,
-        "src": 0,
         "imei": imei,
     })
+}
+
+/// 1-1 pin payload for `GET /api/friendboard/create` (cmd `12067`).
+pub(crate) fn oneone_pin_topic_body(
+    conversation_id: &str,
+    params_json: String,
+    version: i64,
+) -> Value {
+    json!({
+        "conversationId": conversation_id,
+        "topic": {
+            "type": MSG_TOPIC,
+            "color": -16777216,
+            "emoji": "",
+            "startTime": -1,
+            "duration": -1,
+            "repeat": 0,
+            "src": -1,
+            "pinAct": 1,
+            "params": params_json,
+        },
+        "version": version,
+        "lang": "vi",
+    })
+}
+
+/// Unpin payload for `GET /api/board/multi_unpin` (group) or `GET /api/friendboard/multi_unpin` (1-1).
+pub(crate) fn unpin_topic_body(grid: &str, is_group: bool, topic_id: &str, version: i64) -> Value {
+    let topic_entry = json!({ "topicId": topic_id, "topicType": MSG_TOPIC });
+    if is_group {
+        json!({
+            "grid": grid,
+            "topics": [topic_entry],
+            "boardVersion": version,
+        })
+    } else {
+        json!({
+            "conversationId": grid,
+            "topics": [topic_entry],
+            "version": version,
+            "lang": "vi",
+        })
+    }
+}
+
+/// Extract the newly created board topic id from a `pin_message` response.
+pub fn extract_created_topic_id(resp: &Value) -> String {
+    let data = match resp.get("data") {
+        Some(Value::String(txt)) => serde_json::from_str::<Value>(txt).unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    let pick = |val: &Value| {
+        val.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| val.as_i64().map(|n| n.to_string()))
+    };
+    pick(&data)
+        .or_else(|| data.pointer("/topic/id").and_then(pick))
+        .or_else(|| data.pointer("/topic/topicId").and_then(pick))
+        .or_else(|| data.pointer("/id").and_then(pick))
+        .or_else(|| data.pointer("/topicId").and_then(pick))
+        .or_else(|| data.pointer("/data/id").and_then(pick))
+        .or_else(|| data.pointer("/data/topicId").and_then(pick))
+        .unwrap_or_default()
 }
 
 /// Pin one chat message.
 ///
 /// Zalo stores a pinned message as a *board topic* of type `MSG_TOPIC` and pins it in the same
 /// call. Groups: POST `groupboard-wpa` `/api/board/topic/createv2` (cmd `12007`). 1-1 chats:
-/// GET `friendboard-wpa` `/api/friendboard/create` (cmd `12067`, confirmed by a live web capture).
+/// GET `friendboard-wpa` `/api/friendboard/create` (cmd `12067`).
+/// Automatically retries once with the live board version on error `183` (`INVALID_BOARD_VERSION`).
 pub async fn pin_message(
     s: &Session,
     thread_id: &str,
     is_group: bool,
     msg: &ChatMessage,
 ) -> Result<Value> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    let grid = board_grid(thread_id);
-    let body = if is_group {
-        board_topic_body(&grid, thread_id, msg, &s.imei)
-    } else {
-        // 1-1 uses the friend board: same topic fields, keyed by the peer uid.
-        let mut v = board_topic_body(&grid, thread_id, msg, &s.imei);
-        if let Some(obj) = v.as_object_mut() {
-            obj.remove("grid");
-            obj.insert("uid".into(), json!(grid));
-        }
-        v
-    };
-    let params = s.encoded_params(&body)?;
+    let login = s
+        .login
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("chưa đăng nhập"))?;
+    let grid = board_grid(thread_id, is_group);
+    let params_json =
+        message_topic_params(msg, thread_id, &login.uin, &login.display_name).to_string();
+
     if is_group {
+        let body = group_pin_topic_body(&grid, params_json, &s.imei);
+        let params = s.encoded_params(&body)?;
         let url = format!(
             "{}/api/board/topic/createv2?{}",
             crate::endpoints::GROUP_BOARD,
             s.common_params()
         );
         let resp = s.post_form(&url, format!("params={params}")).await?;
-        board_reject_nonzero(s.maybe_decrypt(resp, s.session_key_bytes()).await)
-    } else {
-        let url = format!(
-            "{}/api/friendboard/create?{}&params={params}",
-            crate::endpoints::FRIEND_BOARD,
-            s.common_params()
-        );
-        let resp = s.get(&url).await?;
-        board_reject_nonzero(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        board_trace("pin/group", &format!("code={}", board_error_code(&dec)));
+        return board_reject_nonzero(dec);
     }
+
+    let send_oneone = |version: i64| {
+        let body = oneone_pin_topic_body(&grid, params_json.clone(), version);
+        let s = s.clone();
+        async move {
+            let params = s.encoded_params(&body)?;
+            let url = format!(
+                "{}/api/friendboard/create?{}&params={params}",
+                crate::endpoints::FRIEND_BOARD,
+                s.common_params()
+            );
+            let resp = s.get(&url).await?;
+            Ok::<Value, anyhow::Error>(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+        }
+    };
+
+    let dec = send_oneone(0).await?;
+    let code = board_error_code(&dec);
+    board_trace("pin/1-1", &format!("code={code}"));
+    if code == 183 {
+        if let Ok((_, live_ver)) = list_board_topics_with_version(s, thread_id, false).await {
+            let retry = send_oneone(live_ver).await?;
+            board_trace(
+                "pin/1-1-retry",
+                &format!("ver={live_ver} code={}", board_error_code(&retry)),
+            );
+            return board_reject_nonzero(retry);
+        }
+    }
+    board_reject_nonzero(dec)
 }
 
-/// Unpin a chat message previously pinned with [`pin_message`].
-pub async fn unpin_message(
+async fn send_unpin_request(
     s: &Session,
-    thread_id: &str,
+    grid: &str,
     is_group: bool,
     topic_id: &str,
+    version: i64,
 ) -> Result<Value> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    if topic_id.trim().is_empty() {
-        // Without the board topic id the server has nothing to address; say so instead of letting
-        // it answer with the opaque 114 "invalid parameter".
-        anyhow::bail!("chưa có mã bảng tin (topic id) của tin nhắn này");
-    }
-    let grid = board_grid(thread_id);
-    // Zalo unpins topics through the multi_unpin GET endpoint. Its `topics` array carries
-    // `{topicId, topicType}` objects (module `L()` in `compact-app-pc.js`), not bare id strings —
-    // sending strings is rejected with error 114 "invalid parameter".
-    let topic_entry = json!({ "topicId": topic_id, "topicType": MSG_TOPIC });
-    let body = if is_group {
-        json!({ "grid": grid, "topics": [topic_entry], "boardVersion": 0 })
-    } else {
-        json!({ "uid": grid, "topics": [topic_entry], "boardVersion": 0 })
-    };
+    let body = unpin_topic_body(grid, is_group, topic_id, version);
     let params = s.encoded_params(&body)?;
     let url = if is_group {
         format!(
@@ -12081,7 +13267,78 @@ pub async fn unpin_message(
         )
     };
     let resp = s.get(&url).await?;
-    board_reject_nonzero(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Unpin a chat message previously pinned with [`pin_message`].
+/// Automatically retries once with the live board version on error `183` (`INVALID_BOARD_VERSION`).
+pub async fn unpin_message(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+    topic_id: &str,
+) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    if topic_id.trim().is_empty() {
+        anyhow::bail!("chưa có mã bảng tin (topic id) của tin nhắn này");
+    }
+    let grid = board_grid(thread_id, is_group);
+    let dec = send_unpin_request(s, &grid, is_group, topic_id, 0).await?;
+    let code = board_error_code(&dec);
+    board_trace("unpin", &format!("group={is_group} code={code}"));
+    if code == 183 {
+        if let Ok((_, live_ver)) = list_board_topics_with_version(s, thread_id, is_group).await {
+            let retry = send_unpin_request(s, &grid, is_group, topic_id, live_ver).await?;
+            board_trace(
+                "unpin-retry",
+                &format!("ver={live_ver} code={}", board_error_code(&retry)),
+            );
+            return board_reject_nonzero(retry);
+        }
+    }
+    board_reject_nonzero(dec)
+}
+
+/// Unpin a chat message, resolving its missing `topic_id` from the server board if needed.
+/// If the message is already absent from the server's pinned board, succeeds cleanly so stale
+/// local pin flags can be cleared.
+pub async fn unpin_message_for_msg(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+    topic_id: &str,
+    msg: &ChatMessage,
+) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    if !topic_id.trim().is_empty() {
+        return unpin_message(s, thread_id, is_group, topic_id).await;
+    }
+    let (topics, live_ver) = list_board_topics_with_version(s, thread_id, is_group).await?;
+    let matched = topics.iter().find(|t| {
+        t.msg_ids.iter().any(|id| {
+            id == &msg.id || (!msg.client_message_id.is_empty() && id == &msg.client_message_id)
+        })
+    });
+    let Some(topic) = matched else {
+        board_trace(
+            "unpin/resolve",
+            "not found on server board; clearing local pin",
+        );
+        return Ok(json!({ "error_code": 0, "already_unpinned": true }));
+    };
+    let grid = board_grid(thread_id, is_group);
+    let dec = send_unpin_request(s, &grid, is_group, &topic.id, live_ver).await?;
+    if board_error_code(&dec) == 183 {
+        if let Ok((_, fresh_ver)) = list_board_topics_with_version(s, thread_id, is_group).await {
+            let retry = send_unpin_request(s, &grid, is_group, &topic.id, fresh_ver).await?;
+            return board_reject_nonzero(retry);
+        }
+    }
+    board_reject_nonzero(dec)
 }
 
 /// One pinned board item as the server reports it.
@@ -12091,6 +13348,10 @@ pub struct BoardTopic {
     /// Message ids from `topic.params` (`global_msg_id` / `client_msg_id`), used to match the
     /// pinned message back to a loaded bubble.
     pub msg_ids: Vec<String>,
+    /// Sender display name extracted from `topic.params.senderName`, if present.
+    pub sender: String,
+    /// Preview text extracted from `topic.params.title`, if present.
+    pub preview: String,
 }
 
 fn collect_msg_ids(params: &Value, out: &mut Vec<String>) {
@@ -12108,13 +13369,21 @@ fn collect_msg_ids(params: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Parse a board list response into topics. `data` is normally a JSON object, but some endpoints
-/// hand it back as a JSON string.
-pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
+/// Parse a board list response into `(topics, board_version)`. `data` is normally a JSON object,
+/// but some endpoints hand it back as a JSON string.
+pub fn parse_board_topics_with_version(resp: &Value) -> (Vec<BoardTopic>, i64) {
     let mut data = resp.get("data").cloned().unwrap_or(Value::Null);
     if let Value::String(txt) = &data {
         data = serde_json::from_str::<Value>(txt).unwrap_or(Value::Null);
     }
+    let version = data
+        .get("version")
+        .or_else(|| data.get("boardVersion"))
+        .or_else(|| resp.get("version"))
+        .or_else(|| resp.get("boardVersion"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
     let mut raw: Vec<Value> = Vec::new();
     match &data {
         Value::Array(items) => raw.extend(items.iter().cloned()),
@@ -12145,21 +13414,45 @@ pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
             continue;
         }
         let mut msg_ids: Vec<String> = Vec::new();
+        let mut sender = String::new();
+        let mut preview = String::new();
         if let Some(params) = item.get("params") {
             let params = match params {
                 Value::String(txt) => serde_json::from_str::<Value>(txt).unwrap_or(Value::Null),
                 other => other.clone(),
             };
             collect_msg_ids(&params, &mut msg_ids);
+            if let Some(s) = params
+                .get("senderName")
+                .or_else(|| params.get("sender"))
+                .and_then(Value::as_str)
+            {
+                sender = s.trim().to_string();
+            }
+            if let Some(p) = params
+                .get("title")
+                .or_else(|| params.get("msg"))
+                .and_then(Value::as_str)
+            {
+                preview = p.trim().to_string();
+            }
         }
-        out.push(BoardTopic { id, msg_ids });
+        out.push(BoardTopic {
+            id,
+            msg_ids,
+            sender,
+            preview,
+        });
     }
-    out
+    (out, version)
+}
+
+/// Parse a board list response into topics.
+pub fn parse_board_topics(resp: &Value) -> Vec<BoardTopic> {
+    parse_board_topics_with_version(resp).0
 }
 
 fn board_trace(label: &str, detail: &str) {
-    // Opt-in diagnostics: `HZ_BOARD_TRACE=1` appends the board calls to `board_trace.log`
-    // (gitignored). Off by default: payloads carry conversation content.
     if std::env::var("HZ_BOARD_TRACE").ok().as_deref() != Some("1") {
         return;
     }
@@ -12187,21 +13480,19 @@ async fn board_post_json(s: &Session, url: &str, body: &Value) -> Result<Value> 
     board_reject_nonzero(dec)
 }
 
-/// Fetch the pinned board items of a conversation, so pins made elsewhere show up here too.
+/// Fetch the pinned board items and current board version of a conversation.
 ///
-/// Zalo has two generations of this API and which one answers depends on the account/session, so
-/// both are tried in order and the first accepted reply wins:
-/// - 1-1: `GET /api/friendboard/list` (cmd `12065`), then `POST /api/board/oneone/list` (cmd `12432`).
-/// - group: `GET /api/board/pin/list` (cmd `12001`), then `GET /api/board/list` (cmd `12140`).
-pub async fn list_board_topics(
+/// - 1-1: `GET /api/friendboard/list` (cmd `12065`, `{ conversationId, version: 0 }`).
+/// - group: `GET /api/board/pin/list` (cmd `12001`), fallback `GET /api/board/list` (cmd `12140`).
+pub async fn list_board_topics_with_version(
     s: &Session,
     thread_id: &str,
     is_group: bool,
-) -> Result<Vec<BoardTopic>> {
+) -> Result<(Vec<BoardTopic>, i64)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let grid = board_grid(thread_id);
+    let grid = board_grid(thread_id, is_group);
     let mut errors: Vec<String> = Vec::new();
 
     if is_group {
@@ -12214,9 +13505,9 @@ pub async fn list_board_topics(
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
-                    let topics = parse_board_topics(&v);
-                    board_trace("pin/list", &format!("ok topics={}", topics.len()));
-                    return Ok(topics);
+                    let (topics, ver) = parse_board_topics_with_version(&v);
+                    board_trace("pin/list", &format!("ok topics={} ver={ver}", topics.len()));
+                    return Ok((topics, ver));
                 }
                 Err(e) => {
                     board_trace("pin/list", &format!("err {e}"));
@@ -12236,9 +13527,12 @@ pub async fn list_board_topics(
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
-                    let topics = parse_board_topics(&v);
-                    board_trace("board/list", &format!("ok topics={}", topics.len()));
-                    return Ok(topics);
+                    let (topics, ver) = parse_board_topics_with_version(&v);
+                    board_trace(
+                        "board/list",
+                        &format!("ok topics={} ver={ver}", topics.len()),
+                    );
+                    return Ok((topics, ver));
                 }
                 Err(e) => {
                     board_trace("board/list", &format!("err {e}"));
@@ -12248,7 +13542,8 @@ pub async fn list_board_topics(
         }
     } else {
         let body = json!({
-            "uid": grid, "page": 0, "count": 50, "boardVersion": 0, "imei": s.imei,
+            "conversationId": grid,
+            "version": 0,
         });
         if let Ok(params) = s.encoded_params(&body) {
             let url = format!(
@@ -12258,9 +13553,12 @@ pub async fn list_board_topics(
             );
             match board_get_json(s, &url).await {
                 Ok(v) => {
-                    let topics = parse_board_topics(&v);
-                    board_trace("friendboard/list", &format!("ok topics={}", topics.len()));
-                    return Ok(topics);
+                    let (topics, ver) = parse_board_topics_with_version(&v);
+                    board_trace(
+                        "friendboard/list",
+                        &format!("ok topics={} ver={ver}", topics.len()),
+                    );
+                    return Ok((topics, ver));
                 }
                 Err(e) => {
                     board_trace("friendboard/list", &format!("err {e}"));
@@ -12268,34 +13566,20 @@ pub async fn list_board_topics(
                 }
             }
         }
-        // `getListBoardOneOne`: GET, and everything except `objectData` sits inside that JSON
-        // string — sending it as a POST body is what returned a generic -1.
-        let object = json!({
-            "uid": grid, "board_type": 0, "page": 0, "count": 50,
-            "last_id": 0, "last_type": 0,
-        });
-        let body = json!({ "objectData": object.to_string() });
-        if let Ok(params) = s.encoded_params(&body) {
-            let url = format!(
-                "{}/api/board/oneone/list?{}&params={params}",
-                crate::endpoints::GROUP_BOARD,
-                s.common_params()
-            );
-            match board_get_json(s, &url).await {
-                Ok(v) => {
-                    let topics = parse_board_topics(&v);
-                    board_trace("oneone/list", &format!("ok topics={}", topics.len()));
-                    return Ok(topics);
-                }
-                Err(e) => {
-                    board_trace("oneone/list", &format!("err {e}"));
-                    errors.push(format!("oneone/list: {e}"));
-                }
-            }
-        }
     }
 
     anyhow::bail!("{}", errors.join(" · "))
+}
+
+/// Fetch the pinned board items of a conversation, so pins made elsewhere show up here too.
+pub async fn list_board_topics(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+) -> Result<Vec<BoardTopic>> {
+    list_board_topics_with_version(s, thread_id, is_group)
+        .await
+        .map(|(topics, _)| topics)
 }
 
 /// Pin or unpin a conversation (`updatePinnedConversationsV2` @ `compact-app-pc.js:14354215`, cmd `12122`).
@@ -16185,3 +17469,10 @@ mod voice_parse_tests {
         assert_ne!(parsed_text.kind, crate::message_model::MessageKind::Voice);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/board_pin_protocol_tests.rs"]
+mod board_pin_protocol_tests;
+#[cfg(test)]
+#[path = "../tests/support/text_effect_protocol_tests.rs"]
+mod text_effect_protocol_tests;

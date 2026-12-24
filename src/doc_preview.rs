@@ -9,11 +9,11 @@ use std::io::{self, Cursor, Read, Write};
 pub const MAX_PREVIEW_CHARS: usize = 20_000;
 /// Max visual pages rendered per document preview in RAM.
 pub const MAX_PREVIEW_PAGES: usize = 8;
-/// Max download size for a preview fetch (10 MiB).
-pub const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+/// Max download size for a preview fetch (64 MiB).
+pub const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RENDERED_PAGE_PNG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PREVIEW_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_PREVIEW_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PREVIEW_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PREVIEW_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const PREVIEW_TOO_LARGE: &str = "File quá lớn để xem trước";
 /// Max spreadsheet rows extracted per sheet.
 const MAX_SHEET_ROWS: usize = 100;
@@ -272,11 +272,18 @@ pub fn render_visual_pages(bytes: &[u8], ext: &str, max_pages: usize) -> Vec<Vec
     if let Some(tmp) = TempPreviewDir::create() {
         let input_path = tmp.0.join(format!("input.{ext_clean}"));
         if std::fs::write(&input_path, bytes).is_ok() {
-            if let Some(pdf_path) = convert_office_to_pdf(&input_path, &tmp.0) {
-                if let Ok(pdf_bytes) = std::fs::read(&pdf_path) {
-                    let pages = render_pdf_bytes_hayro(&pdf_bytes, max_pages);
-                    if !pages.is_empty() {
-                        return pages;
+            if std::env::var("HZ_ENABLE_SOFFICE_PREVIEW").ok().as_deref() == Some("1") {
+                if let Some(pdf_path) = convert_office_to_pdf(&input_path, &tmp.0) {
+                    let within_cap = std::fs::metadata(&pdf_path)
+                        .ok()
+                        .is_some_and(|m| m.len() <= MAX_PREVIEW_BYTES as u64);
+                    if within_cap {
+                        if let Ok(pdf_bytes) = std::fs::read(&pdf_path) {
+                            let pages = render_pdf_bytes_hayro(&pdf_bytes, max_pages);
+                            if !pages.is_empty() {
+                                return pages;
+                            }
+                        }
                     }
                 }
             }
@@ -337,10 +344,28 @@ fn render_pdf_bytes_hayro(pdf_bytes: &[u8], max_pages: usize) -> Vec<Vec<u8>> {
 }
 
 /// Pure-Rust SVG / SVGZ rasterizer using `resvg` (no OS font scan for minimal RAM).
+/// Bounds gzip decompression for `.svgz` before handing XML to `usvg` to prevent OOM bombs.
 fn render_svg_bytes_resvg(svg_bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_SVG_UNCOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+    let decoded_buf: Vec<u8>;
+    let xml_bytes: &[u8] = if svg_bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut dec =
+            flate2::read::GzDecoder::new(svg_bytes).take((MAX_SVG_UNCOMPRESSED_BYTES as u64) + 1);
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf).ok()?;
+        if buf.len() > MAX_SVG_UNCOMPRESSED_BYTES {
+            return None;
+        }
+        decoded_buf = buf;
+        &decoded_buf
+    } else if svg_bytes.len() > MAX_SVG_UNCOMPRESSED_BYTES {
+        return None;
+    } else {
+        svg_bytes
+    };
     let opt = resvg::usvg::Options::default();
     let resolvers = resvg::usvg::Resolvers::default();
-    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt, &resolvers).ok()?;
+    let tree = resvg::usvg::Tree::from_data(xml_bytes, &opt, &resolvers).ok()?;
     let size = tree.size();
     let longest = size.width().max(size.height()).max(1.0);
     let scale = (900.0_f32 / longest).clamp(0.25, 4.0);
@@ -616,8 +641,30 @@ fn convert_office_to_pdf(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    if !cmd.status().is_ok_and(|s| s.success()) {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
     let candidate = out_dir.join("input.pdf");
     candidate.is_file().then_some(candidate)
@@ -1251,9 +1298,13 @@ fn read_cfb_stream<R: std::io::Read + std::io::Seek>(
     comp: &mut cfb::CompoundFile<R>,
     name: &str,
 ) -> Option<Vec<u8>> {
-    let mut stream = comp.open_stream(name).ok()?;
+    let stream = comp.open_stream(name).ok()?;
+    let mut limited = stream.take((MAX_PREVIEW_BYTES as u64) + 1);
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
@@ -1400,8 +1451,12 @@ fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
     if pcd_base + n * 8 > pcd_slice.len() {
         return None;
     }
+    let max_raw_bytes = MAX_PREVIEW_CHARS.saturating_mul(8);
     let mut raw = String::new();
     for k in 0..n {
+        if raw.len() >= max_raw_bytes {
+            break;
+        }
         let cp0 = read_u32_le(pcd_slice, k * 4)?;
         let cp1 = read_u32_le(pcd_slice, (k + 1) * 4)?;
         if ccp_text > 0 && cp0 >= ccp_text {
