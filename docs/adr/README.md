@@ -40,5 +40,6 @@ What we will do, in one paragraph, present tense.
 | [0002-b](0002-zalo-desktop-backup-v2.md) | Zalo Desktop Backup V2 | accepted |
 | [0003](0003-changelog-policy.md) | Changelog & Release Notes Policy | accepted |
 | [0004](0004-pure-rust-sync-v2-crypto.md) | Pure-Rust Sync V2 Cryptography | accepted |
+| [0005](0005-message-deletion.md) | Deletion markers in schema 10 | proposed |
 
 Related domain language lives in [`/GLOSSARY.md`](../../GLOSSARY.md).
