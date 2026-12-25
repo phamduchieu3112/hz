@@ -39,6 +39,45 @@ fn index() -> &'static EmojiIndex {
     })
 }
 
+/// Glyph form the painter will overpaint. Text-default singletons (e.g. `⌚`) need U+FE0F.
+pub(super) fn paintable_form(s: &str) -> Option<String> {
+    if painter_accepts(s) && pack_key(s).is_some() {
+        return Some(s.to_string());
+    }
+    let with_vs = format!("{s}{VS16}");
+    if painter_accepts(&with_vs) && pack_key(&with_vs).is_some() {
+        return Some(with_vs);
+    }
+    None
+}
+
+fn pack_key(s: &str) -> Option<&'static str> {
+    let idx = index();
+    if idx.images.is_empty() || s.is_empty() {
+        return None;
+    }
+    if let Some((&k, _)) = idx.images.get_key_value(s) {
+        return Some(k);
+    }
+    let stripped: String = s.chars().filter(|&c| c != VS16).collect();
+    if stripped.is_empty() {
+        return None;
+    }
+    idx.images.get_key_value(stripped.as_str()).map(|(&k, _)| k)
+}
+
+/// Same rule as `find_emoji`: a text-default singleton is painted only with U+FE0F.
+fn painter_accepts(s: &str) -> bool {
+    let mut chars = s.chars().filter(|&c| c != VS16);
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return true;
+    }
+    !text_by_default(first) || s.contains(VS16)
+}
+
 fn parse_pack(pack: &'static [u8]) -> Option<EmojiIndex> {
     let rest = pack.strip_prefix(PACK_MAGIC)?;
     let read_u32 = |b: &[u8], at: usize| -> Option<u32> {
@@ -140,14 +179,23 @@ struct TextHit {
     placements: Vec<Placement>,
 }
 
+/// Read from the text: every glyph of a cluster ("❤" + U+FE0F) reports the first char.
 fn galley_placements(index: &EmojiIndex, galley: &Galley) -> Vec<Placement> {
     let text = galley.job.text.as_str();
-    if !text.chars().any(|c| index.starts.contains(&c)) {
+    if text.is_ascii() || !text.chars().any(|c| index.starts.contains(&c)) {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let mut rest = text.chars();
     for (row_idx, row) in galley.rows.iter().enumerate() {
-        let chars: Vec<char> = row.glyphs.iter().map(|g| g.chr).collect();
+        let chars: Vec<char> = row
+            .glyphs
+            .iter()
+            .map(|g| rest.next().unwrap_or(g.chr))
+            .collect();
+        if row.ends_with_newline {
+            rest.next();
+        }
         for span in find_emoji(index, &chars) {
             out.push(Placement {
                 row: row_idx,
@@ -166,13 +214,14 @@ fn hide_glyphs(galley: &mut Galley, row: usize, glyphs: std::ops::Range<usize>) 
     };
     // Each visible glyph adds one quad (4 vertices) to the row mesh, in glyph order
     // (`epaint::text::text_layout::tessellate_glyphs`); invisible glyphs add none.
-    let mut vertex = row.visuals.glyph_vertex_range.start;
-    for (i, glyph) in row.glyphs.iter().enumerate() {
+    let row_mut = std::sync::Arc::make_mut(&mut row.row);
+    let mut vertex = row_mut.visuals.glyph_vertex_range.start;
+    for (i, glyph) in row_mut.glyphs.iter().enumerate() {
         if glyph.uv_rect.is_nothing() {
             continue;
         }
         if glyphs.contains(&i) {
-            if let Some(quad) = row.visuals.mesh.vertices.get_mut(vertex..vertex + 4) {
+            if let Some(quad) = row_mut.visuals.mesh.vertices.get_mut(vertex..vertex + 4) {
                 let anchor = quad[0].pos;
                 for v in quad {
                     v.pos = anchor;
@@ -183,6 +232,7 @@ fn hide_glyphs(galley: &mut Galley, row: usize, glyphs: std::ops::Range<usize>) 
     }
 }
 
+/// Where to paint the image on screen; glyph positions are relative to their row.
 fn image_rect(galley: &Galley, origin: Pos2, placement: &Placement) -> Option<Rect> {
     let row = galley.rows.get(placement.row)?;
     let glyphs = row.glyphs.get(placement.glyphs.clone())?;
@@ -192,7 +242,8 @@ fn image_rect(galley: &Galley, origin: Pos2, placement: &Placement) -> Option<Re
         .map(|g| g.logical_rect())
         .reduce(|a, b| a.union(b))?;
     let side = first.font_height * IMAGE_SCALE;
-    Some(Rect::from_center_size(span.center(), egui::vec2(side, side)).translate(origin.to_vec2()))
+    let offset = origin.to_vec2() + row.pos.to_vec2();
+    Some(Rect::from_center_size(span.center(), egui::vec2(side, side)).translate(offset))
 }
 
 #[derive(Default)]

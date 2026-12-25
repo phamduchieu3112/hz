@@ -1433,13 +1433,15 @@ pub fn format_sync_v2_call_text(
         });
 
     let colon_secs = parse_colon_duration_secs(content);
-    let dur_secs = param_u64(&["duration", "dur"]).or(colon_secs);
+    let dur_secs =
+        param_u64(&["duration", "dur", "callTime", "call_time", "calltime"]).or(colon_secs);
     let action_missed = action.is_some_and(|a| a.contains("misscall"));
+    let action_calltime = matches!(action, Some("recommened.calltime" | "recommended.calltime"));
     let reason_code = param_u64(&["reason"]);
 
     let is_missed = action_missed
         || matches!(dur_secs, Some(0))
-        || (dur_secs.is_none() && content.trim().is_empty());
+        || (!action_calltime && dur_secs.is_none() && content.trim().is_empty());
 
     let icon = if is_video { "📹" } else { "📞" };
     let kind_lbl = if is_video {
@@ -2501,6 +2503,41 @@ pub fn sync2_message_to_stored_message_with_names(
 
     if let Some(ref del_uid) = normalized.uid_sender_del {
         raw_meta.insert("uid_sender_del".into(), json!(del_uid));
+    }
+    let sync_prop_val = normalized.property.as_ref().map(|p| {
+        json!({
+            "size": p.size.unwrap_or(0),
+            "color": p.color.unwrap_or(0),
+            "type": p.prop_type.unwrap_or(0),
+            "subType": p.sub_type.unwrap_or(0),
+            "ext": p.ext.clone().unwrap_or_default(),
+        })
+    });
+    let sync_rtf_content = first_att
+        .filter(|a| {
+            a.action
+                .as_deref()
+                .is_some_and(|act| act.eq_ignore_ascii_case("rtf"))
+        })
+        .map(|a| {
+            json!({
+                "action": "rtf",
+                "title": a.title.clone().unwrap_or_default(),
+                "params": a.params.clone().unwrap_or_default(),
+            })
+        });
+    if sync_prop_val.is_some() || sync_rtf_content.is_some() {
+        let synthetic_item = json!({
+            "msgType": msg_type_str,
+            "propertyExt": sync_prop_val,
+        });
+        if let Some(fx) =
+            crate::chat::TextEffect::from_wire_item(&synthetic_item, sync_rtf_content.as_ref())
+        {
+            if let Ok(v) = serde_json::to_value(&fx) {
+                raw_meta.insert("text_effect".into(), v);
+            }
+        }
     }
     if !normalized.mentions.is_empty() {
         if let Ok(val) = serde_json::to_value(&normalized.mentions) {

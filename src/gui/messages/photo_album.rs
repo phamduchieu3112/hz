@@ -60,17 +60,17 @@ pub(super) struct AlbumRenderCtx<'a, 'b> {
 /// Egui memory id of an album, derived from its first photo in display order so the grid and
 /// a quote jump address the same album. Two albums in one view never share it.
 fn album_root_id(first: &ChatMessage) -> Id {
-    Id::new(("photo_album", &first.id, first.ts))
+    Id::unique(("photo_album", &first.id, first.ts))
 }
 
 /// Egui memory slot naming the album photo a quote jump is scrolling to.
 fn jump_target_slot() -> Id {
-    Id::new("photo_album_jump_target")
+    Id::unique("photo_album_jump_target")
 }
 
 /// Egui memory slot holding where that photo's tile was drawn this frame.
 fn jump_tile_slot() -> Id {
-    Id::new("photo_album_jump_tile")
+    Id::unique("photo_album_jump_tile")
 }
 
 /// Prepare a quote jump to `target_msg_id` inside `album`: expand the album so the photo gets a
@@ -140,7 +140,11 @@ pub(super) fn render_photo_album_grid(
         Some(HeaderClick::SaveAll) => {
             action = Some(save_album_action(&members, cx.failed_stickers));
         }
-        Some(HeaderClick::Collapse) => ui.data_mut(|d| d.insert_temp(expand_id, false)),
+        Some(HeaderClick::Collapse) => {
+            ui.data_mut(|d| {
+                d.insert_temp(expand_id, false);
+            });
+        }
         None => {}
     }
 
@@ -160,7 +164,11 @@ pub(super) fn render_photo_album_grid(
                     overflow,
                 };
                 match render_album_tile(ui, &tile, cx) {
-                    Some(TileClick::Expand) => ui.data_mut(|d| d.insert_temp(expand_id, true)),
+                    Some(TileClick::Expand) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(expand_id, true);
+                        });
+                    }
                     Some(TileClick::Action(a)) => action = Some(a),
                     None => {}
                 }
@@ -293,7 +301,7 @@ const PILL_ICON: f32 = 13.0;
 
 /// Rect of a header pill whose right edge sits at `right`, vertically centered in `row`.
 fn header_pill(ui: &egui::Ui, row: Rect, right: f32, label: &str, icon: Option<&str>) -> Rect {
-    let text_w = ui.fonts(|f| {
+    let text_w = ui.fonts_mut(|f| {
         f.layout_no_wrap(
             label.to_string(),
             FontId::proportional(PILL_FONT),
@@ -333,9 +341,14 @@ fn paint_header_pill(
         ),
         (false, true) => (pal.bg_hover, pal.border, pal.text_primary),
     };
-    painter.rect_filled(rect, Rounding::same(11.0), fill);
+    painter.rect_filled(rect, CornerRadius::same(11), fill);
     if stroke != Color32::TRANSPARENT {
-        painter.rect_stroke(rect, Rounding::same(11.0), Stroke::new(1.0_f32, stroke));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(11),
+            Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Middle,
+        );
     }
     let mut x = rect.left() + 10.0;
     if let Some(icon) = icon {
@@ -401,7 +414,7 @@ fn paint_overflow_counter(ui: &egui::Ui, resp: &egui::Response, more: usize, siz
     let alpha = if resp.hovered() { 120 } else { 150 };
     ui.painter().rect_filled(
         resp.rect,
-        Rounding::same(TILE_ROUNDING),
+        CornerRadius::same((TILE_ROUNDING).round() as u8),
         Color32::from_rgba_unmultiplied(8, 12, 20, alpha),
     );
     ui.painter().text(
@@ -445,7 +458,7 @@ fn render_album_tile(
         record_jump_tile(ui, m, rect);
         ui.painter().rect_filled(
             rect,
-            Rounding::same(TILE_ROUNDING),
+            CornerRadius::same((TILE_ROUNDING).round() as u8),
             text_col.linear_multiply(0.06),
         );
         let more = tile.overflow?;
@@ -470,13 +483,13 @@ fn render_album_tile(
     let resp = match sticker_textures.get(&key) {
         Some(tex) => {
             crate::gui::mark_texture_used(&key);
-            let [tw, th] = tex.size();
+            let [tw, th] = tex.resolution();
             ui.add(
                 egui::Image::new(tex)
                     .uv(cover_uv_for(tw as f32, th as f32, size.x / size.y.max(1.0)))
                     .fit_to_exact_size(size)
                     .maintain_aspect_ratio(false)
-                    .rounding(Rounding::same(TILE_ROUNDING))
+                    .corner_radius(CornerRadius::same((TILE_ROUNDING).round() as u8))
                     .sense(Sense::click()),
             )
         }
@@ -484,7 +497,7 @@ fn render_album_tile(
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             ui.painter().rect_filled(
                 rect,
-                Rounding::same(TILE_ROUNDING),
+                CornerRadius::same((TILE_ROUNDING).round() as u8),
                 text_col.linear_multiply(0.06),
             );
             if tile.overflow.is_none() {
@@ -515,13 +528,14 @@ fn render_album_tile(
     } else if resp.hovered() {
         ui.painter().rect_stroke(
             resp.rect,
-            Rounding::same(TILE_ROUNDING),
+            CornerRadius::same((TILE_ROUNDING).round() as u8),
             Stroke::new(1.6_f32, pal.primary),
+            egui::StrokeKind::Middle,
         );
     }
 
     let save_clicked = tile.overflow.is_none()
-        && media_save_overlay(ui, resp.rect, Id::new(("album_save", &m.id, m.ts)));
+        && media_save_overlay(ui, resp.rect, Id::unique(("album_save", &m.id, m.ts)));
     // Each tile has its own menu so reply / delete / recall hit this photo, not the album's
     // first one.
     let menu_action = bubble_context_menu(

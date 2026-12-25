@@ -144,6 +144,30 @@ pub fn log_error(context: &str, err: &str) {
     }
 }
 
+/// Largest `login_errors.log` before it is started afresh.
+pub const LOGIN_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+/// Append a password-login failure to `login_errors.log` in the data directory, in release
+/// builds too. `line` must already be scrubbed ([`crate::login_error::LoginFailure::log_line`]).
+pub fn log_login_failure(line: &str) {
+    append_login_failure_to(std::path::Path::new("login_errors.log"), line);
+}
+
+/// [`log_login_failure`] into `path`: the file is started afresh past [`LOGIN_LOG_MAX_BYTES`].
+pub fn append_login_failure_to(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if path.metadata().is_ok_and(|m| m.len() > LOGIN_LOG_MAX_BYTES) {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "[{}] {line}", crate::login::unix_now());
+    }
+}
+
 /// Ghi log sync ra file `sync_debug.log` (luôn ghi, kể cả production) để
 /// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
 pub fn log_sync(msg: &str) {

@@ -83,7 +83,18 @@ pub fn service(key: &str) -> Option<&'static str> {
 }
 
 /// Trusted Zalo domain suffixes eligible for authenticated downloads and cookie attachment.
-const TRUSTED_ZALO_SUFFIXES: &[&str] = &["zalo.me", "zdn.vn", "zadn.vn", "zaloapp.com"];
+/// `zdn.vn` serves the photo/file CDN (`photo-stal-*`, `f*-zfcloud-*`); its storage siblings
+/// `dlfl.vn`/`dlfl.me` (`file-stal-*`) and `dlmd.me` (`video-stal-*`) serve incoming
+/// file/video attachments and resolve into the same Zalo serving ranges (#363).
+const TRUSTED_ZALO_SUFFIXES: &[&str] = &[
+    "zalo.me",
+    "zdn.vn",
+    "zadn.vn",
+    "zaloapp.com",
+    "dlfl.vn",
+    "dlfl.me",
+    "dlmd.me",
+];
 
 /// Maximum number of validated HTTPS hops allowed for trusted Zalo downloads.
 const MAX_TRUSTED_REDIRECTS: usize = 5;
@@ -121,7 +132,8 @@ fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
 }
 
 /// Return whether `url` is a trusted HTTPS Zalo download URL (`*.zalo.me`, `*.zdn.vn`,
-/// `*.zadn.vn`, `*.zaloapp.com`, exact or subdomain) safe for authenticated sync/backup downloads.
+/// `*.zadn.vn`, `*.zaloapp.com`, `*.dlfl.vn`, `*.dlfl.me`, `*.dlmd.me`, exact or subdomain)
+/// safe for authenticated sync/backup downloads.
 pub fn is_trusted_zalo_download_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -131,6 +143,39 @@ pub fn is_trusted_zalo_download_url(url: &str) -> bool {
         return false;
     };
     is_trusted_zalo_parsed_url(&parsed)
+}
+
+/// Describe why `url` fails the trusted-download allowlist as
+/// `host=<redacted-host> category=<scheme|userinfo|port|host|invalid>`, returning
+/// `None` when the URL is trusted. Only the parsed domain is included — never the
+/// path, query, userinfo values or any token — so the diagnostic is safe to surface
+/// in user-facing errors and logs (#363).
+pub fn trusted_download_rejection_diagnostic(url: &str) -> Option<String> {
+    if is_trusted_zalo_download_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Some("host=<invalid> category=invalid".to_string());
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Some("host=<invalid> category=invalid".to_string());
+    };
+    let host = match parsed.domain() {
+        Some(domain) => domain.to_ascii_lowercase(),
+        None if parsed.host_str().is_some() => "<ip-literal>".to_string(),
+        None => "<no-host>".to_string(),
+    };
+    let category = if parsed.scheme() != "https" {
+        "scheme"
+    } else if !parsed.username().is_empty() || parsed.password().is_some() {
+        "userinfo"
+    } else if !matches!(parsed.port(), None | Some(443)) {
+        "port"
+    } else {
+        "host"
+    };
+    Some(format!("host={host} category={category}"))
 }
 
 /// Return whether `url` points to a trusted HTTPS Zalo host eligible to receive session cookies

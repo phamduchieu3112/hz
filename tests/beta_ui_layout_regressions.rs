@@ -114,13 +114,13 @@ fn chat_scroll_host_and_composer_keep_non_overlapping_bounds_across_dpi_and_bars
                     .to_string();
             let is_narrow = win_w <= 640.0;
 
-            let _ = ctx.run(
+            let mut frame = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, win_h))),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let avail_h = ui.available_height();
                         let central_rect = ui.available_rect_before_wrap();
                         let stream_h = compute_chat_stream_height(avail_h, reserved);
@@ -151,6 +151,7 @@ fn chat_scroll_host_and_composer_keep_non_overlapping_bounds_across_dpi_and_bars
                     });
                 },
             );
+            frame.textures_delta.clear();
 
             assert!(host_rect.height() >= 48.0);
             let comp_anchor = Rect::from_min_size(
@@ -184,13 +185,14 @@ fn escape_and_outside_click_close_popover_without_losing_draft() {
                      picker_open: &mut bool,
                      focus_pending: &mut bool,
                      draft: &mut String| {
-        let _ = ctx.run(
+        let mut frame = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
                 events,
                 ..Default::default()
             },
-            |ctx| {
+            |ui| {
+                let ctx = ui.ctx();
                 if *picker_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     *picker_open = false;
                     *focus_pending = true;
@@ -205,8 +207,8 @@ fn escape_and_outside_click_close_popover_without_losing_draft() {
                 {
                     *picker_open = false;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = ui.add(egui::TextEdit::multiline(draft).id(Id::new("composer")));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.add(egui::TextEdit::multiline(draft).id(Id::unique("composer")));
                     if *focus_pending {
                         resp.request_focus();
                         *focus_pending = false;
@@ -214,6 +216,7 @@ fn escape_and_outside_click_close_popover_without_losing_draft() {
                 });
             },
         );
+        frame.textures_delta.clear();
     };
 
     run_frame(

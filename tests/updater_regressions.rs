@@ -717,3 +717,63 @@ fn prerelease_beta_respects_opt_in_channel() {
         Some("v0.1.8-beta")
     );
 }
+
+#[test]
+fn stable_patch_manifest_selects_native_assets_and_skips_equal_versions() {
+    use WindowsInstallMode::{Installed, Portable};
+    let names = [
+        "hz-0.1.11-portable-windows-x86_64.exe",
+        "hz-0.1.11-setup-windows-x86_64.exe",
+        "hz-0.1.11-portable-windows-x86_64.zip",
+        "hz-0.1.11-macos.dmg",
+        "hz-0.1.11-macos-arm64.dmg",
+        "hz-0.1.11-macos-x86_64.dmg",
+        "hz-0.1.11-x86_64.AppImage",
+        "hz-0.1.11-1.x86_64.rpm",
+        "hz_0.1.11_amd64.deb",
+        "hz_0.1.11_legacy_glibc2.31_amd64.deb",
+        "hz-0.1.11-linux-x86_64.tar.gz",
+        "hz-0.1.11-linux-x86_64-legacy-glibc2.31.tar.gz",
+    ];
+    let assets: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            serde_json::json!({
+                "name": name, "size": 1000000 + i, "sha256": format!("{i:064x}"),
+                "browser_download_url": format!("https://example.invalid/v0.1.11/{name}")
+            })
+        })
+        .collect();
+    let manifest = serde_json::json!({"version":"0.1.11","tag_name":"v0.1.11","assets":assets});
+    for (os, arch, mode, expected) in [
+        ("windows", "x86_64", Portable, 0),
+        ("windows", "x86_64", Installed, 1),
+        ("macos", "aarch64", Portable, 4),
+        ("macos", "x86_64", Portable, 5),
+        ("linux", "x86_64", Portable, 6),
+    ] {
+        for version in ["0.1.10", "0.1.11"] {
+            let meta = parse_github_release_for_install_mode(
+                &manifest,
+                version,
+                "phamduchieu3112/hz",
+                os,
+                arch,
+                mode,
+                false,
+            );
+            assert_eq!(meta.has_update, version == "0.1.10");
+            assert_eq!(meta.asset_name.as_deref(), Some(names[expected]));
+            assert_eq!(meta.asset_size, 1000000 + expected as u64);
+            assert_eq!(meta.expected_sha256, Some(format!("{expected:064x}")));
+            assert_eq!(
+                meta.download_url,
+                Some(format!(
+                    "https://example.invalid/v0.1.11/{}",
+                    names[expected]
+                ))
+            );
+        }
+    }
+}

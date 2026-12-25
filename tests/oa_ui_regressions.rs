@@ -255,8 +255,8 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
         let mut host_rect = egui::Rect::NOTHING;
         let mut stream_min_x = 0.0_f32;
         let mut card_rect = egui::Rect::NOTHING;
-        let _ = ctx.run(raw_input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let central_rect = ui.max_rect();
                 let tid = format!("oa_{label}");
                 let (hr, smx, _) = render_chat_stream_frame(
@@ -288,6 +288,7 @@ fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
                 stream_min_x = smx;
             });
         });
+        out.textures_delta.clear();
 
         assert!(
             stream_min_x >= host_rect.min.x + 17.5,

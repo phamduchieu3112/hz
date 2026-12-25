@@ -84,6 +84,12 @@ fn install_early_panic_hook() {
 
 fn main() -> Result<()> {
     install_early_panic_hook();
+    #[cfg(target_os = "windows")]
+    zalo_rust::windows_toast::init_aumid();
+    let full_args: Vec<String> = std::env::args().collect();
+    if hz_native_video_capture::run_helper_if_requested(&full_args)? {
+        return Ok(());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let headless = is_cli_or_headless_args(&args);
     if let Err(err) = run_main(args) {
@@ -118,6 +124,31 @@ fn run_main(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--validate-extension") {
+        let Some(dir_arg) = args.get(pos + 1) else {
+            eprintln!("Cách dùng: hz --validate-extension <thư-mục-tiện-ích>");
+            std::process::exit(2);
+        };
+        match zalo_rust::extension_manifest::validate_extension_dir(std::path::Path::new(dir_arg)) {
+            Ok(rep) => {
+                println!(
+                    "Tiện ích hợp lệ '{}' ({}) [{:?}]",
+                    rep.id, rep.name, rep.tier
+                );
+                for w in &rep.warnings {
+                    println!("  Cảnh báo: {w}");
+                }
+                return Ok(());
+            }
+            Err(errs) => {
+                eprintln!("Tiện ích không hợp lệ:");
+                for e in &errs {
+                    eprintln!("  - {e}");
+                }
+                std::process::exit(1);
+            }
+        }
     }
     if args.iter().any(|a| a == "--check-update") {
         return run_async(async {
@@ -313,7 +344,7 @@ fn run_main(args: Vec<String>) -> Result<()> {
     // session of a GUI that is running on the same data folder.
     if launches_gui || force_logout {
         let here = std::path::Path::new(".");
-        match single_instance::acquire(here) {
+        match single_instance::acquire_within(here, single_instance::take_update_wait()) {
             // A probe-only launch drops the guard at once, releasing the lock.
             Ok(single_instance::Acquired::Primary(guard)) => {
                 if launches_gui {
@@ -477,10 +508,6 @@ fn run_main(args: Vec<String>) -> Result<()> {
         }
         let native_options = eframe::NativeOptions {
             viewport,
-            vsync: gui::native_vsync_enabled(
-                cfg!(target_os = "linux"),
-                std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
-            ),
             ..Default::default()
         };
 

@@ -463,12 +463,42 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     cancel_scheduled_message_on(&conn, id)
 }
 
+/// Delete scheduled message `id` while it is still `pending` or `failed`. A `sending` row is
+/// being delivered by the worker and a `sent` row is gone, so both answer `false`.
 pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
+    cancel_in_thread(conn, id, None)
+}
+
+/// Enforce the caller's conversation scope in the same statement that wins the cancellation.
+pub(crate) fn cancel_in_thread(conn: &Connection, id: i64, thread: Option<&str>) -> Result<bool> {
     let changed = conn.execute(
-        "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
-        params![id],
+        "DELETE FROM scheduled_messages WHERE id = ?1 AND status IN ('pending', 'failed')
+         AND (?2 IS NULL OR thread_id = ?2)",
+        params![id, thread],
     )?;
     Ok(changed > 0)
+}
+
+/// Make an existing row due without creating a second delivery path or losing failed sends.
+///
+/// # Errors
+/// Returns a database error if the queue cannot be opened or updated.
+pub fn expedite_scheduled_message(db_path: &str, id: i64, now: i64) -> Result<bool> {
+    let conn = open_scheduler_db(db_path)?;
+    Ok(conn.execute(
+        "UPDATE scheduled_messages SET deliver_at = ?1, status = 'pending', error_msg = ''
+         WHERE id = ?2 AND status IN ('pending', 'failed')",
+        params![now, id],
+    )? > 0)
+}
+
+/// Toast text for the result of [`cancel_scheduled_message`].
+pub fn cancel_result_message(result: &Result<bool>) -> String {
+    match result {
+        Ok(true) => "Đã hủy tin nhắn hẹn giờ".to_string(),
+        Ok(false) => "Tin nhắn hẹn giờ đang được gửi hoặc đã gửi, không thể hủy".to_string(),
+        Err(e) => format!("⚠️ Lỗi hủy tin nhắn hẹn giờ: {e}"),
+    }
 }
 
 /// Atomically claim all scheduled messages whose `deliver_at <= now_ts` and `status = 'pending'`.

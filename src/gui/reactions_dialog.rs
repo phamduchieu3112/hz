@@ -112,7 +112,7 @@ impl ZaloGuiApp {
             });
         }
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let dlg_w = (screen.width() - 24.0).clamp(240.0, 340.0);
         let dlg_h = (screen.height() - 32.0).clamp(240.0, 380.0);
         let mut open = true;

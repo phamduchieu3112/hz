@@ -247,7 +247,7 @@ fn sqlite_v8_to_v9_migration_merges_duplicate_groups_and_is_idempotent() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 9);
+    assert_eq!(ver, 10);
 
     let g_rows: i64 = store
         .conn
@@ -407,7 +407,7 @@ fn upsert_sync_batch_against_prefixed_group_writes_canonical_bare_gid() {
 }
 
 #[test]
-fn fresh_db_initializes_at_v9_and_refuses_newer_user_version() {
+fn fresh_db_initializes_at_v10_and_refuses_newer_user_version() {
     let dir = tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.db");
     let fresh_str = fresh_path.to_str().unwrap();
@@ -417,7 +417,7 @@ fn fresh_db_initializes_at_v9_and_refuses_newer_user_version() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 9);
+    assert_eq!(ver, 10);
     assert!(
         !dir.path().join("fresh.db.bak-v0").exists(),
         "brand-new empty DB should not emit a .bak-v0 file"
@@ -425,12 +425,12 @@ fn fresh_db_initializes_at_v9_and_refuses_newer_user_version() {
     drop(store);
 
     let future_conn = Connection::open(fresh_str).unwrap();
-    future_conn.pragma_update(None, "user_version", 10).unwrap();
+    future_conn.pragma_update(None, "user_version", 11).unwrap();
     drop(future_conn);
 
     let err = MessageStore::open(fresh_str)
         .err()
-        .expect("future user_version > 9 must be refused");
+        .expect("future user_version > 10 must be refused");
     assert!(
         err.to_string().contains("Phiên bản"),
         "unexpected future-version error: {err}"
@@ -481,12 +481,12 @@ fn v7_to_v9_upgrade_creates_pre_migration_backup_and_preserves_thread_switching(
         .unwrap();
     }
 
-    let store = MessageStore::open(db_str).expect("v7 -> v9 migration succeeds");
+    let store = MessageStore::open(db_str).expect("v7 -> v10 migration succeeds");
     let ver: i64 = store
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 9);
+    assert_eq!(ver, 10);
 
     let backup_path = dir.path().join("v7.db.bak-v7");
     assert!(backup_path.exists(), "expected consistent .bak-v7 snapshot");

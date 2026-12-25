@@ -1,6 +1,6 @@
 [package]
 name = "hz"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 authors = ["Phạm Đức Hiếu <phamduchieu.robotics@gmail.com>"]
 description = "Gia Lô - Native Rust Zalo Desktop Client"
@@ -9,10 +9,8 @@ repository = "https://github.com/phamduchieu3112/hz"
 license = "MIT OR Apache-2.0"
 default-run = "hz"
 
-[patch.crates-io]
-egui-winit = { path = "vendor/egui-winit" }
-
 [dependencies]
+tempfile = "3"
 aes = "0.8"
 cbc = "0.1"
 cipher = "0.4"
@@ -21,14 +19,14 @@ sha2 = "0.10"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls", "socks"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process", "fs"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 aes-gcm = "0.10"
 chacha20 = "0.9"
 chacha20poly1305 = "0.10"
-curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 subtle = "2.6"
 flate2 = "1"
@@ -37,24 +35,25 @@ anyhow = "1"
 qrcode = { version = "0.14.1", default-features = false }
 # `wayland` / `x11` compile egui-winit's Linux window attributes. Without `wayland` the xdg_toplevel app_id is
 # never sent, so docks cannot match the window to hieu.hz.desktop (enforced by R13 in scripts/check_invariants.py).
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# `clipboard` / `links` carry copied text to other apps and open web links (tests/egui_038_regressions.rs).
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
-ratatui = "0.29"
-crossterm = "0.28"
-rusqlite = { version = "0.32", features = ["bundled", "blob"] }
+ratatui = "0.30"
+crossterm = "0.29"
+rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-rsa = "0.9.10"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
-wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
-getrandom = { version = "0.3", features = ["std"] }
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
 pdf-extract = "0.12.1"
-calamine = "0.38.0"
+calamine = "0.39.0"
 cfb = "0.16.0"
 rhai = "1"
 tar = "0.4"
@@ -64,6 +63,8 @@ hayro = "0.10.0"
 resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
 hz-native-video-codec = { path = "crates/native-video-codec" }
 hz-native-video-ingress = { path = "crates/native-video-ingress" }
+emojis = "0.9"
+hz-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -81,22 +82,33 @@ x11-dl = "2.21"
 # bounded D-Bus connect and call timeouts.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Drives the vendored IME translation in tests/ime_commit_integration.rs.
-egui-winit = { version = "0.29", default-features = false }
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -107,7 +119,6 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [lib]

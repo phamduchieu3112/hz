@@ -5,6 +5,29 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-25
+
+### Tính năng mới
+
+- Định dạng từng đoạn tin nhắn bằng thanh Aa (Ctrl+Shift+X), gợi ý emoji, xem danh sách tin ghim và hoàn tác trong 5 giây trước khi xóa hoặc thu hồi.
+- Tìm tin nhắn theo từ không dấu bằng FTS5. Tệp tải dở có thể tiếp tục hoặc hủy. Khi lưu tệp, bạn có thể chọn tên và thư mục đích.
+- Thêm chủ đề, mẫu trả lời và tiện ích theo tài khoản. Chương trình mở rộng chạy với quyền của người dùng máy tính. Chỉ bật khi bạn tin tưởng nguồn cung cấp.
+- Windows có tùy chọn thông báo gốc, trả lời nhanh và huy hiệu chưa đọc. macOS hiển thị số tin chưa đọc trên Dock.
+- MCP bổ sung truy vấn tin chưa đọc, đánh dấu đã đọc và gửi tệp trong các thư mục cho phép.
+
+### Cải tiến và sửa lỗi
+
+- Nâng giao diện lên egui 0.38, cải thiện bộ gõ tiếng Việt, xử lý kết nối WebSocket bị treo và dùng proxy HTTP hoặc SOCKS5 của tài khoản.
+- Chuyển thu hình sang camera gốc, tránh hiển thị cuộc gọi đi từ thiết bị khác như cuộc gọi đến và giảm trùng thẻ cuộc gọi.
+- Linux chọn gói cập nhật theo cách cài đặt. Windows tiếp tục dùng Setup cho bản đã cài và tệp chạy trực tiếp cho bản portable.
+- Nâng các thư viện đọc bảng tính, xử lý URL và đồng bộ. Giữ nguyên lịch gửi tin khi nâng cấp.
+- Hủy lịch chỉ khi tin còn chờ hoặc đã gửi lỗi. Nút “Gửi ngay” dùng chung hàng đợi để tránh gửi trùng. MCP có thể xem và hủy lịch trong phạm vi hội thoại được cấp.
+
+### Dữ liệu và khôi phục
+
+- Khi mở lần đầu, Gia Lô sao lưu cơ sở dữ liệu phiên bản 9 thành tệp cùng tên có đuôi `.bak-v9` rồi nâng lên phiên bản 10 để tin đã xóa không xuất hiện lại khi đồng bộ.
+- Nếu cần quay về 0.1.10, hãy đóng ứng dụng, giữ riêng bộ dữ liệu phiên bản 10 cùng các tệp WAL/SHM, rồi dùng bản sao của tệp `.bak-v9` với tên cơ sở dữ liệu ban đầu. Bản sao chỉ chứa dữ liệu đến thời điểm nâng cấp.
+
 ## [0.1.10] - 2026-12-20
 
 ### Tính năng mới

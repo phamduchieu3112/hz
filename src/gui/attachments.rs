@@ -304,6 +304,33 @@ pub fn pick_attachments(mode: PickMode) -> Option<Vec<PathBuf>> {
     (!picked.is_empty()).then_some(picked)
 }
 
+/// Sanitize an untrusted attachment display name into a safe bare filename for Save As dialogs.
+fn sanitize_save_basename(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(['.', '-', ' ']).trim();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Native OS Save As dialog returning the chosen destination file path (`None` on cancel).
+pub fn pick_save_file_path(default_name: &str) -> Option<PathBuf> {
+    let safe_name = sanitize_save_basename(default_name);
+    pick_native_save_file(&safe_name)
+}
+
 /// Single-file native dialog for settings flows (history import). Blocking.
 pub fn pick_single_file() -> Option<PathBuf> {
     pick_native_files(false, false).into_iter().next()
@@ -495,6 +522,12 @@ fn pick_native_folder() -> Option<PathBuf> {
     win::browse_for_folder("Chọn thư mục")
 }
 
+/// Win32 Explorer Save As dialog; `None` on cancel.
+#[cfg(target_os = "windows")]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    win::save_file_dialog(default_name)
+}
+
 /// AppleScript `choose file`, optionally multi-select and image-only. Empty on cancel.
 #[cfg(target_os = "macos")]
 fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
@@ -536,6 +569,19 @@ fn pick_native_folder() -> Option<PathBuf> {
     .unwrap_or_default()
     .into_iter()
     .next()
+}
+
+/// AppleScript `choose file name` Save As sheet; `None` on cancel.
+#[cfg(target_os = "macos")]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    let safe_name = default_name.replace(['"', '\\', '\n', '\r'], "_");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"Lưu tập tin\" default name \"{safe_name}\")"
+    );
+    run_dialog_command("osascript", &["-e", &script])
+        .unwrap_or_default()
+        .into_iter()
+        .next()
 }
 
 /// zenity file dialog, falling back to kdialog when zenity is missing or cannot open.
@@ -595,6 +641,19 @@ fn pick_native_folder() -> Option<PathBuf> {
         .or_else(|| run_dialog_command("kdialog", &["--getexistingdirectory"]))?
         .into_iter()
         .next()
+}
+
+/// zenity Save As dialog, falling back to kdialog; `None` on cancel.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pick_native_save_file(default_name: &str) -> Option<PathBuf> {
+    let fn_arg = format!("--filename={default_name}");
+    run_dialog_command(
+        "zenity",
+        &["--file-selection", "--save", "--confirm-overwrite", &fn_arg],
+    )
+    .or_else(|| run_dialog_command("kdialog", &["--getsavefilename", "--", default_name]))?
+    .into_iter()
+    .next()
 }
 
 /// Run a dialog helper and parse the chosen paths. `None` means the helper is missing or
@@ -697,6 +756,7 @@ pub(super) mod win {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
     #[link(name = "shell32")]
@@ -798,6 +858,99 @@ pub(super) mod win {
             return Vec::new();
         }
         super::parse_multiselect_buffer(&file_buf)
+    }
+
+    /// Show modern Windows Explorer `GetSaveFileNameW` dialog pre-filled with `default_name`.
+    pub(super) fn save_file_dialog(default_name: &str) -> Option<PathBuf> {
+        let clean_name: String = default_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    || c.is_control()
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let ext = std::path::Path::new(&clean_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.len() <= 10)
+            .unwrap_or("");
+        let filter_raw = if !ext.is_empty() {
+            format!(
+                "{} (*.{ext})\0*.{ext}\0All Files (*.*)\0*.*\0",
+                ext.to_ascii_uppercase()
+            )
+        } else {
+            "All Files (*.*)\0*.*\0".to_string()
+        };
+        let filter_u16 = wide(&filter_raw);
+        let title_u16 = wide("Lưu tập tin");
+        let def_ext_u16 = if !ext.is_empty() {
+            Some(wide(ext))
+        } else {
+            None
+        };
+        let mut file_buf = vec![0u16; 4096];
+        let name_u16: Vec<u16> = clean_name.encode_utf16().collect();
+        let copy_len = name_u16.len().min(file_buf.len().saturating_sub(1));
+        file_buf[..copy_len].copy_from_slice(&name_u16[..copy_len]);
+
+        const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: std::ptr::null_mut(),
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter_u16.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_u16.as_ptr(),
+            flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext_u16
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            let code = unsafe { CommDlgExtendedError() };
+            if code != 0 {
+                crate::logger::log_error(
+                    "gui::file_dialog",
+                    &format!("GetSaveFileNameW failed: 0x{code:04X}"),
+                );
+            }
+            return None;
+        }
+        let nul = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let chosen = String::from_utf16_lossy(&file_buf[..nul]);
+        if chosen.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(chosen))
+        }
     }
 
     /// Show `SHBrowseForFolderW` with COM initialised for this thread; `None` on cancel.

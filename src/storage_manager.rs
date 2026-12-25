@@ -472,7 +472,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn validate_atomic_file_name(name: &str) -> Result<(), String> {
+/// File-name rules shared by every atomic writer of a user-chosen name.
+pub(crate) fn validate_atomic_file_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
