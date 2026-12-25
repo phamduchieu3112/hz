@@ -292,3 +292,82 @@ fn deleting_an_account_removes_an_interrupted_startup_snapshot() {
         "an interrupted migration must not restore deleted history"
     );
 }
+
+#[test]
+fn claimed_scheduled_messages_cannot_be_cancelled() {
+    use zalo_rust::scheduler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    let now = 1_800_000_000;
+    let pending = scheduler::schedule_message(db, "t", "T", false, "chờ", now + 600, now).unwrap();
+    let due = scheduler::schedule_message(db, "t", "T", false, "đến giờ", now + 60, now).unwrap();
+    let failed = scheduler::schedule_message(db, "t", "T", false, "lỗi", now + 900, now).unwrap();
+    scheduler::mark_scheduled_failed(db, failed.id, "mạng").unwrap();
+
+    let claimed = scheduler::claim_due_scheduled_messages(db, now + 120).unwrap();
+    assert_eq!(claimed.iter().map(|m| m.id).collect::<Vec<_>>(), [due.id]);
+
+    assert!(!scheduler::expedite_scheduled_message(db, due.id, now + 121).unwrap());
+    assert!(scheduler::claim_due_scheduled_messages(db, now + 122)
+        .unwrap()
+        .is_empty());
+    let sending = scheduler::cancel_scheduled_message(db, due.id);
+    assert!(matches!(sending, Ok(false)), "the worker is delivering it");
+    assert_eq!(
+        scheduler::cancel_result_message(&sending),
+        "Tin nhắn hẹn giờ đang được gửi hoặc đã gửi, không thể hủy"
+    );
+    let left: Vec<i64> = scheduler::list_pending_scheduled(db, None)
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert!(
+        left.contains(&due.id),
+        "a claimed row stays until the worker settles it"
+    );
+
+    let ok = scheduler::cancel_scheduled_message(db, pending.id);
+    assert!(matches!(ok, Ok(true)));
+    assert_eq!(
+        scheduler::cancel_result_message(&ok),
+        "Đã hủy tin nhắn hẹn giờ"
+    );
+    assert!(matches!(
+        scheduler::cancel_scheduled_message(db, failed.id),
+        Ok(true)
+    ));
+
+    scheduler::mark_scheduled_sent(db, due.id).unwrap();
+    assert!(matches!(
+        scheduler::cancel_scheduled_message(db, due.id),
+        Ok(false)
+    ));
+    let err: anyhow::Result<bool> = Err(anyhow::anyhow!("khóa CSDL"));
+    assert_eq!(
+        scheduler::cancel_result_message(&err),
+        "⚠️ Lỗi hủy tin nhắn hẹn giờ: khóa CSDL"
+    );
+}
+
+#[test]
+fn send_now_keeps_one_durable_row_until_the_worker_finishes() {
+    use zalo_rust::scheduler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    let msg = schedule_message(db, "a", "A", false, "original", 900, 100).unwrap();
+    scheduler::mark_scheduled_failed(db, msg.id, "offline").unwrap();
+    for _ in 0..2 {
+        assert!(scheduler::expedite_scheduled_message(db, msg.id, 200).unwrap());
+    }
+    let due = claim_due_scheduled_messages(db, 200).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, msg.id);
+    assert_eq!(due[0].text, "original");
+    assert!(!scheduler::expedite_scheduled_message(db, msg.id, 201).unwrap());
+    scheduler::mark_scheduled_sent(db, msg.id).unwrap();
+    assert!(!scheduler::expedite_scheduled_message(db, msg.id, 202).unwrap());
+    assert!(claim_due_scheduled_messages(db, 1000).unwrap().is_empty());
+}

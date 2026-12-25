@@ -766,6 +766,8 @@ fn enqueue_worker_message_delta(uin: &str, epoch: u64, wipe_gen: u64, threads: V
 pub enum WorkerCmd {
     /// Queue work on the dedicated plugin task.
     Plugin(plugin_io::PluginRequest),
+    /// Serialize account-specific scheduled message operations.
+    Schedule(schedule_io::Request),
     /// Select a Desktop backup without blocking the GUI.
     PickDesktopBackup {
         operation: std::sync::Arc<BackupOperation>,
@@ -2759,8 +2761,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         let mut recovered_dbs = std::collections::HashSet::<String>::new();
                         loop {
                             tick.tick().await;
+                            let epoch = crate::account_manager::account_epoch();
                             let cur_uin = crate::account_manager::active_uin();
-                            if cur_uin.is_empty() {
+                            if cur_uin.is_empty() || epoch != crate::account_manager::account_epoch() {
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
@@ -2769,7 +2772,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .unwrap_or(0)
                                     > 0
                             {
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated(epoch, false));
                                 ctx_sched.request_repaint();
                             }
                             let now_ts = crate::login::unix_now();
@@ -2782,7 +2785,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let s = s_sched.lock().await.clone();
-                            if s.login.is_none() || !session_matches_active(&s) {
+                            if !session_matches_active(&s) || epoch != crate::account_manager::account_epoch() {
                                 for item in due {
                                     let _ = crate::scheduler::mark_scheduled_failed(
                                         &db_path,
@@ -2790,11 +2793,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         "Chưa đăng nhập phiên Zalo",
                                     );
                                 }
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated(epoch, false));
                                 ctx_sched.request_repaint();
                                 continue;
                             }
+                            let mut delivered = false;
                             for item in due {
+                                if epoch != crate::account_manager::account_epoch() {
+                                    // Preserve the row for manual retry under its original account.
+                                    let _ = crate::scheduler::mark_scheduled_failed(&db_path, item.id, "Đã chuyển tài khoản");
+                                    continue;
+                                }
                                 let client_id = crate::chat::next_client_message_id();
                                 let send_res = if item.is_group {
                                     crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, client_id)
@@ -2811,11 +2820,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &format!("Mã lỗi Zalo {code}"),
                                             );
                                         } else {
+                                            delivered = true;
                                             let msg_id = extract_msg_id(&resp);
                                             let _ = crate::scheduler::mark_scheduled_sent(
                                                 &db_path,
                                                 item.id,
                                             );
+                                            if epoch != crate::account_manager::account_epoch() {
+                                                continue;
+                                            }
                                             let _ = gui_tx_sched.send(GuiEvent::MessageSent {
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: item.thread_id.clone(),
@@ -2833,7 +2846,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }
-                            let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                            let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated(epoch, delivered));
                             ctx_sched.request_repaint();
                         }
                     });
@@ -3945,6 +3958,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                     });
                 let plugins = plugin_io::start(gui_tx.clone());
+                let schedules = schedule_io::start(gui_tx.clone());
                 while let Some(cmd) = cmd_rx.recv().await {
                     let dispatch_epoch = crate::account_manager::account_epoch();
                     #[cfg(windows)]
@@ -8928,6 +8942,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }));
+                        }
+                        WorkerCmd::Schedule(job) => {
+                            if let Err(error) = schedules.try_send(job) {
+                                // A closing UI no longer needs the failure notice.
+                                let _ = gui_tx.send(error.into_inner().reject());
+                            }
                         }
                         WorkerCmd::Plugin(job) => {
                             let epoch = job.epoch;

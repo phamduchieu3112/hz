@@ -8936,57 +8936,22 @@ impl ZaloGuiApp {
                 open = false;
             }
         }
-        let sched_db = crate::store::db_path_for_account(&self.user_uin);
-        if let Some(target_ts) = schedule_at {
-            let text = self.input_message.trim().to_string();
-            if text.is_empty() {
+        if let Some(at) = schedule_at {
+            if self.input_message.trim().is_empty() {
                 self.show_toast("Vui lòng nhập nội dung tin nhắn trước khi hẹn giờ");
-            } else if let Some((tid, tname, is_group)) = cur_thread {
-                if let Some(edit_id) = self.schedule_editing_id.take() {
-                    match crate::scheduler::update_scheduled_message(
-                        &sched_db, edit_id, &text, target_ts,
-                    ) {
-                        Ok(true) => {
-                            self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã cập nhật lịch gửi lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
-                        }
-                        Ok(false) => {
-                            self.refresh_scheduled_items();
-                            self.show_toast(
-                                "⚠️ Không thể cập nhật: tin nhắn đang gửi hoặc không còn trong hàng đợi.",
-                            );
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi cập nhật lịch hẹn: {e}"));
-                        }
-                    }
-                } else {
-                    match crate::scheduler::schedule_message(
-                        &sched_db, &tid, &tname, is_group, &text, target_ts, now_ts,
-                    ) {
-                        Ok(_) => {
-                            self.input_message.clear();
-                            self.refresh_scheduled_items();
-                            self.show_toast(format!(
-                                "✅ Đã hẹn giờ gửi tới {tname} lúc {}",
-                                crate::scheduler::format_schedule_time(target_ts)
-                            ));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi đặt lịch hẹn giờ: {e}"));
-                        }
-                    }
-                }
+            } else if let Some((thread, name, group)) = cur_thread {
+                self.queue_schedule(schedule_io::Action::Save {
+                    edit: self.schedule_editing_id,
+                    thread,
+                    name,
+                    group,
+                    text: self.input_message.clone(),
+                    at,
+                });
             }
         }
         if let Some(id) = action_cancel {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, id);
-            self.refresh_scheduled_items();
-            self.show_toast("Đã hủy tin nhắn hẹn giờ");
+            self.queue_schedule(schedule_io::Action::Cancel(id));
         }
         if let Some(item) = action_edit {
             self.input_message = item.text;
@@ -8994,16 +8959,7 @@ impl ZaloGuiApp {
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
-            self.refresh_scheduled_items();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendMessage {
-                    to_id: item.thread_id,
-                    text: item.text,
-                    is_group: item.is_group,
-                });
-            }
-            self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
+            self.queue_schedule(schedule_io::Action::SendNow(item.id));
         }
         if !open {
             self.schedule_modal_open = false;

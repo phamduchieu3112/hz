@@ -27,6 +27,7 @@ mod color_emoji;
 pub mod emoji_suggest;
 mod extension_ui;
 mod plugin_io;
+mod schedule_io;
 use plugin_io::{PluginJob, PluginUpdate};
 pub mod i18n;
 pub(crate) mod messages;
@@ -1683,7 +1684,9 @@ pub enum GuiEvent {
         errors: Vec<String>,
         manual: bool,
     },
-    ScheduledListUpdated,
+    ScheduledListUpdated(u64, bool),
+    /// Queue snapshot and action result for the originating account.
+    ScheduleFinished(u64, bool, schedule_io::Outcome),
     SyncFinished {
         added: usize,
         errors: Vec<String>,
@@ -3862,6 +3865,7 @@ pub struct ZaloGuiApp {
     schedule_modal_open: bool,
     schedule_custom_input: String,
     schedule_editing_id: Option<i64>,
+    schedule_saving: bool,
     scheduled_items: Vec<crate::scheduler::ScheduledMessage>,
     phone_sync_progress: f32,
     phone_sync_status: String,
@@ -4183,7 +4187,6 @@ impl ZaloGuiApp {
         }
         let selected_thread_index =
             startup_selected_thread_index(&threads, &loaded_settings.hidden_threads).unwrap_or(0);
-        let startup_sched_db = crate::store::db_path_for_account(&user_uin);
         let cfg_res = crate::app_lock::AppLockConfig::load_default();
         let has_creds = crate::account_manager::has_any_saved_credentials();
         let (start_locked, corrupted) =
@@ -4460,8 +4463,8 @@ impl ZaloGuiApp {
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
             schedule_editing_id: None,
-            scheduled_items: crate::scheduler::list_pending_scheduled(&startup_sched_db, None)
-                .unwrap_or_default(),
+            scheduled_items: Vec::new(),
+            schedule_saving: false,
             phone_sync_progress: 0.0,
             phone_sync_status: String::new(),
             phone_sync_last_report: None,
@@ -4551,6 +4554,7 @@ impl ZaloGuiApp {
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         app.queue_plugin(PluginJob::Reload(false));
+        app.refresh_scheduled_items();
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
         if let Some(wtx) = WORKER_TX.get() {
@@ -5603,11 +5607,6 @@ impl ZaloGuiApp {
         count
     }
 
-    pub(super) fn refresh_scheduled_items(&mut self) {
-        let db = crate::store::db_path_for_account(&self.user_uin);
-        self.scheduled_items =
-            crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
-    }
     /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
     pub(super) fn refresh_saved_items(&mut self) {
         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -6737,6 +6736,7 @@ impl ZaloGuiApp {
         crate::account_manager::set_active_uin("");
         self.active_account_epoch = crate::account_manager::account_epoch();
         self.reset_account_plugins();
+        self.reset_schedule();
         self.local_wipe_gen = worker::storage_wipe_gen();
         self.settings.save();
         self.background_unread.clear();
@@ -7530,6 +7530,7 @@ impl ZaloGuiApp {
                     self.background_unread.remove(&self.user_uin);
                     if !is_refresh {
                         self.reset_account_plugins();
+                        self.reset_schedule();
                         self.settings.switch_account_preferences(
                             Some(&prev_uin),
                             &self.user_uin,
@@ -8393,6 +8394,7 @@ impl ZaloGuiApp {
                     crate::account_manager::set_active_uin(&self.user_uin);
                     self.active_account_epoch = epoch;
                     self.reset_account_plugins();
+                    self.reset_schedule();
                     self.local_wipe_gen = worker::storage_wipe_gen();
                     self.send2me_id = send2me_id;
                     let switch_now = crate::login::unix_now();
@@ -10114,10 +10116,17 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 }
-                GuiEvent::ScheduledListUpdated => {
-                    let prev_cnt = self.scheduled_items.len();
+                GuiEvent::ScheduleFinished(epoch, saving, result) => {
+                    self.schedule_finished(epoch, saving, result)
+                }
+                GuiEvent::ScheduledListUpdated(epoch, delivered) => {
+                    if epoch != self.active_account_epoch
+                        || epoch != crate::account_manager::account_epoch()
+                    {
+                        continue;
+                    }
                     self.refresh_scheduled_items();
-                    if self.scheduled_items.len() < prev_cnt {
+                    if delivered {
                         if self.settings.enable_notifications
                             && self.settings.play_notification_sound
                         {
@@ -13854,6 +13863,7 @@ impl ZaloGuiApp {
         self.user_uin.clear();
         self.active_account_epoch = crate::account_manager::account_epoch();
         self.reset_account_plugins();
+        self.reset_schedule();
         self.settings.save();
         if let Ok(mut kt) = KNOWN_THREADS.lock() {
             *kt = (String::new(), 0, Vec::new());
