@@ -20,7 +20,8 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 - Nâng giao diện lên egui 0.38, cải thiện bộ gõ tiếng Việt, xử lý kết nối WebSocket bị treo và dùng proxy HTTP hoặc SOCKS5 của tài khoản.
 - Chuyển thu hình sang camera gốc, tránh hiển thị cuộc gọi đi từ thiết bị khác như cuộc gọi đến và giảm trùng thẻ cuộc gọi.
 - Linux chọn gói cập nhật theo cách cài đặt. Windows tiếp tục dùng Setup cho bản đã cài và tệp chạy trực tiếp cho bản portable.
-- Nâng các thư viện đọc bảng tính, xử lý URL và đồng bộ. Giữ nguyên lịch gửi tin.
+- Nâng các thư viện đọc bảng tính, xử lý URL và đồng bộ. Giữ nguyên lịch gửi tin khi nâng cấp.
+- Hủy lịch chỉ khi tin còn chờ hoặc đã gửi lỗi. Nút “Gửi ngay” dùng chung hàng đợi để tránh gửi trùng. MCP có thể xem và hủy lịch trong phạm vi hội thoại được cấp.
 
 ### Dữ liệu và khôi phục
 

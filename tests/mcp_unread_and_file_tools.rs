@@ -52,6 +52,134 @@ fn tool_payload(response: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn mcp_lists_the_scheduled_message_tools() {
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let response = handle_mcp_request(&session, &req, "").await.unwrap();
+    let names: Vec<&str> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"zalo_list_scheduled"));
+    assert!(names.contains(&"zalo_cancel_scheduled"));
+}
+
+#[tokio::test]
+async fn mcp_scheduled_tools_list_cancel_and_respect_thread_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    MessageStore::open(db)
+        .unwrap()
+        .ensure_profile_owner("owner-1")
+        .unwrap();
+    let session = logged_in_session("owner-1");
+
+    let mut ids = Vec::new();
+    for thread in ["thread-a", "thread-b"] {
+        let req = tool_call(
+            "zalo_schedule_message",
+            json!({ "to_id": thread, "text": format!("hi {thread}"), "when": "+30m" }),
+        );
+        let response = handle_mcp_request(&session, &req, db).await.unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        ids.push(tool_payload(&response)["scheduled"]["id"].as_i64().unwrap());
+    }
+
+    let all = handle_mcp_request(&session, &tool_call("zalo_list_scheduled", json!({})), db)
+        .await
+        .unwrap();
+    assert_eq!(tool_payload(&all)["scheduled"].as_array().unwrap().len(), 2);
+
+    let only_a = handle_mcp_request(
+        &session,
+        &tool_call("zalo_list_scheduled", json!({ "thread_id": "thread-a" })),
+        db,
+    )
+    .await
+    .unwrap();
+    let only_a = tool_payload(&only_a);
+    assert_eq!(only_a["scheduled"].as_array().unwrap().len(), 1);
+    assert_eq!(only_a["scheduled"][0]["thread_id"], "thread-a");
+
+    let bound: Option<String> = Some("thread-a".into());
+    let bound_list = handle_mcp_request_bound(
+        &session,
+        &tool_call("zalo_list_scheduled", json!({})),
+        db,
+        &bound,
+    )
+    .await
+    .unwrap();
+    let bound_list = tool_payload(&bound_list);
+    assert_eq!(bound_list["scheduled"].as_array().unwrap().len(), 1);
+    assert_eq!(bound_list["scheduled"][0]["thread_id"], "thread-a");
+
+    let wrong = handle_mcp_request_bound(
+        &session,
+        &tool_call("zalo_list_scheduled", json!({ "thread_id": "thread-b" })),
+        db,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong["result"]["isError"], true);
+    assert!(tool_payload(&wrong)["error"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread"));
+
+    let foreign_cancel = handle_mcp_request_bound(
+        &session,
+        &tool_call("zalo_cancel_scheduled", json!({ "id": ids[1] })),
+        db,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(foreign_cancel["result"]["isError"], true);
+
+    let other = logged_in_session("owner-2");
+    for req in [
+        tool_call("zalo_list_scheduled", json!({})),
+        tool_call("zalo_cancel_scheduled", json!({"id": ids[0]})),
+    ] {
+        let response = handle_mcp_request(&other, &req, db).await.unwrap();
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(response.get("result").is_none());
+    }
+
+    let own_cancel = handle_mcp_request_bound(
+        &session,
+        &tool_call("zalo_cancel_scheduled", json!({ "id": ids[0].to_string() })),
+        db,
+        &bound,
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_cancel["result"]["isError"], false, "{own_cancel}");
+    assert_eq!(tool_payload(&own_cancel)["cancelled"], true);
+
+    let remaining = handle_mcp_request(&session, &tool_call("zalo_list_scheduled", json!({})), db)
+        .await
+        .unwrap();
+    let remaining = tool_payload(&remaining);
+    assert_eq!(remaining["scheduled"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["scheduled"][0]["id"], ids[1]);
+
+    let invalid = handle_mcp_request(
+        &session,
+        &tool_call("zalo_cancel_scheduled", json!({ "id": "abc" })),
+        db,
+    )
+    .await
+    .unwrap();
+    assert_eq!(invalid["result"]["isError"], true);
+}
+
+#[tokio::test]
 async fn mcp_unread_mark_read_and_send_file_tools_validate_before_network() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.db");

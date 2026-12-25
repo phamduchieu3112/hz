@@ -447,6 +447,27 @@ pub async fn handle_mcp_request_bound(
                         }
                     },
                     {
+                        "name": "zalo_list_scheduled",
+                        "description": "Liệt kê các tin nhắn hẹn giờ chưa gửi (lọc theo hội thoại nếu có)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "thread_id": { "type": "string", "description": "ID hội thoại cần lọc (tùy chọn)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "zalo_cancel_scheduled",
+                        "description": "Hủy một tin nhắn hẹn giờ chưa gửi theo ID",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "integer", "description": "ID tin nhắn hẹn giờ (lấy từ zalo_list_scheduled)" }
+                            },
+                            "required": ["id"]
+                        }
+                    },
+                    {
                         "name": "zalo_list_unread",
                         "description": "Liệt kê hội thoại có tin nhắn chưa đọc (theo mốc đã đọc lưu cục bộ)",
                         "inputSchema": {
@@ -1096,6 +1117,56 @@ async fn execute_tool_call(
                     }),
                 ),
                 Err(e) => (400, json!({ "error": e.to_string() })),
+            }
+        }
+        "zalo_list_scheduled" => {
+            let requested = args.get("thread_id").and_then(Value::as_str);
+            if requested.is_some() {
+                if let Some(reject) = check_thread_bound(bound, "zalo_list_scheduled", requested) {
+                    return reject;
+                }
+            }
+            let filter = bound.clone().or_else(|| requested.map(str::to_owned));
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadScheduled,
+                move |store, _| {
+                    scheduler::list_pending_scheduled_on(&store.conn, filter.as_deref())
+                },
+            )
+            .await
+            {
+                Ok(list) => (
+                    200,
+                    json!({ "ok": true, "scheduled": list.unwrap_or_default() }),
+                ),
+                Err(error) => history_api_error(error, 500),
+            }
+        }
+        "zalo_cancel_scheduled" => {
+            let Some(id) = args.get("id").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            }) else {
+                return (400, json!({ "error": "Thiếu ID hoặc ID không hợp lệ" }));
+            };
+            let scope = bound.clone();
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::WriteScheduled,
+                move |store, _| scheduler::cancel_in_thread(&store.conn, id, scope.as_deref()),
+            )
+            .await
+            {
+                Ok(Some(true)) => (200, json!({ "ok": true, "cancelled": true, "id": id })),
+                Ok(Some(false)) => (
+                    404,
+                    json!({ "ok": false, "cancelled": false, "error": "Không tìm thấy tin nhắn hẹn giờ có thể hủy" }),
+                ),
+                Ok(None) => (400, json!({ "error": "Chưa đăng nhập phiên Zalo" })),
+                Err(error) => history_api_error(error, 500),
             }
         }
         "zalo_privacy" => {
