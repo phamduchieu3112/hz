@@ -244,10 +244,11 @@ jobs:
         run: |
           sed -i '/bullseye-security/d' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
           apt-get update
-          apt-get install -y --no-upgrade build-essential cmake pkg-config nasm clang libclang-dev \
+          apt-get install -y --no-upgrade build-essential cmake pkg-config nasm \
             libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libssl-dev \
             libgtk-3-dev
+          apt-get install -y --no-upgrade --no-install-recommends libclang1
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@v2
@@ -255,6 +256,11 @@ jobs:
           key: bullseye-glibc231
       - name: Build legacy release binary & .deb + .tar.gz
         run: |
+          LIBCLANG_FILE="$(find /usr/lib -name 'libclang-*.so.*' -o -name 'libclang.so*' 2>/dev/null | head -n 1)"
+          test -n "$LIBCLANG_FILE"
+          export LIBCLANG_PATH="$(dirname "$LIBCLANG_FILE")"
+          GCC_INCLUDE="$(gcc -print-file-name=include)"
+          export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS:-} -isystem ${GCC_INCLUDE}"
           cargo build --release --locked --bin hz
           strip target/release/hz
           chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh
