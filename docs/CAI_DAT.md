@@ -1,6 +1,6 @@
 # Hướng dẫn cài đặt Gia Lô
 
-Tải bản mới nhất tại **[GitHub Releases](https://github.com/phamduchieu3112/pdh-zalo/releases)**. Mỗi bản phát hành đính kèm đầy đủ gói cho Linux, Windows và macOS; tên file chứa số phiên bản (dạng `x.y.z`).
+Tải bản mới nhất tại **[GitHub Releases](https://github.com/phamduchieu3112/pdh-zalo-releases/releases)**. Mỗi bản phát hành đính kèm đầy đủ gói cho Linux, Windows và macOS; tên file chứa số phiên bản (dạng `x.y.z`).
 
 > Trong các lệnh bên dưới, thay `<version>` bằng số phiên bản trong tên file bạn đã tải.
 
@@ -82,7 +82,7 @@ Nếu Windows SmartScreen hoặc Microsoft Defender cảnh báo ứng dụng ch�
 
 ## Tự động thông báo & cập nhật qua GitHub Releases API
 
-Gia Lô tích hợp sẵn bộ kiểm tra và cập nhật tự động qua REST API chính thức của GitHub (`https://api.github.com/repos/phamduchieu3112/pdh-zalo/releases/latest`, kèm fallback sang `latest.json`):
+Gia Lô tích hợp sẵn bộ kiểm tra và cập nhật tự động qua REST API chính thức của GitHub (`https://api.github.com/repos/phamduchieu3112/pdh-zalo-releases/releases/latest`, kèm fallback sang `latest.json`):
 - **Khi khởi động & định kỳ mỗi 30 phút:** Ứng dụng tự động truy vấn GitHub Releases API ở luồng nền.
 - **Thông báo tức thì:** Khi phát hiện phiên bản mới (`vLatest > vCurrent`), ứng dụng tự động bắn thông báo hệ thống (OS Notification trên macOS / Windows / Linux), hiển thị huy hiệu **🚀 Cập nhật mới** trên thanh tiêu đề, thanh thông báo ở đầu khung chat và mở hộp thoại **Có bản cập nhật mới** kèm tóm tắt Changelog & nút **⬇ Cập nhật ngay**.
 - **Xác minh SHA-256 và hoàn tác:** Từ v0.1.5, trình cập nhật từ chối gói có SHA-256 thiếu, sai định dạng hoặc không khớp. Nếu gặp lỗi, tải gói từ GitHub Releases và đối chiếu với `SHA256SUMS.txt` trước khi cài thủ công.

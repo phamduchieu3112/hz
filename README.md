@@ -2,7 +2,7 @@
   <img src="icon.png" alt="Gia Lô" width="120" />
   <h1>Gia Lô (PDH Zalo)</h1>
   <p>Ứng dụng Zalo cho máy tính, viết bằng Rust. Nhẹ, khởi động nhanh, lưu tin nhắn ngay trên máy bạn.</p>
-  <p><b><a href="https://github.com/phamduchieu3112/pdh-zalo/releases/latest">⬇ Tải bản mới nhất</a></b> · <a href="docs/CAI_DAT.md">Hướng dẫn cài đặt</a> · <a href="docs/TINH_NANG.md">Tính năng</a></p>
+  <p><b><a href="https://github.com/phamduchieu3112/pdh-zalo-releases/releases/latest">⬇ Tải bản mới nhất</a></b> · <a href="docs/CAI_DAT.md">Hướng dẫn cài đặt</a> · <a href="docs/TINH_NANG.md">Tính năng</a></p>
 </div>
 
 Đây là kênh phát hành chính thức, chỉ chứa bản cài đặt và hướng dẫn sử dụng.
@@ -21,7 +21,7 @@ Mỗi bản phát hành có tệp `SHA256SUMS.txt` để kiểm tra tệp tải 
 
 ## Báo lỗi
 
-Gửi lỗi hoặc góp ý tại mục [Issues](https://github.com/phamduchieu3112/pdh-zalo/issues). Đừng đính kèm mã QR đăng nhập, tệp phiên hoặc nội dung trò chuyện riêng tư.
+Gửi lỗi hoặc góp ý tại mục [Issues](https://github.com/phamduchieu3112/pdh-zalo-releases/issues). Đừng đính kèm mã QR đăng nhập, tệp phiên hoặc nội dung trò chuyện riêng tư.
 
 ## Lưu ý
 
